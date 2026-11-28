@@ -10,6 +10,8 @@ from typing import Any
 
 DEFAULT_CONFIG_FILENAME = ".agentic-ci.toml"
 VALID_HITL_BACKENDS = frozenset({"github_comment", "slack", "telegram", "webhook", "noop"})
+VALID_TRACKER_BACKENDS = frozenset({"github", "linear"})
+DEFAULT_LINEAR_API_URL = "https://api.linear.app/graphql"
 
 
 class ConfigError(ValueError):
@@ -107,6 +109,25 @@ class HitlConfig:
 
 
 @dataclass(frozen=True)
+class TrackerConfig:
+    backend: str = "github"
+
+
+@dataclass(frozen=True)
+class LinearConfig:
+    team_key: str = ""
+    api_url: str = DEFAULT_LINEAR_API_URL
+    worker_author_name: str = ""
+    state_in_progress: str = ""
+    state_in_review: str = ""
+    state_needs_human: str = ""
+    state_done: str = ""
+    # Linear state *types* whose issues are eligible for autonomous intake
+    # (label-state machine stays the primary gate; this narrows further).
+    intake_allowed_state_types: tuple[str, ...] = ("backlog", "unstarted", "started")
+
+
+@dataclass(frozen=True)
 class Config:
     repo: RepoConfig = field(default_factory=RepoConfig)
     bots: BotsConfig = field(default_factory=BotsConfig)
@@ -116,6 +137,8 @@ class Config:
     security: SecurityConfig = field(default_factory=SecurityConfig)
     agent: AgentConfig = field(default_factory=AgentConfig)
     hitl: HitlConfig = field(default_factory=HitlConfig)
+    tracker: TrackerConfig = field(default_factory=TrackerConfig)
+    linear: LinearConfig = field(default_factory=LinearConfig)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize configuration to plain JSON-compatible Python types."""
@@ -127,6 +150,7 @@ class Config:
         raw["security"]["protected_paths"] = list(self.security.protected_paths)
         raw["hitl"]["telegram_allowed_user_ids"] = list(self.hitl.telegram_allowed_user_ids)
         raw["hitl"]["slack_allowed_user_ids"] = list(self.hitl.slack_allowed_user_ids)
+        raw["linear"]["intake_allowed_state_types"] = list(self.linear.intake_allowed_state_types)
         return raw
 
 
@@ -231,6 +255,8 @@ def parse_config(data: dict[str, Any]) -> Config:
         "security",
         "agent",
         "hitl",
+        "tracker",
+        "linear",
     }
     unknown_sections = sorted(set(data.keys()) - allowed_sections)
     if unknown_sections:
@@ -423,6 +449,65 @@ def parse_config(data: dict[str, Any]) -> Config:
         slack_allowed_user_ids=slack_allowed,
     )
 
+    tracker_raw = _expect_section(data, "tracker")
+    _check_unknown_keys(tracker_raw, {"backend"}, "tracker")
+    tracker_backend = _expect_str(tracker_raw, "backend", "github", "tracker")
+    if tracker_backend not in VALID_TRACKER_BACKENDS:
+        valid = ", ".join(sorted(VALID_TRACKER_BACKENDS))
+        raise ConfigError(f"[tracker].backend must be one of ({valid}), got {tracker_backend!r}")
+    tracker = TrackerConfig(backend=tracker_backend)
+
+    linear_raw = _expect_section(data, "linear")
+    _check_unknown_keys(
+        linear_raw,
+        {
+            "team_key",
+            "api_url",
+            "worker_author_name",
+            "state_in_progress",
+            "state_in_review",
+            "state_needs_human",
+            "state_done",
+            "intake_allowed_state_types",
+        },
+        "linear",
+    )
+    team_key = _expect_str(linear_raw, "team_key", "", "linear", allow_empty=True)
+    if team_key and not re.fullmatch(r"[A-Z][A-Z0-9_-]*", team_key):
+        raise ConfigError(
+            f'[linear].team_key must match ^[A-Z][A-Z0-9_-]*$ (e.g. "REC"), got {team_key!r}'
+        )
+    api_url = _expect_str(linear_raw, "api_url", DEFAULT_LINEAR_API_URL, "linear", allow_empty=True)
+    if not api_url.lower().startswith("https://"):
+        # Bearer/API-key credentials must never be sent over plaintext transport.
+        raise ConfigError(f"[linear].api_url must use https:// (got {api_url!r})")
+    linear = LinearConfig(
+        team_key=team_key,
+        api_url=api_url,
+        worker_author_name=_expect_str(
+            linear_raw, "worker_author_name", "", "linear", allow_empty=True
+        ),
+        state_in_progress=_expect_str(
+            linear_raw, "state_in_progress", "", "linear", allow_empty=True
+        ),
+        state_in_review=_expect_str(linear_raw, "state_in_review", "", "linear", allow_empty=True),
+        state_needs_human=_expect_str(
+            linear_raw, "state_needs_human", "", "linear", allow_empty=True
+        ),
+        state_done=_expect_str(linear_raw, "state_done", "", "linear", allow_empty=True),
+        intake_allowed_state_types=_expect_str_list(
+            linear_raw,
+            "intake_allowed_state_types",
+            LinearConfig.intake_allowed_state_types,
+            "linear",
+        ),
+    )
+    # Cross-section rule (first inter-section coupling): a Linear tracker
+    # backend is unusable without a team key, so reject it at parse time
+    # instead of failing closed at first API call.
+    if tracker.backend == "linear" and not linear.team_key:
+        raise ConfigError('[linear].team_key is required when [tracker].backend = "linear"')
+
     return Config(
         repo=repo,
         bots=bots,
@@ -432,6 +517,8 @@ def parse_config(data: dict[str, Any]) -> Config:
         security=security,
         agent=agent,
         hitl=hitl,
+        tracker=tracker,
+        linear=linear,
     )
 
 

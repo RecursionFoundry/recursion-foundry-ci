@@ -48,7 +48,32 @@ def test_cli_validate_config_and_github_output(tmp_path: Path) -> None:
     data = json.loads(stdout)
     assert data["valid"] is True
     assert data["config"]["repo"]["default_branch"] == "main"
-    assert "valid=true" in gh_out.read_text(encoding="utf-8")
+    gh_content = gh_out.read_text(encoding="utf-8")
+    assert "valid=true" in gh_content
+    # Default (omitted [tracker]) emits the github backend additively.
+    assert "tracker_backend=github" in gh_content
+    assert "linear_team_key=" in gh_content
+
+
+def test_cli_validate_config_emits_tracker_backend_and_linear_team_key(tmp_path: Path) -> None:
+    cfg = tmp_path / "tracker.toml"
+    cfg.write_text(
+        '[checks]\nrequired = ["Guardrails"]\n'
+        '[tracker]\nbackend = "linear"\n'
+        '[linear]\nteam_key = "REC"\n',
+        encoding="utf-8",
+    )
+    gh_out = tmp_path / "out.txt"
+    code, stdout, stderr = _invoke(
+        ["--config", str(cfg), "--github-output", str(gh_out), "validate-config"]
+    )
+    assert code == 0, stderr
+    data = json.loads(stdout)
+    assert data["config"]["tracker"]["backend"] == "linear"
+    assert data["config"]["linear"]["team_key"] == "REC"
+    content = gh_out.read_text(encoding="utf-8")
+    assert "tracker_backend=linear" in content
+    assert "linear_team_key=REC" in content
 
 
 def test_cli_preflight_scan_checks_reviews_recovery_watchdog_prompt_and_hitl(
