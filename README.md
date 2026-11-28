@@ -88,6 +88,19 @@ Every row below is implemented in `src/recursion_foundry_ci/`, verified offline 
 
 ---
 
+## Security Model Summary
+
+The design goal is that every autonomous action fails **closed**: when a guard cannot prove the action is safe, the workflow escalates to `needs-human` instead of proceeding.
+
+- **Tri-identity trust boundaries** — the Worker App and Reviewer App emit cross-workflow triggers; `GITHUB_TOKEN` performs only non-triggering housekeeping, so the loop is structurally incapable of self-recursion.
+- **Fail-closed preflight guards** — `rf-ci preflight-issue` / `preflight-pr` re-read live labels and PR metadata at run time (never trusting stale webhook payloads) and skip or escalate on container labels, terminal labels, fork PRs, and `workflow-changes`.
+- **Protected paths** — orchestration scripts, prompts, and `.agentic-ci.toml` are always read from the default branch, never an untrusted PR checkout; workflow-file changes route straight to a human.
+- **Pwn-request hardening** — composite actions take explicit inputs (never raw `secrets.*`/`vars.*` interpolation), prompt rendering uses single-pass allowlisted `${VAR}` substitution, and process-group `timeout -k` bounds every agent run.
+
+Full analysis — STRIDE, App permission matrix, runner-isolation trade-offs, and honest residual risk — lives in [`docs/threat-model.md`](docs/threat-model.md), with the non-negotiable invariants and hardening checklist in [`SECURITY.md`](SECURITY.md).
+
+---
+
 ## Quickstart (GitHub-Hosted `ubuntu-latest` — Zero Infrastructure)
 
 You do **not** need Kubernetes or self-hosted runners to use `recursion-foundry-ci`. GitHub-hosted `ubuntu-latest` VMs provide strong per-job hypervisor isolation out of the box.
