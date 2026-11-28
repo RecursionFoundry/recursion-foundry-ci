@@ -67,7 +67,7 @@ jobs:
           import re
           from pathlib import Path
 
-          pattern = re.compile(r"\$\{\{(?:(?!}})).*?\b(vars|secrets)(\.|\[)", re.DOTALL)
+          pattern = re.compile(r"\$\{\{[^}]*\b(vars|secrets)(\.|\[)", re.DOTALL)
           violations = []
           for path in sorted(Path(".github/actions").rglob("action.y*ml")):
               text = path.read_text(encoding="utf-8")

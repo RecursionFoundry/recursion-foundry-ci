@@ -65,7 +65,7 @@ EXPECTED_PROMPTS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
 
 EXTERNAL_USES_RE = re.compile(r"^\s*(?:-\s*)?uses:\s*['\"]?([^'\"\s#]+)")
 SHA_PIN_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_./-]+)?@[0-9a-f]{40}$")
-COMPOSITE_VARS_SECRETS_RE = re.compile(r"\$\{\{(?:(?!\}\}).)*\b(vars|secrets)(\.|\[)")
+COMPOSITE_VARS_SECRETS_RE = re.compile(r"\$\{\{[^}]*\b(vars|secrets)(\.|\[)")
 
 # Generic OSS hygiene patterns (no private/personal literals embedded in source).
 HOME_PATH_RE = re.compile(r"(?:/home/[A-Za-z0-9_.-]+|/Users/[A-Za-z0-9_.-]+)")
