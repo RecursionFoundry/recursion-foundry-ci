@@ -120,7 +120,7 @@ def test_watchdog_idempotency_and_reflag_after_new_bot_review(sample_config: Con
         workflow_runs=[],
         check_runs=[],
         issue_events=[],
-        comments=[{"body": f"{MARKER_WATCHDOG_FLAGGED}\nprior", "created_at": "2026-10-10T07:00:00Z"}],
+        comments=[{"body": f"{MARKER_WATCHDOG_FLAGGED}\nprior", "created_at": "2026-10-10T07:00:00Z", "user": {"login": "github-actions[bot]"}}],
         config=sample_config,
         now=NOW,
     )
@@ -138,7 +138,7 @@ def test_watchdog_idempotency_and_reflag_after_new_bot_review(sample_config: Con
         workflow_runs=[],
         check_runs=[],
         issue_events=[],
-        comments=[{"body": f"{MARKER_WATCHDOG_FLAGGED}\nprior", "created_at": "2026-10-10T07:00:00Z"}],
+        comments=[{"body": f"{MARKER_WATCHDOG_FLAGGED}\nprior", "created_at": "2026-10-10T07:00:00Z", "user": {"login": "github-actions[bot]"}}],
         config=sample_config,
         now=NOW,
     )

@@ -65,12 +65,11 @@ def has_verdict_for_sha(
 ) -> bool:
     """Return True if `reviewer_login` submitted a substantive verdict review for `sha`.
 
-    Note: matches W2's verdict check where a reviewer review for `HEAD_SHA` confirms
-    the reviewer acted. Only substantive verdicts (`APPROVED`, `CHANGES_REQUESTED`,
-    `DISMISSED`) — or any non-empty review matching the exact commit_id? Wait:
-    In W2, R1 submits `APPROVE` or `REQUEST_CHANGES` (or may post `COMMENTED` thread
-    hygiene *after* the verdict). Excluding `COMMENTED` ensures a stray thread reply
-    without a verdict never falsely satisfies the verdict check.
+    Substantive verdicts are `APPROVED` and `CHANGES_REQUESTED` only. `COMMENTED`
+    reviews (in-thread hygiene replies) never satisfy the verdict check, and
+    `DISMISSED` reviews are excluded too: a dismissed review is no longer a live
+    verdict (W4 dismisses stale/failed approvals), and counting it made W2 report
+    `action=none` on a PR with no actual verdict, deadlocking the loop silently.
     """
     if not sha:
         return False
@@ -80,7 +79,7 @@ def has_verdict_for_sha(
         if str(review.get("commit_id") or "") != sha:
             continue
         state = _review_state(review)
-        if state in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}:
+        if state in {"APPROVED", "CHANGES_REQUESTED"}:
             return True
     return False
 
@@ -102,18 +101,19 @@ def latest_substantive_verdict(
     reviews: Sequence[dict[str, Any]],
     reviewer_login: str,
 ) -> ReviewVerdict | None:
-    """Return the latest non-`COMMENTED` review verdict from `reviewer_login`.
+    """Return the latest live verdict review from `reviewer_login`.
 
     Strictly ignores `COMMENTED` reviews (which GitHub generates for in-thread
-    hygiene replies submitted *after* a verdict) and ignores pending/unsubmitted
-    reviews lacking `submitted_at`.
+    hygiene replies submitted *after* a verdict), `PENDING` unsubmitted reviews,
+    and `DISMISSED` reviews (no longer a live verdict), and ignores reviews
+    lacking `submitted_at`.
     """
     candidates: list[tuple[datetime, int, dict[str, Any]]] = []
     for idx, review in enumerate(reviews):
         if _review_author(review) != reviewer_login:
             continue
         state = _review_state(review)
-        if not state or state == "COMMENTED" or state == "PENDING":
+        if not state or state in {"COMMENTED", "PENDING", "DISMISSED"}:
             continue
         submitted_raw = review.get("submitted_at")
         dt = parse_iso8601_utc(submitted_raw if isinstance(submitted_raw, str) else None)
@@ -184,13 +184,20 @@ def is_approved_label_stale(
     reviews: Sequence[dict[str, Any]],
     reviewer_login: str,
     head_committed_at: str | None,
+    live_head_sha: str = "",
 ) -> bool:
     """W5 UTC ISO-8601 timestamp check for `ai-approved` label staleness.
 
-    Returns True (stale — fail-closed) if:
+    Returns True (stale — fail-closed) if any of:
+    - `live_head_sha` is provided and the latest approval's `commit_id` does not
+      exactly match it (approval pinned to an older commit, or missing commit_id),
+    - the latest live verdict from `reviewer_login` is not `APPROVED` (e.g. a later
+      `CHANGES_REQUESTED` supersedes the approval),
     - no `APPROVED` review from `reviewer_login` with a valid `submitted_at` exists,
     - `head_committed_at` is missing or unparseable, OR
-    - the latest approval timestamp is strictly earlier than `head_committed_at`.
+    - the latest approval timestamp is strictly earlier than `head_committed_at`
+      (catches commits pushed after the approval even when the committer date was
+      forged/backdated is handled by the exact commit_id match above).
     """
     head_dt = parse_iso8601_utc(head_committed_at)
     if head_dt is None:
@@ -198,6 +205,14 @@ def is_approved_label_stale(
 
     approval = latest_approval(reviews, reviewer_login)
     if approval is None:
+        return True
+
+    if live_head_sha and approval.commit_id != live_head_sha:
+        return True
+
+    # A later non-comment verdict (e.g. CHANGES_REQUESTED) supersedes the approval.
+    latest = latest_substantive_verdict(reviews, reviewer_login)
+    if latest is None or latest.state != "APPROVED":
         return True
 
     approval_dt = parse_iso8601_utc(approval.submitted_at)

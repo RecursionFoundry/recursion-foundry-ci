@@ -12,7 +12,15 @@ permissions:
 jobs:
   guardrails:
     name: Guardrails
-    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
+    # Fork PRs must never execute on self-hosted runners (shared kernel): force
+    # GitHub-hosted ubuntu-latest whenever the PR head is not from this repository.
+    runs-on: >-
+      ${{
+        (github.event_name == 'push' ||
+          github.event.pull_request.head.repo.full_name == github.repository)
+        && (vars.RUNNER_LABEL || 'ubuntu-latest')
+        || 'ubuntu-latest'
+      }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -156,12 +164,29 @@ jobs:
 
   secret-scan:
     name: Secret Scan
-    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
+    # Fork PRs must never execute on self-hosted runners (shared kernel).
+    runs-on: >-
+      ${{
+        (github.event_name == 'push' ||
+          github.event.pull_request.head.repo.full_name == github.repository)
+        && (vars.RUNNER_LABEL || 'ubuntu-latest')
+        || 'ubuntu-latest'
+      }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
+
+      # The gitleaks configuration itself must come from the trusted default
+      # branch: a PR supplying its own .gitleaks.toml could weaken or allowlist
+      # its own secrets out of the scan.
+      - name: Checkout trusted scanner config (default branch)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: _scanner_config
           persist-credentials: false
 
       - name: Scan full git history with gitleaks
@@ -196,4 +221,4 @@ jobs:
 
           export PATH="${TOOLS}:${PATH}"
           gitleaks version
-          gitleaks detect -v --redact --config .gitleaks.toml --source .
+          gitleaks detect -v --redact --config _scanner_config/.gitleaks.toml --source .

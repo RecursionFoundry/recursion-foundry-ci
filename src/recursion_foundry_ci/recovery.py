@@ -16,6 +16,7 @@ from recursion_foundry_ci.markers import (
     MARKER_REVIEW_ESCALATED,
     MARKER_TEST_FIX_ATTEMPT,
     MARKER_TEST_FIX_ESCALATED,
+    ORCHESTRATION_LOGIN,
     count_marker,
     extract_post_marker_section,
     latest_marker_comment,
@@ -138,9 +139,17 @@ def decide_no_verdict_recovery(
       - If `prior_attempts >= max_retries` -> `escalate` (respecting `already_escalated`).
       - Else if `not retry_token_available` -> `fail_no_token` (do NOT consume retry budget!).
       - Else -> `retrigger` (posts `<!-- ai-review-attempt -->`, re-adds trigger label).
+
+    Retry-budget markers are counted ONLY when authored by the workflow orchestration
+    identity (`GITHUB_TOKEN` -> `github-actions[bot]`); markers in comments from any
+    other account are spoofing attempts and are ignored.
     """
-    prior_attempts = count_marker(comments, MARKER_REVIEW_ATTEMPT)
-    already_escalated = count_marker(comments, MARKER_REVIEW_ESCALATED) > 0
+    prior_attempts = count_marker(
+        comments, MARKER_REVIEW_ATTEMPT, author_login=ORCHESTRATION_LOGIN
+    )
+    already_escalated = (
+        count_marker(comments, MARKER_REVIEW_ESCALATED, author_login=ORCHESTRATION_LOGIN) > 0
+    )
 
     if has_verdict:
         return NoVerdictDecision(
@@ -324,9 +333,17 @@ def decide_ci_remediation_budget(
     comments: Sequence[dict[str, Any]],
     max_retries: int,
 ) -> CiRemediationDecision:
-    """W5 pre-fix decision: start another CI-fix attempt or escalate when budget is exhausted."""
-    prior_attempts = count_marker(comments, MARKER_TEST_FIX_ATTEMPT)
-    already_escalated = count_marker(comments, MARKER_TEST_FIX_ESCALATED) > 0
+    """W5 pre-fix decision: start another CI-fix attempt or escalate when budget is exhausted.
+
+    Budget markers are counted ONLY when authored by the workflow orchestration
+    identity (`github-actions[bot]`); spoofed markers from other accounts are ignored.
+    """
+    prior_attempts = count_marker(
+        comments, MARKER_TEST_FIX_ATTEMPT, author_login=ORCHESTRATION_LOGIN
+    )
+    already_escalated = (
+        count_marker(comments, MARKER_TEST_FIX_ESCALATED, author_login=ORCHESTRATION_LOGIN) > 0
+    )
 
     if prior_attempts >= max_retries:
         return CiRemediationDecision(
@@ -360,8 +377,12 @@ def decide_ci_remediation_post_run(
     config: Config,
 ) -> CiRemediationDecision:
     """W5 post-fix escalation check: escalate if worker failed OR pushed nothing (unchanged SHA)."""
-    prior_attempts = count_marker(comments, MARKER_TEST_FIX_ATTEMPT)
-    already_escalated = count_marker(comments, MARKER_TEST_FIX_ESCALATED) > 0
+    prior_attempts = count_marker(
+        comments, MARKER_TEST_FIX_ATTEMPT, author_login=ORCHESTRATION_LOGIN
+    )
+    already_escalated = (
+        count_marker(comments, MARKER_TEST_FIX_ESCALATED, author_login=ORCHESTRATION_LOGIN) > 0
+    )
     has_needs_human = config.labels.needs_human in set(live_labels)
 
     if worker_outcome.strip().lower() != "success":

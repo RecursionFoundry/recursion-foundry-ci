@@ -84,9 +84,10 @@ class LimitsConfig:
 @dataclass(frozen=True)
 class SecurityConfig:
     protected_paths: tuple[str, ...] = (
-        r"^.github/",
-        r"^.opencode/",
-        r"^.agentic-ci.toml$",
+        r"^\.github/",
+        r"^\.opencode/",
+        r"^\.gitleaks\.toml$",
+        r"^\.agentic-ci\.toml$",
     )
 
 
@@ -319,6 +320,12 @@ def parse_config(data: dict[str, Any]) -> Config:
             checks_raw, "poll_timeout_seconds", 1800, "checks", minimum=1
         ),
     )
+    if not checks.required:
+        # Fail closed: with no required checks, every gate would evaluate vacuously green.
+        raise ConfigError(
+            "[checks].required must list at least one required check-run name "
+            "(an empty set would make every CI gate vacuously green)"
+        )
 
     limits_raw = _expect_section(data, "limits")
     _check_unknown_keys(

@@ -12,6 +12,7 @@ from recursion_foundry_ci.config import Config
 from recursion_foundry_ci.github import GitHubAPIError, GitHubClient
 from recursion_foundry_ci.markers import (
     MARKER_WATCHDOG_FLAGGED,
+    ORCHESTRATION_LOGIN,
     count_marker,
     latest_marker_timestamp,
 )
@@ -264,8 +265,17 @@ def evaluate_watchdog_candidate(
             latest_verdict_id=verdict.review_id,
         )
 
-    flag_count = count_marker(comments, MARKER_WATCHDOG_FLAGGED)
-    last_flag_ts = latest_marker_timestamp(comments, MARKER_WATCHDOG_FLAGGED) or ""
+    # Watchdog flag markers are posted by the workflow's `GITHUB_TOKEN`; count only
+    # markers authored by that identity so a spoofed comment can never silence W6.
+    flag_count = count_marker(
+        comments, MARKER_WATCHDOG_FLAGGED, author_login=ORCHESTRATION_LOGIN
+    )
+    last_flag_ts = (
+        latest_marker_timestamp(
+            comments, MARKER_WATCHDOG_FLAGGED, author_login=ORCHESTRATION_LOGIN
+        )
+        or ""
+    )
 
     reflag = False
     if flag_count > 0:

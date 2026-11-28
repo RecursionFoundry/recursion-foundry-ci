@@ -50,9 +50,20 @@ def test_marker_utilities() -> None:
     assert has_marker_from_author(comments, MARKER_DEFERRED_WORKFLOWS, "ci-worker[bot]") is True
     assert has_marker_from_author(comments, MARKER_DEFERRED_WORKFLOWS, "other[bot]") is False
     assert latest_marker_timestamp(comments, MARKER_WATCHDOG_FLAGGED) == "2026-10-03T01:00:00Z"
+    # Marker anchored to the first line: the trailing disclosure section is spliced.
+    assert (
+        extract_post_marker_section(
+            f"{MARKER_DEFERRED_WORKFLOWS}\n### Deferred\n- Add CI step\n",
+            MARKER_DEFERRED_WORKFLOWS,
+        )
+        == "### Deferred\n- Add CI step"
+    )
+    # Mid-body markers are NOT a splice source (R-26): the contract requires the
+    # marker on the first line of the comment, so echoed/embedded markers extract
+    # nothing.
     assert (
         extract_post_marker_section(comments[1]["body"], MARKER_DEFERRED_WORKFLOWS)
-        == "### Deferred\n- Add CI step"
+        == ""
     )
 
 

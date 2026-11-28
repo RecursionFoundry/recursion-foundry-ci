@@ -22,13 +22,17 @@ jobs:
       github.event.workflow_run.event == 'pull_request' &&
       github.event.workflow_run.head_repository.full_name == github.repository
     permissions:
-      contents: write
+      contents: read
       pull-requests: write
       issues: write
       checks: read
       statuses: read
     concurrency:
-      group: ci-review-gate-${{ github.event.workflow_run.id }}
+      # Key on the PR branch (not workflow_run.id): two CI completions for the same
+      # branch must never produce two concurrent CI-fix workers racing on one branch.
+      # cancel-in-progress cancels a stale in-flight remediation when a newer CI run
+      # for the same branch completes.
+      group: ci-review-gate-${{ github.event.workflow_run.head_branch }}
       cancel-in-progress: true
     steps:
       # Trusted control-plane checkout from default branch: never execute actions,
@@ -83,9 +87,38 @@ jobs:
           rf-ci --config _control_plane/.agentic-ci.toml --github-output "$GITHUB_OUTPUT" \
             preflight-pr --repo "$GH_REPO" --pr "$PR_NUMBER" --require-ai-pr
 
+      - name: Escalate when preflight detected workflow-changes
+        if: >-
+          steps.pr.outputs.skip != 'true' &&
+          steps.preflight.outputs.escalate == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
+          REASON: ${{ steps.preflight.outputs.reason }}
+          RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          HITL_WEBHOOK_URL: ${{ secrets.HITL_WEBHOOK_URL }}
+          PR_URL: ${{ github.server_url }}/${{ github.repository }}/pull/${{ steps.pr.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/ai-review-requested" --method DELETE 2>/dev/null || true
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/ai-review-pending" --method DELETE 2>/dev/null || true
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/ai-approved" --method DELETE 2>/dev/null || true
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=needs-human"
+          gh pr comment "$PR_NUMBER" \
+            --body "W5 blocked (${REASON}): this PR or its linked issue requires protected-path / workflow changes and must be completed manually. Marked \`needs-human\`."
+          rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
+            "W5 blocked on PR #${PR_NUMBER} (${REASON}). Human implementation required." \
+            --repo "$GH_REPO" --issue "$PR_NUMBER" || true
+          exit 1
+
       - name: Inspect approval staleness and compute gate eligibility
         id: gate-state
-        if: steps.pr.outputs.skip != 'true' && steps.preflight.outputs.is_fork != 'true'
+        if: >-
+          steps.pr.outputs.skip != 'true' &&
+          steps.preflight.outputs.is_fork != 'true' &&
+          steps.preflight.outputs.escalate != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
@@ -147,7 +180,7 @@ jobs:
           steps.gate-state.outputs.has_approved == 'true' &&
           steps.gate-state.outputs.approved_stale == 'true'
         env:
-          GH_TOKEN: ${{ steps.orchestration-token.outputs.token }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
         run: |
           set -euo pipefail
@@ -190,7 +223,7 @@ jobs:
           steps.gate-state.outputs.process_ci == 'true' &&
           steps.ci.outputs.all_green != 'true'
         env:
-          GH_TOKEN: ${{ steps.orchestration-token.outputs.token }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
         run: |
           set -euo pipefail
@@ -219,7 +252,10 @@ jobs:
           steps.ci.outputs.all_green != 'true' &&
           steps.budget.outputs.escalate == 'true'
         env:
-          GH_TOKEN: ${{ steps.orchestration-token.outputs.token }}
+          # GITHUB_TOKEN: needs-human labeling + escalation comments are non-recursive
+          # housekeeping and must never come from an App identity that could trigger
+          # other workflows (and keeps marker authorship uniformly github-actions[bot]).
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
           MAX_RETRIES: ${{ steps.budget.outputs.max_retries }}
           ALREADY_ESCALATED: ${{ steps.budget.outputs.already_escalated }}
@@ -253,7 +289,7 @@ jobs:
           steps.ci.outputs.all_green != 'true' &&
           steps.budget.outputs.run_fix == 'true'
         env:
-          GH_TOKEN: ${{ steps.orchestration-token.outputs.token }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
           NEXT_ATTEMPT: ${{ steps.budget.outputs.next_attempt }}
           MAX_RETRIES: ${{ steps.budget.outputs.max_retries }}
@@ -328,6 +364,19 @@ jobs:
           RUN_URL: ${{ steps.pr.outputs.run_url }}
           CI_DETAILS: ${{ steps.ci.outputs.details }}
           REPO: ${{ github.repository }}
+
+      - name: Reinstall rf-ci from trusted control plane (post-agent integrity)
+        if: >-
+          always() &&
+          steps.gate-state.outputs.process_ci == 'true' &&
+          steps.budget.outputs.run_fix == 'true'
+        run: |
+          set -euo pipefail
+          # The agent process shares a UID with the installed rf-ci package; a
+          # prompt-injected agent could patch site-packages to neutralize the
+          # post-agent guards. Force-reinstalling from the trusted control plane
+          # restores a known-good binary before any post-agent rf-ci invocation.
+          python3 -m pip install --no-cache-dir --no-deps --force-reinstall ./_control_plane
 
       - name: Safety net — scan live PR files for protected-path violations
         id: safety-net

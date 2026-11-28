@@ -210,7 +210,54 @@ runs:
           echo "commit_author_email=${AUTHOR_EMAIL}"
         } >> "$GITHUB_OUTPUT"
 
-    # 3. Worker-only git credentials & configurable commit author setup
+    # 3. Sanitize untrusted runtime configuration discovered from the working tree
+    #
+    # OpenCode discovers agent definitions (.opencode/agents/*.md), TypeScript
+    # plugins (.opencode/plugin/*.ts), skills, and project opencode.json from the
+    # current working directory and deep-merges them over the control-plane config.
+    # A PR can therefore ship its own agent instructions or plugin code that runs
+    # BEFORE any guard. When the agent's working directory is not the trusted
+    # control plane, strip untrusted runtime config and copy the trusted set in.
+    # This must run before the setup hook so admin-invoked tooling inside the
+    # worktree also cannot trip over untrusted runtime config.
+    - name: Sanitize untrusted agent runtime config from worktree
+      if: ${{ inputs.runtime == 'opencode' }}
+      shell: bash
+      env:
+        CP_DIR: ${{ steps.paths.outputs.control_plane_dir }}
+        WORK_DIR: ${{ steps.paths.outputs.working_directory }}
+      run: |
+        set -euo pipefail
+        if [ "$WORK_DIR" = "$CP_DIR" ]; then
+          echo "Working directory is the control plane; nothing to sanitize."
+          exit 0
+        fi
+        rm -rf "$WORK_DIR/.opencode" "$WORK_DIR/opencode.json" "$WORK_DIR/opencode.jsonc" \
+          "$WORK_DIR/.opencode.json" "$WORK_DIR/.opencode.jsonc"
+        if [ -d "$CP_DIR/.opencode" ]; then
+          cp -a "$CP_DIR/.opencode" "$WORK_DIR/.opencode"
+          echo "Copied trusted control-plane .opencode into the worktree."
+        else
+          echo "::warning::Control plane has no .opencode directory; agent will run with OpenCode defaults in the worktree." >&2
+        fi
+
+    # 4. Optional caller-supplied setup hook (replaces hardcoded language/DB bootstrap)
+    #
+    # Deliberately runs BEFORE any git credential is written to the worktree: the
+    # setup command executes caller/admin-controlled logic (repo `vars`), but it runs
+    # inside the PR worktree, so keeping it token-free and credential-file-free
+    # removes any incentive or ability for setup-time code to harvest the App token.
+    - name: Run caller setup hook
+      if: ${{ inputs.setup-command != '' }}
+      shell: bash
+      working-directory: ${{ steps.paths.outputs.working_directory }}
+      env:
+        RF_CI_SETUP_COMMAND: ${{ inputs.setup-command }}
+      run: |
+        set -euo pipefail
+        bash -euo pipefail -c "$RF_CI_SETUP_COMMAND"
+
+    # 5. Worker-only git credentials & configurable commit author setup
     - name: Configure git credentials (worker only)
       if: ${{ inputs.agent == 'worker' }}
       shell: bash
@@ -227,18 +274,7 @@ runs:
         git -C "$WORK_DIR" config --local user.name "$AUTHOR_NAME"
         git -C "$WORK_DIR" config --local user.email "$AUTHOR_EMAIL"
 
-    # 4. Optional caller-supplied setup hook (replaces hardcoded language/DB bootstrap)
-    - name: Run caller setup hook
-      if: ${{ inputs.setup-command != '' }}
-      shell: bash
-      working-directory: ${{ steps.paths.outputs.working_directory }}
-      env:
-        RF_CI_SETUP_COMMAND: ${{ inputs.setup-command }}
-      run: |
-        set -euo pipefail
-        bash -euo pipefail -c "$RF_CI_SETUP_COMMAND"
-
-    # 5. Strict allowlisted prompt rendering via rf-ci render-prompt (never bare envsubst)
+    # 6. Strict allowlisted prompt rendering via rf-ci render-prompt (never bare envsubst)
     - name: Render prompt with rf-ci render-prompt
       id: prompt
       shell: bash
@@ -249,7 +285,8 @@ runs:
       run: |
         set -euo pipefail
         mkdir -p /tmp/opencode
-        OUT_FILE="/tmp/opencode/rf-ci-prompt-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}.md"
+        PROMPT_DIR="$(mktemp -d /tmp/opencode/prompt-XXXXXXXX)"
+        OUT_FILE="${PROMPT_DIR}/rendered.md"
         CMD=(rf-ci render-prompt --template "$PROMPT_PATH" --allow "$ALLOW_VARS" --output "$OUT_FILE")
         if [ -n "$REQUIRE_VARS" ]; then
           CMD+=(--require "$REQUIRE_VARS")
@@ -257,7 +294,7 @@ runs:
         "${CMD[@]}" >/dev/null
         echo "file=${OUT_FILE}" >> "$GITHUB_OUTPUT"
 
-    # 6. Prepare OpenCode CI configuration when runtime == 'opencode'
+    # 7. Prepare OpenCode CI configuration when runtime == 'opencode'
     - name: Prepare OpenCode runtime config
       if: ${{ inputs.runtime == 'opencode' }}
       id: opencode-cfg
@@ -292,7 +329,7 @@ runs:
           } >> "$GITHUB_ENV"
         fi
 
-    # 7. Invoke pluggable agent runtime under process-group timeout -k 30s
+    # 8. Invoke pluggable agent runtime under process-group timeout -k 30s
     - name: Execute agent runtime
       shell: bash
       working-directory: ${{ steps.paths.outputs.working_directory }}
@@ -325,6 +362,13 @@ runs:
       run: |
         set -euo pipefail
 
+        # Scrub GitHub Actions runner file-pointers from the agent's environment:
+        # a prompt-injected agent that can append to $GITHUB_PATH (or forge outputs
+        # via $GITHUB_ENV/$GITHUB_OUTPUT) controls every post-agent verification
+        # step. The agent never needs to mutate runner state.
+        unset GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH GITHUB_STEP_SUMMARY GITHUB_STATE \
+          || true
+
         if ! [[ "$RF_CI_TIMEOUT_MINUTES" =~ ^[0-9]+$ ]] || [ "$RF_CI_TIMEOUT_MINUTES" -lt 1 ]; then
           echo "::error::timeout-minutes must be a positive integer, got: $RF_CI_TIMEOUT_MINUTES" >&2
           exit 1
@@ -334,18 +378,24 @@ runs:
 
         case "$RF_CI_RUNTIME" in
           opencode)
-            if command -v opencode >/dev/null 2>&1 \
-              && [ "$(opencode --version 2>/dev/null || true)" = "opencode v${OPENCODE_VERSION}" ]; then
-              CMD=(opencode)
-            else
-              CMD=(npx --yes "@opencode/cli@${OPENCODE_VERSION}")
-            fi
             ARGS=(run --standalone --agent "$RF_CI_AGENT")
             if [ -n "$RF_CI_MODEL" ]; then
               ARGS+=(--model "$RF_CI_MODEL")
             fi
             ARGS+=("$PROMPT_CONTENT")
-            timeout -k 30s "${RF_CI_TIMEOUT_MINUTES}m" "${CMD[@]}" "${ARGS[@]}"
+            if command -v opencode >/dev/null 2>&1 \
+              && [ "$(opencode --version 2>/dev/null || true)" = "opencode v${OPENCODE_VERSION}" ]; then
+              timeout -k 30s "${RF_CI_TIMEOUT_MINUTES}m" opencode "${ARGS[@]}"
+            else
+              # npx fallback: run with npm project-config discovery disabled so a
+              # PR-supplied .npmrc (registry=, script-shell=, etc.) in the untrusted
+              # worktree cannot inject code execution or redirect package fetches.
+              # Only the pinned registry default is honored.
+              timeout -k 30s "${RF_CI_TIMEOUT_MINUTES}m" env \
+                NPM_CONFIG_USERCONFIG=/dev/null \
+                NPM_CONFIG_GLOBALCONFIG=/dev/null \
+                npx --yes "@opencode/cli@${OPENCODE_VERSION}" "${ARGS[@]}"
+            fi
             ;;
 
           claude-code)
@@ -386,3 +436,17 @@ runs:
             exit 1
             ;;
         esac
+
+    # 9. Remove worker git credentials as soon as the agent exits (success or failure)
+    # so the base64 App token in .git/config never outlives the agent step.
+    - name: Remove worker git credentials
+      if: ${{ always() && inputs.agent == 'worker' }}
+      shell: bash
+      env:
+        WORK_DIR: ${{ steps.paths.outputs.working_directory }}
+      run: |
+        set -euo pipefail
+        if [ -d "$WORK_DIR/.git" ]; then
+          git -C "$WORK_DIR" config --local --unset-all \
+            'http.https://github.com/.extraheader' 2>/dev/null || true
+        fi

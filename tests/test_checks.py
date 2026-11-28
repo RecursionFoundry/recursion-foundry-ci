@@ -101,3 +101,14 @@ def test_wait_for_checks_polls_to_green_fast_fails_and_times_out(
     res_timeout = wait_for_checks(fake_client, "org/repo", "sha-slow", cfg, monotonic=clock, sleep=sleep)
     assert res_timeout.timed_out is True
     assert res_timeout.all_green is False
+
+
+def test_empty_required_checks_fail_closed() -> None:
+    """An empty required-checks set must never evaluate green (R-09)."""
+    eval_res = evaluate_checks(
+        [{"name": "Anything", "status": "completed", "conclusion": "success"}],
+        (),
+    )
+    assert eval_res.all_green is False
+    assert eval_res.all_complete is False
+    assert eval_res.any_failed is False

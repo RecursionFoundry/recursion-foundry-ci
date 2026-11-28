@@ -3,10 +3,18 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from typing import Any
 
 # Hidden HTML comment markers used for idempotent state tracking across runs.
 MARKER_DEFERRED_WORKFLOWS = "<!-- ai-deferred-workflows -->"
+
+# Login that posts workflow-orchestration marker comments (retry budgets, escalations,
+# watchdog flags). All orchestration marker comments are intentionally posted with the
+# per-job `GITHUB_TOKEN` (never a GitHub App token) so their author identity is fixed
+# and recovery/watchdog marker counting can strictly filter on it. Spoofed markers
+# posted by any other account are ignored (see recovery.py / watchdog.py).
+ORCHESTRATION_LOGIN = "github-actions[bot]"
 MARKER_REVIEW_ATTEMPT = "<!-- ai-review-attempt -->"
 MARKER_REVIEW_ESCALATED = "<!-- ai-review-escalated -->"
 MARKER_TEST_FIX_ATTEMPT = "<!-- ai-test-fix-attempt -->"
@@ -60,13 +68,33 @@ def has_marker_from_author(
     return count_marker(comments, marker, author_login=author_login) > 0
 
 
+def _parse_comment_timestamp(value: str) -> float:
+    """Best-effort parse of an ISO-8601 timestamp into an epoch float (-inf when unparseable).
+
+    Sorting raw ISO strings misorders timestamps that carry sub-second precision or
+    non-UTC offsets; comparing parsed instants is deterministic.
+    """
+    if not value:
+        return float("-inf")
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return float("-inf")
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.timestamp()
+
+
 def latest_marker_comment(
     comments: Sequence[dict[str, Any]],
     marker: str,
     *,
     author_login: str | None = None,
 ) -> dict[str, Any] | None:
-    """Return the most recent comment containing `marker` (by `created_at`, else list order)."""
+    """Return the most recent comment containing `marker` (by parsed timestamp, else list order)."""
     matches = [
         comment
         for comment in comments
@@ -76,7 +104,7 @@ def latest_marker_comment(
     if not matches:
         return None
     if any(_comment_timestamp(c) for c in matches):
-        return max(matches, key=_comment_timestamp)
+        return max(matches, key=lambda c: (_parse_comment_timestamp(_comment_timestamp(c)),))
     return matches[-1]
 
 
@@ -95,17 +123,14 @@ def latest_marker_timestamp(
 
 
 def extract_post_marker_section(body: str, marker: str) -> str:
-    """Extract all lines strictly following the first line containing `marker`.
+    """Extract all lines strictly following `marker` when it appears on the FIRST line.
 
-    Matches the `awk '/marker/{found=1; next} found'` semantics used for
-    deferred-work disclosure sections.
+    The prompt contract requires the marker comment to start with the marker on its
+    own first line (`w1-implement.md`, `w3-address-feedback.md`). Anchoring to the
+    first line prevents a marker echoed mid-body (in LLM-generated or attacker-
+    influenced text) from splicing an arbitrary trailing section into the PR body.
     """
     lines = body.splitlines()
-    found = False
-    collected: list[str] = []
-    for line in lines:
-        if found:
-            collected.append(line)
-        elif marker in line:
-            found = True
-    return "\n".join(collected).strip()
+    if not lines or marker not in lines[0]:
+        return ""
+    return "\n".join(lines[1:]).strip()

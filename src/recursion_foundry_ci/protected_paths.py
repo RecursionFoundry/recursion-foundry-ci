@@ -9,6 +9,10 @@ from typing import Any
 
 from recursion_foundry_ci.github import GitHubAPIError, GitHubClient
 
+# GitHub's compare API returns at most 300 file entries per response with no
+# truncation indicator; at/above this cap the file list may be incomplete.
+_COMPARE_API_FILE_CAP = 300
+
 
 @dataclass(frozen=True)
 class ProtectedPathsResult:
@@ -73,13 +77,25 @@ def scan_compare_protected_paths(
     head: str,
     patterns: Sequence[str],
 ) -> ProtectedPathsResult:
-    """Scan `base...head` via the GitHub compare API (used by W1 post-push safety net)."""
+    """Scan `base...head` via the GitHub compare API (used by W1 post-push safety net).
+
+    The compare API returns at most 300 file entries with no truncation flag. A diff
+    at or above that cap may silently omit protected-path changes, so fail closed
+    instead of scanning a partial file list.
+    """
     comparison = client.compare_commits(repo, base, head)
     if "files" not in comparison:
         raise GitHubAPIError(
             f"Compare response for {repo} {base}...{head} missing 'files' list (fail-closed)"
         )
-    filenames = _extract_filenames(comparison["files"], f"compare({base}...{head})")
+    files = comparison["files"]
+    if isinstance(files, list) and len(files) >= _COMPARE_API_FILE_CAP:
+        raise GitHubAPIError(
+            f"Compare response for {repo} {base}...{head} returned {len(files)} files "
+            f"(>= cap {_COMPARE_API_FILE_CAP}); the diff may be truncated — refusing to "
+            "scan a partial file list (fail-closed). Use the paginated PR files API instead."
+        )
+    filenames = _extract_filenames(files, f"compare({base}...{head})")
     return find_protected_path_violations(filenames, patterns)
 
 

@@ -78,6 +78,14 @@ def evaluate_checks(
     `(started_at or created_at)` (matching GitHub re-run semantics).
     """
     green_set = set(green_conclusions)
+    if not required_checks:
+        # Fail closed: an empty required-checks set must never evaluate as green.
+        return CheckEvaluation(
+            all_complete=False,
+            all_green=False,
+            any_failed=False,
+            checks=(),
+        )
     by_name: dict[str, list[dict[str, Any]]] = {}
     for run in check_runs:
         name = run.get("name")

@@ -303,8 +303,22 @@ def _split_csv_list(items: list[str]) -> list[str]:
     return result
 
 
-def _parse_var_assignments(items: list[str]) -> dict[str, str]:
-    values = dict(os.environ)
+def _parse_var_assignments(
+    items: list[str], allowed_vars: list[str] | None = None
+) -> dict[str, str]:
+    """Build render values from explicit `--var KEY=VALUE` assignments.
+
+    When `allowed_vars` is provided, only allowlisted variable names may be seeded
+    from `os.environ` — the process environment can carry secrets (`GH_TOKEN`,
+    `LLM_API_KEY`, HITL tokens), and seeding the full environment means one
+    mis-allowlisted `${NAME}` in a template would leak that secret into a prompt.
+    """
+    values: dict[str, str] = {}
+    if allowed_vars is not None:
+        for name in allowed_vars:
+            env_val = os.environ.get(name)
+            if env_val is not None:
+                values[name] = env_val
     for item in items:
         if "=" not in item:
             raise ValueError(f"--var expects KEY=VALUE, got {item!r}")
@@ -341,7 +355,7 @@ def run_cli(
             template_text = template_path.read_text(encoding="utf-8")
             allowed = _split_csv_list(args.allow)
             required = _split_csv_list(args.require)
-            values = _parse_var_assignments(args.var)
+            values = _parse_var_assignments(args.var, allowed_vars=allowed)
             rendered = render_prompt(
                 template_text,
                 values=values,
@@ -415,13 +429,18 @@ def run_cli(
         if args.command == "evaluate-checks":
             repo = _resolve_repo(args.repo)
             gh = get_client()
-            if args.wait:
-                eval_res = wait_for_checks(gh, repo, args.ref, config.checks)
-            else:
-                eval_res = evaluate_checks_live(gh, repo, args.ref, config.checks)
+            try:
+                if args.wait:
+                    eval_res = wait_for_checks(gh, repo, args.ref, config.checks)
+                else:
+                    eval_res = evaluate_checks_live(gh, repo, args.ref, config.checks)
+            except GitHubAPIError as exc:
+                # Exit 2 distinguishes an API/network outage from red CI (exit 1) so
+                # callers never mistake an outage for failing checks (or vice versa).
+                err.write(f"ERROR: {exc}\n")
+                return 2
             _emit_json(eval_res.to_dict(), stdout=out, github_output=args.github_output)
             return 0 if eval_res.all_green else 1
-
         if args.command == "review-state":
             repo = _resolve_repo(args.repo)
             gh = get_client()
@@ -450,7 +469,7 @@ def run_cli(
                 commit_obj = gh.get_commit(repo, live_head_sha)
                 head_committed_at = extract_commit_timestamp(commit_obj)
                 approved_label_stale = is_approved_label_stale(
-                    reviews, config.bots.reviewer_login, head_committed_at
+                    reviews, config.bots.reviewer_login, head_committed_at, live_head_sha
                 )
 
             payload: dict[str, Any] = {

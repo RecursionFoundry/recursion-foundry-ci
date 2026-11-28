@@ -95,6 +95,51 @@ def parse_next_link(link_header: str | None) -> str | None:
     return match.group(1) if match else None
 
 
+def _is_same_origin(url: str, api_url: str) -> bool:
+    """Return True when `url` shares scheme and netloc with `api_url`.
+
+    `Link: rel="next"` pagination URLs come from response bodies/headers and must
+    never redirect the bearer token to a foreign origin.
+    """
+    try:
+        got = urllib.parse.urlsplit(url)
+        expected = urllib.parse.urlsplit(api_url)
+    except ValueError:
+        return False
+    return (
+        got.scheme.lower() == expected.scheme.lower()
+        and got.netloc.lower() == expected.netloc.lower()
+    )
+
+
+class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Redirect handler that never forwards the Authorization header cross-origin.
+
+    urllib's default handler copies request headers (including `Authorization:
+    Bearer ...`) to every redirect target up to its hop limit; a hostile or
+    compromised upstream endpoint could otherwise harvest the token.
+    """
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None:
+            origin = urllib.parse.urlsplit(req.full_url)
+            target = urllib.parse.urlsplit(newurl)
+            if (origin.netloc.lower() or "") != (target.netloc.lower() or ""):
+                with contextlib.suppress(KeyError):
+                    del new_req.headers["Authorization"]
+                    del new_req.headers["Authorization".lower()]
+        return new_req
+
+
 def _encode_path_segment(value: str) -> str:
     return urllib.parse.quote(value, safe="")
 
@@ -105,6 +150,10 @@ class UrllibGitHubClient:
     Every list endpoint follows `Link: <...>; rel="next"` headers automatically so
     callers never suffer partial-page truncation bugs.
     """
+
+    # Safety cap on `Link: rel="next"` pagination traversal: prevents self-
+    # referential/hostile Link headers from looping forever (fail-closed).
+    MAX_PAGES = 50
 
     def __init__(
         self,
@@ -117,9 +166,19 @@ class UrllibGitHubClient:
         if not token or not token.strip():
             raise GitHubAPIError("GitHub API token is required and cannot be empty")
         self._token = token.strip()
+        if not api_url.lower().startswith("https://"):
+            # The bearer token must never be sent over plaintext transport.
+            raise GitHubAPIError(
+                f"GitHub API URL must use https:// (got {api_url!r})"
+            )
         self._api_url = api_url.rstrip("/")
         self._timeout_s = timeout_s
         self._user_agent = user_agent
+        self._opener = urllib.request.build_opener(_SameOriginRedirectHandler)
+
+    def _open(self, req: urllib.request.Request) -> Any:
+        """Perform the HTTP request via the hardened opener (patchable seam for tests)."""
+        return self._opener.open(req, timeout=self._timeout_s)
 
     @classmethod
     def from_env(cls, *, token_env: str = "GH_TOKEN") -> UrllibGitHubClient:
@@ -165,6 +224,11 @@ class UrllibGitHubClient:
         allow_404: bool = False,
     ) -> tuple[Any, dict[str, str], int]:
         url = self._build_url(path_or_url, params)
+        if not _is_same_origin(url, self._api_url):
+            raise GitHubAPIError(
+                f"Refusing to send an authenticated request to a non-API origin: {url}",
+                url=url,
+            )
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
         req = urllib.request.Request(
             url,
@@ -173,7 +237,7 @@ class UrllibGitHubClient:
             method=method,
         )
         try:
-            with urllib.request.urlopen(req, timeout=self._timeout_s) as resp:
+            with self._open(req) as resp:
                 status = getattr(resp, "status", 200)
                 raw_bytes = resp.read()
                 resp_headers = {k.lower(): v for k, v in resp.headers.items()}
@@ -224,8 +288,25 @@ class UrllibGitHubClient:
         next_url: str | None = path
         next_params: dict[str, Any] | None = dict(params or {})
         next_params.setdefault("per_page", 100)
+        pages_followed = 0
 
         while next_url is not None:
+            # Relative paths resolve against the API origin inside _request (which
+            # re-checks origin after URL construction); only absolute Link URLs need
+            # an explicit pre-flight origin check here.
+            if next_url.startswith(("http://", "https://")) and not _is_same_origin(
+                next_url, self._api_url
+            ):
+                raise GitHubAPIError(
+                    "Refusing to follow pagination Link to a non-API origin: "
+                    f"{next_url} (API origin: {self._api_url})"
+                )
+            if pages_followed >= self.MAX_PAGES:
+                raise GitHubAPIError(
+                    f"Pagination exceeded {self.MAX_PAGES} pages starting at {path}; "
+                    "refusing to continue (possible self-referential Link header)."
+                )
+            pages_followed += 1
             data, headers, _ = self._request("GET", next_url, params=next_params)
             next_params = None  # Query params are already embedded in `Link` next URLs.
             if envelope_key is not None:

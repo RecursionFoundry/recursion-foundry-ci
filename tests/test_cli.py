@@ -207,12 +207,12 @@ def test_cli_rf_ci_config_env_override_and_flag_precedence(
 ) -> None:
     env_cfg = tmp_path / "control-plane.toml"
     env_cfg.write_text(
-        '[repo]\ndefault_branch = "from-env"\n',
+        '[repo]\ndefault_branch = "from-env"\n\n[checks]\nrequired = ["Guardrails"]\n',
         encoding="utf-8",
     )
     flag_cfg = tmp_path / "explicit.toml"
     flag_cfg.write_text(
-        '[repo]\ndefault_branch = "from-flag"\n',
+        '[repo]\ndefault_branch = "from-flag"\n\n[checks]\nrequired = ["Guardrails"]\n',
         encoding="utf-8",
     )
 
@@ -237,7 +237,7 @@ def test_cli_hitl_backend_env_override_empty_fallback_and_flag_precedence(
 ) -> None:
     cfg_path = tmp_path / "agentic.toml"
     cfg_path.write_text(
-        '[hitl]\nbackend = "github_comment"\n',
+        '[checks]\nrequired = ["Guardrails"]\n\n[hitl]\nbackend = "github_comment"\n',
         encoding="utf-8",
     )
 

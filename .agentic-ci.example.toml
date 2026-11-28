@@ -37,9 +37,10 @@ watchdog_max_prs = 25
 
 [security]
 protected_paths = [
-  "^.github/",
-  "^.opencode/",
-  "^.agentic-ci.toml$",
+  "^\\.github/",
+  "^\\.opencode/",
+  "^\\.gitleaks\\.toml$",
+  "^\\.agentic-ci\\.toml$",
 ]
 
 [agent]

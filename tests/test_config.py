@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from recursion_foundry_ci.config import Config, ConfigError, load_config, parse_config
+from recursion_foundry_ci.config import ConfigError, load_config, parse_config
 
 
 def test_load_repo_example_and_dogfood_configs() -> None:
@@ -20,17 +20,20 @@ def test_load_repo_example_and_dogfood_configs() -> None:
     assert example.limits.review_round_limit == 7
     assert example.hitl.backend == "github_comment"
     assert example.security.protected_paths == (
-        "^.github/",
-        "^.opencode/",
-        "^.agentic-ci.toml$",
+        "^\\.github/",
+        "^\\.opencode/",
+        "^\\.gitleaks\\.toml$",
+        "^\\.agentic-ci\\.toml$",
     )
     assert dogfood.checks.required == ("Guardrails", "Secret Scan")
     assert dogfood.to_dict()["repo"]["default_branch"] == "main"
 
 
 def test_parse_empty_config_uses_defaults() -> None:
-    cfg = parse_config({})
-    assert cfg == Config()
+    # The empty config no longer parses: [checks].required is mandatory (fail-closed,
+    # an empty required set would make every CI gate vacuously green).
+    with pytest.raises(ConfigError, match=r"\[checks\]\.required"):
+        parse_config({})
 
 
 def test_missing_file_raises_config_error(tmp_path: Path) -> None:
@@ -53,15 +56,22 @@ def test_unknown_section_and_key_rejected() -> None:
 
 
 def test_type_and_range_validation() -> None:
+    # Every partial config must include a valid [checks] section: parse_config
+    # rejects a missing/empty required-checks list (fail-closed).
+    valid_checks = {"checks": {"required": ["Guardrails"]}}
     with pytest.raises(ConfigError, match="must be a boolean"):
-        parse_config({"repo": {"allow_fork_prs": "yes"}})
+        parse_config({"repo": {"allow_fork_prs": "yes"}, **valid_checks})
     with pytest.raises(ConfigError, match="must be an integer"):
-        parse_config({"limits": {"review_round_limit": True}})
+        parse_config({"limits": {"review_round_limit": True}, **valid_checks})
     with pytest.raises(ConfigError, match=">= 1"):
-        parse_config({"limits": {"review_round_limit": 0}})
+        parse_config({"limits": {"review_round_limit": 0}, **valid_checks})
     with pytest.raises(ConfigError, match="must be one of"):
-        parse_config({"hitl": {"backend": "carrier_pigeon"}})
+        parse_config({"hitl": {"backend": "carrier_pigeon"}, **valid_checks})
     with pytest.raises(ConfigError, match="Invalid regex"):
-        parse_config({"security": {"protected_paths": ["[unclosed"]}})
+        parse_config({"security": {"protected_paths": ["[unclosed"]}, **valid_checks})
     with pytest.raises(ConfigError, match="must not be empty"):
-        parse_config({"checks": {"green_conclusions": []}})
+        parse_config({"checks": {"required": ["Guardrails"], "green_conclusions": []}})
+    with pytest.raises(ConfigError, match=r"\[checks\]\.required"):
+        parse_config({"checks": {"required": []}})
+    with pytest.raises(ConfigError, match=r"\[checks\]\.required"):
+        parse_config({"checks": {}})

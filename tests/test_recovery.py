@@ -21,6 +21,48 @@ from recursion_foundry_ci.recovery import (
     decide_pr_body,
 )
 
+ORCH = "github-actions[bot]"
+
+
+def test_recovery_markers_ignore_spoofed_authors() -> None:
+    """Any commenter can post HTML marker text; only the orchestration identity counts."""
+    spoofed = [
+        {"body": f"{MARKER_REVIEW_ATTEMPT}\nx", "user": {"login": "random-user"}},
+        {"body": f"{MARKER_REVIEW_ATTEMPT}\ny", "user": {"login": "random-user"}},
+    ]
+    decision = decide_no_verdict_recovery(
+        has_verdict=False,
+        primary_exit_code=1,
+        in_job_retry_attempted=True,
+        comments=spoofed,
+        max_retries=2,
+        retry_token_available=True,
+    )
+    # Spoofed markers do NOT exhaust the retry budget.
+    assert decision.action == "retrigger"
+    assert decision.prior_attempts == 0
+    assert decision.next_attempt == 1
+
+    w5_spoofed = decide_ci_remediation_budget(
+        [
+            {"body": f"{MARKER_TEST_FIX_ATTEMPT}\nx", "user": {"login": "random-user"}},
+            {"body": f"{MARKER_TEST_FIX_ATTEMPT}\ny", "user": {"login": "random-user"}},
+        ],
+        max_retries=2,
+    )
+    assert w5_spoofed.action == "run_fix"
+    assert w5_spoofed.prior_attempts == 0
+
+    trusted = decide_ci_remediation_budget(
+        [
+            {"body": f"{MARKER_TEST_FIX_ATTEMPT}\nx", "user": {"login": ORCH}},
+            {"body": f"{MARKER_TEST_FIX_ATTEMPT}\ny", "user": {"login": ORCH}},
+        ],
+        max_retries=2,
+    )
+    assert trusted.action == "escalate"
+    assert trusted.prior_attempts == 2
+
 
 def test_w1_pr_body_complete_vs_worker_crash_vs_authenticated_deferred_marker() -> None:
     # 1. Normal success, no marker -> Closes #N
@@ -120,7 +162,7 @@ def test_w2_two_tier_no_verdict_recovery() -> None:
         has_verdict=False,
         primary_exit_code=1,
         in_job_retry_attempted=False,
-        comments=[{"body": f"{MARKER_REVIEW_ATTEMPT}\nAttempt 1"}],
+        comments=[{"body": f"{MARKER_REVIEW_ATTEMPT}\nAttempt 1", "user": {"login": "github-actions[bot]"}}],
         max_retries=2,
         retry_token_available=True,
     )
@@ -134,9 +176,9 @@ def test_w2_two_tier_no_verdict_recovery() -> None:
         primary_exit_code=1,
         in_job_retry_attempted=True,
         comments=[
-            {"body": f"{MARKER_REVIEW_ATTEMPT}\n1"},
-            {"body": f"{MARKER_REVIEW_ATTEMPT}\n2"},
-            {"body": f"{MARKER_REVIEW_ESCALATED}\ndone"},
+            {"body": f"{MARKER_REVIEW_ATTEMPT}\n1", "user": {"login": "github-actions[bot]"}},
+            {"body": f"{MARKER_REVIEW_ATTEMPT}\n2", "user": {"login": "github-actions[bot]"}},
+            {"body": f"{MARKER_REVIEW_ESCALATED}\ndone", "user": {"login": "github-actions[bot]"}},
         ],
         max_retries=2,
         retry_token_available=True,
@@ -232,9 +274,9 @@ def test_w5_ci_remediation_budget_and_unchanged_sha_escalation(sample_config: Co
 
     d_cap = decide_ci_remediation_budget(
         [
-            {"body": f"{MARKER_TEST_FIX_ATTEMPT}\n1"},
-            {"body": f"{MARKER_TEST_FIX_ATTEMPT}\n2"},
-            {"body": f"{MARKER_TEST_FIX_ESCALATED}\nprior"},
+            {"body": f"{MARKER_TEST_FIX_ATTEMPT}\n1", "user": {"login": "github-actions[bot]"}},
+            {"body": f"{MARKER_TEST_FIX_ATTEMPT}\n2", "user": {"login": "github-actions[bot]"}},
+            {"body": f"{MARKER_TEST_FIX_ESCALATED}\nprior", "user": {"login": "github-actions[bot]"}},
         ],
         max_retries=2,
     )

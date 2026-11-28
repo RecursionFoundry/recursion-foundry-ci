@@ -200,35 +200,13 @@ def check_pr_preflight(
             is_fork=is_fork,
         )
 
-    if config.labels.needs_human in label_set:
-        return PrPreflightResult(
-            pr_number=pr_number,
-            proceed=False,
-            blocked=True,
-            escalate=False,
-            reason=f"blocked_label:{config.labels.needs_human}",
-            labels=labels,
-            head_ref=head_ref,
-            head_sha=head_sha,
-            is_fork=is_fork,
-        )
-
-    if config.labels.approved in label_set:
-        return PrPreflightResult(
-            pr_number=pr_number,
-            proceed=False,
-            blocked=True,
-            escalate=False,
-            reason=f"blocked_label:{config.labels.approved}",
-            labels=labels,
-            head_ref=head_ref,
-            head_sha=head_sha,
-            is_fork=is_fork,
-        )
-
     linked_issue_number = extract_linked_issue_number(head_ref, config.repo.branch_prefix)
     linked_issue_labels: tuple[str, ...] = ()
 
+    # Workflow-changes must be evaluated BEFORE terminal labels: a PR that carries
+    # `needs-human`/`ai-approved` *and* `workflow-changes` must still escalate so the
+    # stale-`ai-approved` override in W5 (or any workflow consuming `blocked` outputs)
+    # can never bypass the workflow-changes guard.
     if config.labels.workflow_changes in label_set:
         return PrPreflightResult(
             pr_number=pr_number,
@@ -260,6 +238,32 @@ def check_pr_preflight(
                 head_sha=head_sha,
                 is_fork=is_fork,
             )
+
+    if config.labels.needs_human in label_set:
+        return PrPreflightResult(
+            pr_number=pr_number,
+            proceed=False,
+            blocked=True,
+            escalate=False,
+            reason=f"blocked_label:{config.labels.needs_human}",
+            labels=labels,
+            head_ref=head_ref,
+            head_sha=head_sha,
+            is_fork=is_fork,
+        )
+
+    if config.labels.approved in label_set:
+        return PrPreflightResult(
+            pr_number=pr_number,
+            proceed=False,
+            blocked=True,
+            escalate=False,
+            reason=f"blocked_label:{config.labels.approved}",
+            labels=labels,
+            head_ref=head_ref,
+            head_sha=head_sha,
+            is_fork=is_fork,
+        )
 
     return PrPreflightResult(
         pr_number=pr_number,

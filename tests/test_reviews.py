@@ -99,3 +99,80 @@ def test_w5_approved_label_staleness_utc_timestamps_and_fail_stale() -> None:
         extract_commit_timestamp({"commit": {"author": {"date": "2026-10-01T11:00:00Z"}}})
         == "2026-10-01T11:00:00Z"
     )
+
+
+def test_dismissed_reviews_are_not_live_verdicts() -> None:
+    reviews = [
+        {
+            # When W4 dismisses an approval, GitHub keeps the same review object
+            # with state DISMISSED — no longer a live verdict.
+            "id": 300,
+            "user": {"login": "ci-reviewer[bot]"},
+            "state": "DISMISSED",
+            "commit_id": "sha1",
+            "submitted_at": "2026-10-01T10:00:00Z",
+        },
+    ]
+    assert has_verdict_for_sha(reviews, "ci-reviewer[bot]", "sha1") is False
+    assert latest_substantive_verdict(reviews, "ci-reviewer[bot]") is None
+
+
+def test_staleness_requires_approval_pinned_to_live_head() -> None:
+    reviews = [
+        {
+            "id": 1,
+            "user": {"login": "ci-reviewer[bot]"},
+            "state": "APPROVED",
+            "commit_id": "sha-old",
+            "submitted_at": "2026-10-01T12:00:00Z",
+        }
+    ]
+    # Approval attached to an older commit is stale even when the committer date of
+    # the new head was forged/backdated to predate the approval.
+    assert (
+        is_approved_label_stale(
+            reviews, "ci-reviewer[bot]", "2026-10-01T11:00:00Z", live_head_sha="sha-new"
+        )
+        is True
+    )
+    # Pinned to the live head -> not stale.
+    assert (
+        is_approved_label_stale(
+            reviews, "ci-reviewer[bot]", "2026-10-01T11:59:00Z", live_head_sha="sha-old"
+        )
+        is False
+    )
+    # Missing commit_id on the approval fails closed when a live head is supplied.
+    no_commit = [{**reviews[0], "commit_id": ""}]
+    assert (
+        is_approved_label_stale(
+            no_commit, "ci-reviewer[bot]", "2026-10-01T11:59:00Z", live_head_sha="sha-old"
+        )
+        is True
+    )
+
+
+def test_staleness_fails_when_later_verdict_supersedes_approval() -> None:
+    reviews = [
+        {
+            "id": 1,
+            "user": {"login": "ci-reviewer[bot]"},
+            "state": "APPROVED",
+            "commit_id": "sha1",
+            "submitted_at": "2026-10-01T12:00:00Z",
+        },
+        {
+            "id": 2,
+            "user": {"login": "ci-reviewer[bot]"},
+            "state": "CHANGES_REQUESTED",
+            "commit_id": "sha1",
+            "submitted_at": "2026-10-01T12:30:00Z",
+        },
+    ]
+    # A later CHANGES_REQUESTED supersedes the approval regardless of timestamps.
+    assert (
+        is_approved_label_stale(
+            reviews, "ci-reviewer[bot]", "2026-10-01T11:59:00Z", live_head_sha="sha1"
+        )
+        is True
+    )

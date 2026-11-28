@@ -74,7 +74,9 @@ jobs:
 
       - name: Mint scoped reviewer token for approval verification and dismissal
         id: app-token
-        if: steps.cfg.outputs.is_bot_reviewer == 'true' && steps.preflight.outputs.is_fork != 'true'
+        if: >-
+          steps.cfg.outputs.is_bot_reviewer == 'true' &&
+          steps.preflight.outputs.proceed == 'true'
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         with:
           client-id: ${{ vars.REVIEWER_APP_CLIENT_ID }}
@@ -83,9 +85,31 @@ jobs:
           permission-pull-requests: write
           permission-checks: read
 
+      # A PR that gained needs-human, lost ai-pr, or carries workflow-changes after
+      # the review was submitted must NOT be verified/labeled: consume only the
+      # preflight's proceed verdict (never just is_fork) for every privileged step.
+      - name: Handle blocked or escalated preflight
+        if: >-
+          steps.cfg.outputs.is_bot_reviewer == 'true' &&
+          steps.preflight.outputs.proceed != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REVIEW_ID: ${{ github.event.review.id }}
+          REASON: ${{ steps.preflight.outputs.reason }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}/reviews/${REVIEW_ID}/dismissals" \
+            --method PUT \
+            -f message="Bot approval ignored: PR state changed before verification (${REASON})." \
+            --silent || echo "::warning::Failed to dismiss review #${REVIEW_ID}." >&2
+          gh pr comment "$PR_NUMBER" \
+            --body "Automated approval ignored: PR preflight reported \`${REASON}\`. No \`ai-approved\` label was applied."
+          exit 0
+
       - name: Validate approval commit SHA freshness
         id: review-state
-        if: steps.cfg.outputs.is_bot_reviewer == 'true' && steps.preflight.outputs.is_fork != 'true'
+        if: steps.cfg.outputs.is_bot_reviewer == 'true' && steps.preflight.outputs.proceed == 'true'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -97,7 +121,7 @@ jobs:
 
       - name: Revalidate required CI checks at live head
         id: ci
-        if: steps.cfg.outputs.is_bot_reviewer == 'true' && steps.preflight.outputs.is_fork != 'true'
+        if: steps.cfg.outputs.is_bot_reviewer == 'true' && steps.preflight.outputs.proceed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HEAD_SHA: ${{ steps.review-state.outputs.head_sha }}
@@ -117,7 +141,7 @@ jobs:
         id: label-token
         if: >-
           steps.cfg.outputs.is_bot_reviewer == 'true' &&
-          steps.preflight.outputs.is_fork != 'true' &&
+          steps.preflight.outputs.proceed == 'true' &&
           steps.review-state.outputs.approval_fresh != 'true'
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         with:
@@ -129,7 +153,7 @@ jobs:
       - name: Handle stale approval (head moved since review)
         if: >-
           steps.cfg.outputs.is_bot_reviewer == 'true' &&
-          steps.preflight.outputs.is_fork != 'true' &&
+          steps.preflight.outputs.proceed == 'true' &&
           steps.review-state.outputs.approval_fresh != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -165,14 +189,34 @@ jobs:
       - name: Apply ai-approved label when fresh and CI-green
         if: >-
           steps.cfg.outputs.is_bot_reviewer == 'true' &&
-          steps.preflight.outputs.is_fork != 'true' &&
+          steps.preflight.outputs.proceed == 'true' &&
           steps.review-state.outputs.approval_fresh == 'true' &&
           steps.ci.outputs.all_green == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          REVIEW_COMMIT_ID: ${{ github.event.review.commit_id }}
         run: |
           set -euo pipefail
+          # Re-verify at apply time: the freshness/CI snapshot was taken earlier in
+          # the job; a push or new check-run landing in between must not be stamped
+          # with ai-approved (TOCTOU). Fail here on any drift — the failure handler
+          # then auto-dismisses the approval.
+          LIVE_HEAD="$(gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}" --jq '.head.sha')"
+          if [ "$LIVE_HEAD" != "$REVIEW_COMMIT_ID" ]; then
+            echo "::error::PR head moved during verification (${REVIEW_COMMIT_ID} -> ${LIVE_HEAD}); refusing to apply ai-approved." >&2
+            exit 1
+          fi
+          set +e
+          rf-ci --config _control_plane/.agentic-ci.toml --github-output "$GITHUB_OUTPUT" \
+            evaluate-checks --repo "$GH_REPO" --ref "$LIVE_HEAD"
+          RECHECK_EXIT=$?
+          set -e
+          if [ "$RECHECK_EXIT" -ne 0 ]; then
+            echo "::error::Required checks are not green (or unverifiable) at apply time (exit ${RECHECK_EXIT}); refusing to apply ai-approved." >&2
+            exit 1
+          fi
+
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/ai-review-pending" --method DELETE 2>/dev/null || true
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=ai-approved"
           gh pr comment "$PR_NUMBER" --body "Automated reviewer approved and required checks are green. Ready for human review and merge."
@@ -180,18 +224,33 @@ jobs:
       - name: Reject approval when CI is not green
         if: >-
           steps.cfg.outputs.is_bot_reviewer == 'true' &&
-          steps.preflight.outputs.is_fork != 'true' &&
+          steps.preflight.outputs.proceed == 'true' &&
           steps.review-state.outputs.approval_fresh == 'true' &&
           steps.ci.outputs.all_green != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APP_TOKEN: ${{ steps.app-token.outputs.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          REVIEW_ID: ${{ github.event.review.id }}
           CI_DETAILS: ${{ steps.ci.outputs.details }}
         run: |
           set -euo pipefail
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/ai-review-pending" --method DELETE 2>/dev/null || true
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/ai-approved" --method DELETE 2>/dev/null || true
-          gh pr comment "$PR_NUMBER" --body "Automated reviewer approved this revision, but required CI checks are not green on the current head. \`ai-approved\` was not applied.
+          # Dismiss the bot's live APPROVED review too: leaving an approval on a
+          # red-CI head lets the stale review be recycled once CI later turns green
+          # without a fresh reviewer pass.
+          DISMISS_TOKEN="${APP_TOKEN:-$GH_TOKEN}"
+          if GH_TOKEN="$DISMISS_TOKEN" gh api \
+            --method PUT \
+            "repos/${GH_REPO}/pulls/${PR_NUMBER}/reviews/${REVIEW_ID}/dismissals" \
+            -f message="Bot approval dismissed: required CI checks are not green on the reviewed commit." \
+            --silent; then
+            echo "Dismissed bot approval review #${REVIEW_ID} (CI not green)."
+          else
+            echo "::warning::Failed to dismiss review #${REVIEW_ID}; W5 staleness checks remain the backstop." >&2
+          fi
+          gh pr comment "$PR_NUMBER" --body "Automated reviewer approved this revision, but required CI checks are not green on the current head. \`ai-approved\` was not applied and the approval was dismissed.
 
           Current check state:
           ${CI_DETAILS}"

@@ -14,7 +14,10 @@ jobs:
   review:
     name: Automated PR review (W2)
     runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
-    timeout-minutes: 150
+    # Worst case: wait-ci 35m + primary reviewer 65m + Tier-1 retry 65m + decision
+    # steps; the job timeout must exceed the sum or the job dies mid-recovery and
+    # strands the PR with ai-review-pending applied and no verdict.
+    timeout-minutes: 240
     # Same-repo fork-PR gate: never execute secret-bearing agent runs on fork PRs.
     if: >-
       github.event.pull_request.head.repo.full_name == github.repository &&
@@ -173,6 +176,19 @@ jobs:
           REPO: ${{ github.repository }}
           REVIEWER_LOGIN: ${{ steps.cfg.outputs.reviewer_login }}
           WORKER_LOGIN: ${{ steps.cfg.outputs.worker_login }}
+
+      - name: Reinstall rf-ci from trusted control plane (post-agent integrity)
+        if: >-
+          always() &&
+          steps.preflight.outputs.proceed == 'true' &&
+          steps.wait-ci.outcome == 'success'
+        run: |
+          set -euo pipefail
+          # The reviewer agent shares a UID with the installed rf-ci package; a
+          # prompt-injected agent could patch site-packages before the Tier-1/Tier-2
+          # decision steps run. Force-reinstalling from the trusted control plane
+          # restores a known-good binary first.
+          python3 -m pip install --no-cache-dir --no-deps --force-reinstall ./_control_plane
 
       - name: Evaluate Tier 1 no-verdict recovery decision
         id: tier1

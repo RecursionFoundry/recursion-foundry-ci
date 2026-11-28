@@ -23,7 +23,7 @@ jobs:
       !contains(github.event.pull_request.labels.*.name, 'needs-human') &&
       !contains(github.event.pull_request.labels.*.name, 'ai-approved')
     permissions:
-      contents: write
+      contents: read
       pull-requests: write
       issues: write
       checks: read
@@ -64,6 +64,30 @@ jobs:
           set -euo pipefail
           rf-ci --config _control_plane/.agentic-ci.toml --github-output "$GITHUB_OUTPUT" validate-config >/dev/null
 
+      # Identity gate: W3 runs a write-credentialed worker, so CHANGES_REQUESTED
+      # reviews from arbitrary external users must never trigger it. Allowed
+      # reviewers: the configured bot reviewer (mirrors W4) plus repository
+      # OWNER/MEMBER/COLLABORATOR humans. Everyone else is ignored silently (no
+      # reply) so drive-by reviews cannot provoke bot responses.
+      - name: Gate on reviewer identity
+        id: reviewer-gate
+        env:
+          REVIEWER: ${{ github.event.review.user.login }}
+          ASSOCIATION: ${{ github.event.review.author_association }}
+        run: |
+          set -euo pipefail
+          CONFIGURED="$(rf-ci --config _control_plane/.agentic-ci.toml validate-config | python3 -c 'import json,sys; print(json.load(sys.stdin)["config"]["bots"]["reviewer_login"])')"
+          ALLOWED=false
+          if [ "$REVIEWER" = "$CONFIGURED" ]; then
+            ALLOWED=true
+          elif printf '%s' "$ASSOCIATION" | grep -qE '^(OWNER|MEMBER|COLLABORATOR)$'; then
+            ALLOWED=true
+          fi
+          echo "allowed=${ALLOWED}" >> "$GITHUB_OUTPUT"
+          if [ "$ALLOWED" != "true" ]; then
+            echo "Review from ${REVIEWER} (association: ${ASSOCIATION:-none}) is not the configured bot reviewer or a trusted maintainer — skipping W3."
+          fi
+
       - name: Live-API PR preflight guard (fork, terminal labels, workflow-changes)
         id: preflight
         env:
@@ -75,7 +99,9 @@ jobs:
             preflight-pr --repo "$GH_REPO" --pr "$PR_NUMBER" --require-ai-pr
 
       - name: Clear pending review state
-        if: steps.preflight.outputs.proceed == 'true' || steps.preflight.outputs.escalate == 'true'
+        if: >-
+          steps.reviewer-gate.outputs.allowed == 'true' &&
+          (steps.preflight.outputs.proceed == 'true' || steps.preflight.outputs.escalate == 'true')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -84,7 +110,9 @@ jobs:
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/ai-review-pending" --method DELETE 2>/dev/null || true
 
       - name: Escalate when preflight detected workflow-changes
-        if: steps.preflight.outputs.escalate == 'true'
+        if: >-
+          steps.reviewer-gate.outputs.allowed == 'true' &&
+          steps.preflight.outputs.escalate == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -106,7 +134,9 @@ jobs:
 
       - name: Inspect review-round state
         id: review-state
-        if: steps.preflight.outputs.proceed == 'true'
+        if: >-
+          steps.reviewer-gate.outputs.allowed == 'true' &&
+          steps.preflight.outputs.proceed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -117,6 +147,7 @@ jobs:
 
       - name: Escalate if bot review round limit reached
         if: >-
+          steps.reviewer-gate.outputs.allowed == 'true' &&
           steps.preflight.outputs.proceed == 'true' &&
           steps.review-state.outputs.round_limit_reached == 'true'
         env:
@@ -140,6 +171,7 @@ jobs:
       - name: Capture head SHA before worker run
         id: head-before
         if: >-
+          steps.reviewer-gate.outputs.allowed == 'true' &&
           steps.preflight.outputs.proceed == 'true' &&
           steps.review-state.outputs.round_limit_reached != 'true'
         run: |
@@ -149,6 +181,7 @@ jobs:
       - name: Run worker agent to address feedback
         id: worker
         if: >-
+          steps.reviewer-gate.outputs.allowed == 'true' &&
           steps.preflight.outputs.proceed == 'true' &&
           steps.review-state.outputs.round_limit_reached != 'true'
         timeout-minutes: 150
@@ -157,7 +190,7 @@ jobs:
           agent: worker
           workflow-id: w3
           prompt-file: .github/prompts/w3-address-feedback.md
-          prompt-allow-vars: PR_NUMBER,BRANCH,REPO,REVIEWER,REVIEW_ID,REVIEW_BODY,REVIEWER_LOGIN,WORKER_LOGIN
+          prompt-allow-vars: PR_NUMBER,BRANCH,REPO,REVIEWER,REVIEW_ID,REVIEWER_LOGIN,WORKER_LOGIN
           prompt-require-vars: PR_NUMBER,BRANCH,REPO,REVIEWER,REVIEW_ID,REVIEWER_LOGIN,WORKER_LOGIN
           control-plane-dir: _control_plane
           working-directory: _pr_worktree
@@ -190,14 +223,28 @@ jobs:
           REPO: ${{ github.repository }}
           REVIEWER: ${{ github.event.review.user.login }}
           REVIEW_ID: ${{ github.event.review.id }}
-          REVIEW_BODY: ${{ github.event.review.body }}
           REVIEWER_LOGIN: ${{ steps.cfg.outputs.reviewer_login }}
           WORKER_LOGIN: ${{ steps.cfg.outputs.worker_login }}
+
+      - name: Reinstall rf-ci from trusted control plane (post-agent integrity)
+        if: >-
+          always() &&
+          steps.reviewer-gate.outputs.allowed == 'true' &&
+          steps.preflight.outputs.proceed == 'true' &&
+          steps.review-state.outputs.round_limit_reached != 'true'
+        run: |
+          set -euo pipefail
+          # The agent process shares a UID with the installed rf-ci package; a
+          # prompt-injected agent could patch site-packages to neutralize the
+          # post-agent guards. Force-reinstalling from the trusted control plane
+          # restores a known-good binary before any post-agent rf-ci invocation.
+          python3 -m pip install --no-cache-dir --no-deps --force-reinstall ./_control_plane
 
       - name: Safety net — scan live PR files for protected-path violations
         id: safety-net
         if: >-
           !cancelled() &&
+          steps.reviewer-gate.outputs.allowed == 'true' &&
           steps.preflight.outputs.proceed == 'true' &&
           steps.review-state.outputs.round_limit_reached != 'true'
         env:
@@ -240,6 +287,7 @@ jobs:
         id: noop
         if: >-
           !cancelled() &&
+          steps.reviewer-gate.outputs.allowed == 'true' &&
           steps.preflight.outputs.proceed == 'true' &&
           steps.review-state.outputs.round_limit_reached != 'true' &&
           steps.worker.outcome == 'success' &&
@@ -314,6 +362,7 @@ jobs:
         if: >-
           failure() &&
           steps.worker.outcome == 'failure' &&
+          steps.reviewer-gate.outputs.allowed == 'true' &&
           steps.preflight.outputs.proceed == 'true' &&
           steps.review-state.outputs.round_limit_reached != 'true'
         env:

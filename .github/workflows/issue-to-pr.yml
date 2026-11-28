@@ -17,17 +17,28 @@ jobs:
     timeout-minutes: 180
     if: github.event.label.name == (vars.LABEL_READY_FOR_WORK || 'Ready for work')
     permissions:
-      contents: write
+      contents: read
       pull-requests: write
       issues: write
     concurrency:
       group: issue-to-pr-${{ github.event.issue.number }}
       cancel-in-progress: true
     steps:
-      - name: Checkout default branch
+      # Trusted control-plane checkout (config, prompts, composite action, rf-ci).
+      - name: Checkout trusted control plane (default branch)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.repository.default_branch }}
+          path: _control_plane
+          persist-credentials: false
+
+      # Isolated agent worktree (also the default branch, but a separate directory
+      # so the agent can never read/rewrite the control plane in place).
+      - name: Checkout agent worktree (default branch)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: _worktree
           persist-credentials: false
 
       - name: Set up Python 3.11 and rf-ci
@@ -38,13 +49,13 @@ jobs:
       - name: Install rf-ci control-plane CLI
         run: |
           set -euo pipefail
-          python3 -m pip install --no-cache-dir --no-deps .
+          python3 -m pip install --no-cache-dir --no-deps ./_control_plane
 
       - name: Validate config and load repository defaults
         id: cfg
         run: |
           set -euo pipefail
-          rf-ci --config .agentic-ci.toml --github-output "$GITHUB_OUTPUT" validate-config >/dev/null
+          rf-ci --config _control_plane/.agentic-ci.toml --github-output "$GITHUB_OUTPUT" validate-config >/dev/null
 
       - name: Live-API issue preflight guard
         id: preflight
@@ -53,7 +64,7 @@ jobs:
           ISSUE_NUMBER: ${{ github.event.issue.number }}
         run: |
           set -euo pipefail
-          rf-ci --config .agentic-ci.toml --github-output "$GITHUB_OUTPUT" \
+          rf-ci --config _control_plane/.agentic-ci.toml --github-output "$GITHUB_OUTPUT" \
             preflight-issue --repo "$GH_REPO" --issue "$ISSUE_NUMBER"
 
       - name: Post container-issue guidance when blocked
@@ -107,8 +118,8 @@ jobs:
           prompt-file: .github/prompts/w1-implement.md
           prompt-allow-vars: ISSUE_NUMBER,BRANCH,REPO
           prompt-require-vars: ISSUE_NUMBER,BRANCH,REPO
-          control-plane-dir: .
-          working-directory: .
+          control-plane-dir: _control_plane
+          working-directory: _worktree
           runtime: ${{ vars.AGENT_RUNTIME || 'opencode' }}
           model: ${{ vars.AGENT_MODEL || '' }}
           timeout-minutes: ${{ vars.WORKER_TIMEOUT_MINUTES || '120' }}
@@ -137,6 +148,18 @@ jobs:
           BRANCH: ${{ steps.idempotency.outputs.branch }}
           REPO: ${{ github.repository }}
 
+      - name: Reinstall rf-ci from trusted control plane (post-agent integrity)
+        if: >-
+          always() &&
+          steps.preflight.outputs.proceed == 'true' &&
+          steps.idempotency.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          # The worker shares a UID with the installed rf-cli package and the repo
+          # root; force-reinstall from the trusted control plane so no patched
+          # module can influence the post-agent safety-net and body decisions.
+          python3 -m pip install --no-cache-dir --no-deps --force-reinstall ./_control_plane
+
       - name: Safety net — scan pushed branch for protected-path violations
         id: safety-net
         if: >-
@@ -161,7 +184,7 @@ jobs:
           fi
 
           set +e
-          SCAN_OUT="$(rf-ci --config .agentic-ci.toml scan-protected-paths \
+          SCAN_OUT="$(rf-ci --config _control_plane/.agentic-ci.toml scan-protected-paths \
             --repo "$GH_REPO" --base "$DEFAULT_BRANCH" --head "$TARGET_BRANCH")"
           SCAN_EXIT=$?
           set -e
@@ -176,7 +199,7 @@ jobs:
           Run aborted before PR creation. Marked \`needs-human\`.
           EOF
             gh issue edit "$ISSUE_NUMBER" --add-label needs-human
-            rf-ci --config .agentic-ci.toml hitl-notify \
+            rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
               "W1 blocked on issue #${ISSUE_NUMBER}: protected-path diff detected on ${TARGET_BRANCH}. Human attention required." \
               --repo "$GH_REPO" --issue "$ISSUE_NUMBER" || true
             exit 1
@@ -229,7 +252,7 @@ jobs:
               GH_TOKEN="$WORKFLOW_GH_TOKEN" gh issue comment "$ISSUE_NUMBER" \
                 --body "W1 could not find branch \`${TARGET_BRANCH}\` after worker execution. Marked \`needs-human\`."
               GH_TOKEN="$WORKFLOW_GH_TOKEN" gh issue edit "$ISSUE_NUMBER" --add-label needs-human
-              GH_TOKEN="$WORKFLOW_GH_TOKEN" rf-ci --config .agentic-ci.toml hitl-notify \
+              GH_TOKEN="$WORKFLOW_GH_TOKEN" rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
                 "W1 failed on issue #${ISSUE_NUMBER}: expected branch ${TARGET_BRANCH} was not pushed." \
                 --repo "$GH_REPO" --issue "$ISSUE_NUMBER" || true
               exit 1
@@ -237,7 +260,7 @@ jobs:
 
             TITLE="$(gh api "repos/${GH_REPO}/commits/${TARGET_BRANCH}" --jq '.commit.message | split("\n")[0]')"
 
-            BODY_JSON="$(rf-ci --config .agentic-ci.toml decide-pr-body \
+            BODY_JSON="$(rf-ci --config _control_plane/.agentic-ci.toml decide-pr-body \
               --repo "$GH_REPO" --issue "$ISSUE_NUMBER" --worker-outcome "$WORKER_OUTCOME")"
             PR_BODY="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["body"])' <<< "$BODY_JSON")"
 
@@ -282,6 +305,6 @@ jobs:
           gh issue comment "$ISSUE_NUMBER" \
             --body "W1 implementation worker failed on branch \`${TARGET_BRANCH}\` (run: ${RUN_URL}). Marked \`needs-human\`."
           gh issue edit "$ISSUE_NUMBER" --add-label needs-human
-          rf-ci --config .agentic-ci.toml hitl-notify \
+          rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
             "W1 worker failed on issue #${ISSUE_NUMBER}. Human triage required." \
             --repo "$GH_REPO" --issue "$ISSUE_NUMBER" || true

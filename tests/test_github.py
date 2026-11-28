@@ -74,8 +74,8 @@ def test_automatic_pagination_across_reviews_and_enveloped_check_runs(
             )
         raise AssertionError(f"Unexpected URL: {req.full_url}")
 
-    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
     client = UrllibGitHubClient(token="test-token")
+    monkeypatch.setattr(client, "_open", lambda req: fake_urlopen(req))
 
     reviews = client.list_pr_reviews("org/repo", 10)
     assert [r["id"] for r in reviews] == [1, 2]
@@ -97,8 +97,8 @@ def test_http_errors_fail_closed_and_remove_label_tolerates_404(
             req.full_url, 502, "Bad Gateway", {}, io.BytesIO(b"upstream failure")
         )
 
-    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
     client = UrllibGitHubClient(token="test-token")
+    monkeypatch.setattr(client, "_open", lambda req: fake_urlopen(req))
 
     # 404 on label delete is idempotent and ignored.
     client.remove_label("org/repo", 7, "ai-review-pending")
@@ -108,14 +108,54 @@ def test_http_errors_fail_closed_and_remove_label_tolerates_404(
         client.get_issue("org/repo", 7)
 
 
-def test_graphql_errors_raise_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_graphql_errors_raise_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     def fake_urlopen(req: Any, timeout: int = 30) -> _FakeResponse:
         return _FakeResponse({"data": None, "errors": [{"message": "rate limit exceeded"}]})
 
-    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
     client = UrllibGitHubClient(token="test-token")
+    monkeypatch.setattr(client, "_open", lambda req: fake_urlopen(req))
     with pytest.raises(GitHubAPIError, match="GraphQL error"):
         client.graphql("query { viewer { login } }")
+
+
+def test_http_api_url_rejected_fail_closed() -> None:
+    # The bearer token must never be sent over plaintext transport.
+    with pytest.raises(GitHubAPIError, match="https://"):
+        UrllibGitHubClient(token="test-token", api_url="http://api.github.example")
+
+
+def test_cross_origin_pagination_link_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_urlopen(req: Any, timeout: int = 30) -> _FakeResponse:
+        return _FakeResponse(
+            [{"id": 1}],
+            headers={
+                "Link": '<https://evil.example/repos/org/repo/pulls/1/reviews?page=2>; rel="next"'
+            },
+        )
+
+    client = UrllibGitHubClient(token="test-token")
+    monkeypatch.setattr(client, "_open", lambda req: fake_urlopen(req))
+    with pytest.raises(GitHubAPIError, match="non-API origin"):
+        client.list_pr_reviews("org/repo", 1)
+
+
+def test_self_referential_pagination_link_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_urlopen(req: Any, timeout: int = 30) -> _FakeResponse:
+        return _FakeResponse(
+            [{"id": 1}],
+            headers={
+                "Link": '<https://api.github.com/repos/org/repo/pulls/1/reviews?per_page=100&page=2>; rel="next"'
+            },
+        )
+
+    client = UrllibGitHubClient(token="test-token")
+    monkeypatch.setattr(client, "_open", lambda req: fake_urlopen(req))
+    with pytest.raises(GitHubAPIError, match="exceeded"):
+        client.list_pr_reviews("org/repo", 1)
 
 
 def test_empty_token_rejected() -> None:
