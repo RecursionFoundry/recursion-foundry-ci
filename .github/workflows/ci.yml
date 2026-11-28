@@ -63,6 +63,12 @@ jobs:
           # file can legally split an expression across lines, which defeats
           # line-based grep and lets both halves of the reference evade a
           # per-line matcher.
+          #
+          # Residual limitation (accepted): an expression containing a `}` inside
+          # a string literal (e.g. format strings) can still evade this static
+          # scan. GitHub itself structurally rejects vars/secrets references in
+          # composite actions at manifest-load time — this guard is
+          # belt-and-suspenders, not the enforcement boundary.
           VIOLATIONS="$(python3 - <<'PY'
           import re
           from pathlib import Path
@@ -172,6 +178,12 @@ jobs:
 
           export PATH="${TOOLS}:${PATH}"
           zizmor --version
+          # --min-severity medium is deliberate. The five known LOW findings are
+          # `self-repository` style hints suggesting `$/...` instead of `./...`
+          # for local action references; `$/` is invalid for our sibling-directory
+          # checkouts (`./_control_plane/.github/actions/run-agent`), so they are
+          # noise, not debt. If you add workflows that reference local actions
+          # inside the same directory tree, re-evaluate.
           zizmor --offline --min-severity medium .github/workflows .github/actions
 
   secret-scan:

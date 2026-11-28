@@ -236,13 +236,22 @@ def test_composite_guard_detects_multiline_expression_evasion() -> None:
 
 
 def test_pr_workflows_enforce_same_repo_fork_gate_and_trusted_control_plane() -> None:
-    for wf_name in ("pr-auto-review.yml", "address-feedback.yml", "ci-review-gate.yml"):
+    # Every workflow that invokes the run-agent composite action must reference it
+    # from the trusted control-plane checkout — including W1 (whose root was split
+    # into _control_plane/_worktree; a root-relative `uses:` would not resolve).
+    for wf_name in ("issue-to-pr.yml", "pr-auto-review.yml", "address-feedback.yml", "ci-review-gate.yml"):
         text = (WORKFLOWS_DIR / wf_name).read_text(encoding="utf-8")
         assert "path: _control_plane" in text, f"{wf_name} must checkout trusted _control_plane"
-        assert "path: _pr_worktree" in text, f"{wf_name} must isolate PR checkout in _pr_worktree"
         assert "uses: ./_control_plane/.github/actions/run-agent" in text, (
             f"{wf_name} must invoke run-agent from _control_plane"
         )
+        assert "\n        uses: ./.github/actions/run-agent" not in text, (
+            f"{wf_name} must not use a root-relative run-agent path"
+        )
+
+    for wf_name in ("pr-auto-review.yml", "address-feedback.yml", "ci-review-gate.yml"):
+        text = (WORKFLOWS_DIR / wf_name).read_text(encoding="utf-8")
+        assert "path: _pr_worktree" in text, f"{wf_name} must isolate PR checkout in _pr_worktree"
         assert "preflight-pr" in text, f"{wf_name} must run rf-ci preflight-pr"
 
     for wf_name in ("pr-auto-review.yml", "address-feedback.yml", "pr-approved.yml"):

@@ -75,3 +75,15 @@ def test_type_and_range_validation() -> None:
         parse_config({"checks": {"required": []}})
     with pytest.raises(ConfigError, match=r"\[checks\]\.required"):
         parse_config({"checks": {}})
+
+
+def test_missing_security_section_gets_hardened_defaults() -> None:
+    """The parse-path fallback default must match the SecurityConfig dataclass
+    default (escaped dots + .gitleaks.toml), not the old unescaped triple."""
+    cfg = parse_config({"checks": {"required": ["Guardrails"]}})
+    assert cfg.security.protected_paths == (
+        "^\\.github/",
+        "^\\.opencode/",
+        "^\\.gitleaks\\.toml$",
+        "^\\.agentic-ci\\.toml$",
+    )

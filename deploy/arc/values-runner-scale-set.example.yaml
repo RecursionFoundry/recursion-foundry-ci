@@ -113,20 +113,24 @@ template:
           sizeLimit: 20Gi
 
     # =========================================================================
-    # OPT-IN: DinD sidecar mode. Uncomment this ENTIRE block (initContainers,
-    # the runner env/mount additions, and the dind volumes) ONLY if workflows
-    # require nested Docker.
+    # OPT-IN: DinD sidecar mode. The default above is No-DinD; switching to DinD
+    # requires ALL of the following edits, then `RUNNER_PRIVILEGED=true
+    # ./psa-labels.sh`:
+    #   1. Uncomment the `initContainers:` block below (it is absent in No-DinD).
+    #   2. Add the two env entries and the `dind-sock` volumeMount to the runner
+    #      container (snippets below, at the correct indentation).
+    #   3. Append the `dind-sock` and `dind-externals` volumes to `volumes:`.
     #
     # !!! READ BEFORE ENABLING !!!
-    # The `dind-sock` mount below shares the privileged sidecar's docker.sock
-    # with the unprivileged runner container. Any code execution inside an
-    # agent step (prompt injection is an assumed possibility — see
-    # docs/threat-model.md §7) can then reach the privileged dockerd and the
-    # host kernel via `docker run --privileged --pid=host`. Compensate ONLY
-    # with: trusted-contributor repos, allow_fork_prs=false, default-deny
-    # egress NetworkPolicy, ephemeral emptyDir storage, and an accepted
-    # documented risk. Do not advertise seccompProfile as protection here —
-    # it is void for the privileged container.
+    # The `dind-sock` mount shares the privileged sidecar's docker.sock with the
+    # unprivileged runner container. Any code execution inside an agent step
+    # (prompt injection is an assumed possibility — see docs/threat-model.md §7)
+    # can then reach the privileged dockerd and the host kernel via
+    # `docker run --privileged --pid=host`. Compensate ONLY with:
+    # trusted-contributor repos, allow_fork_prs=false, default-deny egress
+    # NetworkPolicy, ephemeral emptyDir storage, and an accepted documented
+    # risk. Do not advertise seccompProfile as protection here — it is void for
+    # the privileged container.
     # =========================================================================
     # initContainers:
     #   - name: init-dind-externals
@@ -196,45 +200,18 @@ template:
     #       - name: dind-externals
     #         mountPath: /home/runner/externals
     #
-    # containers:
-    #   - name: runner
-    #     image: ghcr.io/actions/actions-runner:2.323.0
-    #     command: ["/home/runner/run.sh"]
-    #     securityContext:
-    #       allowPrivilegeEscalation: false
-    #       capabilities:
-    #         drop: ["ALL"]
-    #       runAsNonRoot: true
-    #     env:
-    #       - name: DOCKER_HOST
-    #         value: unix:///var/run/docker.sock
-    #       - name: RUNNER_WAIT_FOR_DOCKER_IN_SECONDS
-    #         value: "120"
-    #       - name: NODE_OPTIONS
-    #         value: "--max-old-space-size=4096"
-    #       - name: LLM_API_KEY
-    #         valueFrom:
-    #           secretKeyRef:
-    #             name: llm-gateway-virtual-key
-    #             key: LLM_API_KEY
-    #     resources:
-    #       requests:
-    #         cpu: "500m"
-    #         memory: "2Gi"
-    #       limits:
-    #         cpu: "4"
-    #         memory: "8Gi"
-    #         ephemeral-storage: "20Gi"
-    #     volumeMounts:
-    #       - name: work
-    #         mountPath: /home/runner/_work
-    #       - name: dind-sock
-    #         mountPath: /var/run
+    # Runner-container additions for DinD mode — merge these into the `runner`
+    # container defined above (do NOT duplicate the `containers:` key):
+    #   env:            # add alongside NODE_OPTIONS
+    #     - name: DOCKER_HOST
+    #       value: unix:///var/run/docker.sock
+    #     - name: RUNNER_WAIT_FOR_DOCKER_IN_SECONDS
+    #       value: "120"
+    #   volumeMounts:   # add alongside the `work` mount
+    #     - name: dind-sock
+    #       mountPath: /var/run
     #
-    # volumes:
-    #   - name: work
-    #     emptyDir:
-    #       sizeLimit: 20Gi
+    # volumes:          # append these entries to the existing `volumes:` list
     #   - name: dind-sock
     #     emptyDir:
     #       sizeLimit: 1Gi

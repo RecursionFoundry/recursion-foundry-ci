@@ -387,6 +387,17 @@ def run_cli(
                     "branch_prefix": config.repo.branch_prefix,
                     "worker_login": config.bots.worker_login,
                     "reviewer_login": config.bots.reviewer_login,
+                    # Step-level label wiring: job-level `if:` expressions run
+                    # before checkout and cannot read this file, but every STEP
+                    # can consume the configured label names from these outputs
+                    # instead of hardcoding literals (config drift guard).
+                    "label_ready_for_work": config.labels.ready_for_work,
+                    "label_ai_pr": config.labels.ai_pr,
+                    "label_review_requested": config.labels.review_requested,
+                    "label_review_pending": config.labels.review_pending,
+                    "label_approved": config.labels.approved,
+                    "label_needs_human": config.labels.needs_human,
+                    "label_workflow_changes": config.labels.workflow_changes,
                 },
             )
             return 0

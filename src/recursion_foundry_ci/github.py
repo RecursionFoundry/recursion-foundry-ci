@@ -347,21 +347,17 @@ class UrllibGitHubClient:
         limit: int | None = None,
     ) -> list[dict[str, Any]]:
         if label:
-            # Issues API supports native server-side label filtering; hydrate PR head ref via
-            # pulls API or use pulls list + label filtering so head.ref is always present.
-            prs = self._paginate_list(
-                f"repos/{repo}/pulls",
-                params={"state": "open", "per_page": 100},
+            # Issues API supports server-side label filtering AND honors
+            # max_items during pagination, so the watchdog listing is bounded by
+            # `limit` items instead of fetching every open PR in the repo (with
+            # a plain cap, a repo with more open PRs than the page budget would
+            # fail the watchdog permanently). Callers that need the head ref
+            # (watchdog) re-fetch each candidate PR individually.
+            return self._paginate_list(
+                f"repos/{repo}/issues",
+                params={"state": "open", "labels": label, "per_page": 100},
+                max_items=limit,
             )
-            filtered = [
-                pr
-                for pr in prs
-                if any(
-                    isinstance(lbl, dict) and lbl.get("name") == label
-                    for lbl in (pr.get("labels") or [])
-                )
-            ]
-            return filtered[:limit] if limit is not None else filtered
 
         return self._paginate_list(
             f"repos/{repo}/pulls",

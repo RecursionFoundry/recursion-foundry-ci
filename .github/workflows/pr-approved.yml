@@ -88,9 +88,14 @@ jobs:
       # A PR that gained needs-human, lost ai-pr, or carries workflow-changes after
       # the review was submitted must NOT be verified/labeled: consume only the
       # preflight's proceed verdict (never just is_fork) for every privileged step.
+      # The preflight.outcome == 'success' guard matters: on an API outage the
+      # proceed output is EMPTY (not 'false'), and dismissing a legitimate
+      # approval because GitHub was briefly unreachable would be wrong — the
+      # job-failure auto-dismissal handles that case instead.
       - name: Handle blocked or escalated preflight
         if: >-
           steps.cfg.outputs.is_bot_reviewer == 'true' &&
+          steps.preflight.outcome == 'success' &&
           steps.preflight.outputs.proceed != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -174,13 +179,13 @@ jobs:
 
           gh pr comment "$PR_NUMBER" \
             --body "Automated reviewer approved an older commit. Dismissing stale approval, clearing stale review labels, and checking the latest head."
-          GH_TOKEN="$LABEL_TOKEN" gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/ai-review-pending" --method DELETE 2>/dev/null || true
-          GH_TOKEN="$LABEL_TOKEN" gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/ai-review-requested" --method DELETE 2>/dev/null || true
-          GH_TOKEN="$LABEL_TOKEN" gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/ai-approved" --method DELETE 2>/dev/null || true
+          GH_TOKEN="$LABEL_TOKEN" gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_pending }}" --method DELETE 2>/dev/null || true
+          GH_TOKEN="$LABEL_TOKEN" gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_requested }}" --method DELETE 2>/dev/null || true
+          GH_TOKEN="$LABEL_TOKEN" gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_approved }}" --method DELETE 2>/dev/null || true
 
           if [ "$ALL_GREEN" = "true" ]; then
             GH_TOKEN="$LABEL_TOKEN" gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" \
-              --method POST -f "labels[]=ai-review-requested"
+              --method POST -f "labels[]=${{ steps.cfg.outputs.label_review_requested }}"
           else
             gh pr comment "$PR_NUMBER" \
               --body "Latest head is not CI-green yet; W5 will re-request review once required checks pass."
@@ -217,8 +222,8 @@ jobs:
             exit 1
           fi
 
-          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/ai-review-pending" --method DELETE 2>/dev/null || true
-          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=ai-approved"
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_pending }}" --method DELETE 2>/dev/null || true
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_approved }}"
           gh pr comment "$PR_NUMBER" --body "Automated reviewer approved and required checks are green. Ready for human review and merge."
 
       - name: Reject approval when CI is not green
@@ -235,8 +240,8 @@ jobs:
           CI_DETAILS: ${{ steps.ci.outputs.details }}
         run: |
           set -euo pipefail
-          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/ai-review-pending" --method DELETE 2>/dev/null || true
-          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/ai-approved" --method DELETE 2>/dev/null || true
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_pending }}" --method DELETE 2>/dev/null || true
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_approved }}" --method DELETE 2>/dev/null || true
           # Dismiss the bot's live APPROVED review too: leaving an approval on a
           # red-CI head lets the stale review be recycled once CI later turns green
           # without a fresh reviewer pass.

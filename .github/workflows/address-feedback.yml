@@ -107,7 +107,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
-          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/ai-review-pending" --method DELETE 2>/dev/null || true
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_pending }}" --method DELETE 2>/dev/null || true
 
       - name: Escalate when preflight detected workflow-changes
         if: >-
@@ -126,7 +126,7 @@ jobs:
           set -euo pipefail
           gh pr comment "$PR_NUMBER" \
             --body "W3 blocked (${REASON}): this PR or its linked issue requires protected-path / workflow changes and must be completed manually. Marked \`needs-human\`."
-          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=needs-human"
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_needs_human }}"
           rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
             "W3 blocked on PR #${PR_NUMBER} (${REASON}). Human implementation required." \
             --repo "$GH_REPO" --issue "$PR_NUMBER" || true
@@ -161,7 +161,7 @@ jobs:
           PR_URL: ${{ github.event.pull_request.html_url }}
         run: |
           set -euo pipefail
-          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=needs-human"
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_needs_human }}"
           gh pr comment "$PR_NUMBER" \
             --body "The automated review loop reached its round limit (${ROUNDS} bot changes-requested rounds). Human review required."
           rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
@@ -226,7 +226,7 @@ jobs:
           REVIEWER_LOGIN: ${{ steps.cfg.outputs.reviewer_login }}
           WORKER_LOGIN: ${{ steps.cfg.outputs.worker_login }}
 
-      - name: Reinstall rf-ci from trusted control plane (post-agent integrity)
+      - name: Reset control plane to origin state (post-agent tamper sweep)
         if: >-
           always() &&
           steps.reviewer-gate.outputs.allowed == 'true' &&
@@ -234,10 +234,35 @@ jobs:
           steps.review-state.outputs.round_limit_reached != 'true'
         run: |
           set -euo pipefail
-          # The agent process shares a UID with the installed rf-ci package; a
-          # prompt-injected agent could patch site-packages to neutralize the
-          # post-agent guards. Force-reinstalling from the trusted control plane
-          # restores a known-good binary before any post-agent rf-ci invocation.
+          # The agent shares a UID with everything in the job, including the
+          # _control_plane directory and the installed rf-ci modules, so either
+          # could have been tampered with during the agent run. Drop the live
+          # directory and re-checkout from the server below: a checkout that
+          # happens AFTER the agent exited cannot be influenced by it (unlike a
+          # pre-agent snapshot, which the agent could also reach, or the live
+          # agent-writable _control_plane).
+          rm -rf _control_plane
+
+      - name: Re-checkout trusted control plane (default branch)
+        if: >-
+          always() &&
+          steps.reviewer-gate.outputs.allowed == 'true' &&
+          steps.preflight.outputs.proceed == 'true' &&
+          steps.review-state.outputs.round_limit_reached != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: _control_plane
+          persist-credentials: false
+
+      - name: Reinstall rf-ci from freshly verified control plane
+        if: >-
+          always() &&
+          steps.reviewer-gate.outputs.allowed == 'true' &&
+          steps.preflight.outputs.proceed == 'true' &&
+          steps.review-state.outputs.round_limit_reached != 'true'
+        run: |
+          set -euo pipefail
           python3 -m pip install --no-cache-dir --no-deps --force-reinstall ./_control_plane
 
       - name: Safety net — scan live PR files for protected-path violations
@@ -272,8 +297,8 @@ jobs:
           \`\`\`
           Run aborted and marked \`needs-human\`.
           EOF
-            gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=needs-human"
-            gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/ai-review-pending" --method DELETE 2>/dev/null || true
+            gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_needs_human }}"
+            gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_pending }}" --method DELETE 2>/dev/null || true
             rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
               "W3 blocked on PR #${PR_NUMBER}: protected-path diff detected. Human attention required." \
               --repo "$GH_REPO" --issue "$PR_NUMBER" || true
@@ -329,7 +354,7 @@ jobs:
           gh pr comment "$PR_NUMBER" --body "${MARKER}
           This bot review round completed without pushing new commits. Required checks are green at \`${HEAD_SHA}\`; re-requesting automated review."
           GH_TOKEN="$RECOVERY_TOKEN" gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" \
-            --method POST -f "labels[]=ai-review-requested"
+            --method POST -f "labels[]=${{ steps.cfg.outputs.label_review_requested }}"
 
       - name: Escalate no-op bot round stalled on non-green checks
         if: steps.noop.outputs.stall == 'true'
@@ -353,7 +378,7 @@ jobs:
           ${CHECK_DETAILS}
 
           Run: ${RUN_URL}"
-          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=needs-human"
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_needs_human }}"
           rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
             "PR #${PR_NUMBER}: no-op bot review round stalled because required checks are not green. Human attention required." \
             --repo "$GH_REPO" --issue "$PR_NUMBER" || true
@@ -379,7 +404,7 @@ jobs:
           set -euo pipefail
           gh pr comment "$PR_NUMBER" \
             --body "W3 worker failed while addressing feedback on branch \`${BRANCH}\` (run: ${RUN_URL}). Marked \`needs-human\`."
-          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=needs-human"
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_needs_human }}"
           rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
             "W3 worker failed on PR #${PR_NUMBER}. Human triage required." \
             --repo "$GH_REPO" --issue "$PR_NUMBER" || true

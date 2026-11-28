@@ -284,3 +284,36 @@ def test_cli_hitl_backend_env_override_empty_fallback_and_flag_precedence(
     )
     assert code == 0, err
     assert json.loads(out)["backend"] == "noop"
+
+
+def test_watchdog_scan_does_not_double_post_with_github_comment_backend(
+    fake_client: FakeGitHubClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The watchdog's flag comment and the github_comment HITL notification land
+    on the same PR — the HITL notify must be skipped to avoid double-posting."""
+    import recursion_foundry_ci.cli as cli_mod
+    from tests.test_watchdog import _cr_reviews, _stuck_pr
+
+    fake_client.prs[77] = _stuck_pr(77)
+    fake_client.reviews[77] = _cr_reviews("2026-10-10T06:00:00Z")
+    fake_client.workflow_runs_by_sha["sha-77"] = []
+    fake_client.workflow_runs_by_branch["agent/issue-77"] = []
+    fake_client.check_runs["sha-77"] = []
+    fake_client.issue_events[77] = []
+    fake_client.comments[77] = []
+
+    def boom(*args: object, **kwargs: object) -> None:
+        raise AssertionError("github_comment HITL backend must not be invoked by watchdog-scan")
+
+    monkeypatch.setattr(cli_mod, "create_hitl_backend", boom)
+
+    code, out, err = _invoke(
+        ["--config", DOGFOOD_CFG, "watchdog-scan", "--repo", "org/repo"],
+        client=fake_client,
+    )
+    assert code == 0, err
+    report = json.loads(out)
+    assert report["flagged_prs"] == [77]
+    # Exactly ONE comment posted on the PR (the watchdog flag), no HITL duplicate.
+    assert len(fake_client.posted_comments) == 1

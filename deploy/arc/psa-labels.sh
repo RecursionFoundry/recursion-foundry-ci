@@ -32,7 +32,9 @@ set -euo pipefail
 CONTROLLER_NAMESPACE="${CONTROLLER_NAMESPACE:-arc-systems}"
 RUNNER_NAMESPACE="${RUNNER_NAMESPACE:-arc-runners}"
 # Case-insensitive boolean parsing so RUNNER_PRIVILEGED=FALSE/True both work.
-RUNNER_PRIVILEGED="${RUNNER_PRIVILEGED:-true}"
+# No-DinD is the default posture (matches values-runner-scale-set.example.yaml);
+# set RUNNER_PRIVILEGED=true only when you deliberately enable the DinD sidecar.
+RUNNER_PRIVILEGED="${RUNNER_PRIVILEGED:-false}"
 KUBECTL_BIN="${KUBECTL_BIN:-kubectl}"
 # Optional extra flags such as "--kubeconfig ~/.kube/config --context my-ctx".
 KUBECTL_ARGS="${KUBECTL_ARGS:-}"

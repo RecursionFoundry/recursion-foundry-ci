@@ -186,3 +186,43 @@ def test_watchdog_scan_branch_fallback_flag_only_and_all_fetches_failed(
     broken_client.pr_errors[20] = GitHubAPIError("503 service unavailable")
     with pytest.raises(WatchdogAllFetchesFailedError, match="Every candidate PR fetch failed"):
         run_watchdog_scan(broken_client, "org/repo", sample_config, dry_run=True, now=NOW)
+
+
+def test_watchdog_scan_no_verdict_stranding_signature(
+    fake_client: FakeGitHubClient,
+    sample_config: Config,
+) -> None:
+    """First-review stranding: ai-pr + no loop labels + NO bot verdict at all
+    (R-13) must be flagged after the grace window, not silently ignored."""
+    fake_client.prs[30] = _stuck_pr(30)
+    fake_client.reviews[30] = []  # no verdict ever submitted
+    fake_client.workflow_runs_by_sha["sha-30"] = []
+    fake_client.workflow_runs_by_branch["agent/issue-30"] = []
+    fake_client.check_runs["sha-30"] = []
+    fake_client.issue_events[30] = []
+    fake_client.comments[30] = []
+
+    report = run_watchdog_scan(fake_client, "org/repo", sample_config, dry_run=True, now=NOW)
+    cand = next(c for c in report.candidates if c.pr_number == 30)
+    assert cand.stuck is True
+    assert cand.reason == "stuck_no_verdict"
+    assert report.flagged_prs == (30,)
+
+
+def test_watchdog_scan_fails_loudly_on_mutation_errors(
+    fake_client: FakeGitHubClient,
+    sample_config: Config,
+) -> None:
+    """A flagged PR whose needs-human label mutation fails must fail the scan
+    (exit non-zero upstream) instead of silently losing the escalation (R-18)."""
+    fake_client.prs[40] = _stuck_pr(40)
+    fake_client.reviews[40] = _cr_reviews(OLD_TS)
+    fake_client.workflow_runs_by_sha["sha-40"] = []
+    fake_client.workflow_runs_by_branch["agent/issue-40"] = []
+    fake_client.check_runs["sha-40"] = []
+    fake_client.issue_events[40] = []
+    fake_client.comments[40] = []
+    fake_client.label_errors[40] = GitHubAPIError("403 resource not accessible")
+
+    with pytest.raises(WatchdogAllFetchesFailedError, match="mutation"):
+        run_watchdog_scan(fake_client, "org/repo", sample_config, dry_run=False, now=NOW)

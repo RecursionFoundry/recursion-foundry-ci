@@ -150,3 +150,121 @@ def test_webhook_and_noop_backends(sample_config: Config) -> None:
 
     created = create_hitl_backend(sample_config, backend_override="noop")
     assert isinstance(created, NoopBackend)
+
+
+def test_webhook_plain_text_ok_is_a_delivery_success(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Slack incoming webhooks answer plain-text 'ok' — JSON parsing must not
+    turn every successful delivery into a reported failure (R-19)."""
+    import urllib.request
+
+    from recursion_foundry_ci.hitl import _default_http_json
+
+    class _Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a: object):
+            return None
+
+        def read(self):
+            return b"ok"
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=30: _Resp())
+    result = _default_http_json("https://hooks.example.test/abc", payload={"text": "hi"})
+    assert result == {"raw": "ok"}
+
+    wh = WebhookBackend(
+        webhook_url="https://hooks.example.test/abc",
+        http_call=lambda url, *, payload=None, timeout_s=30: {"raw": "ok"},
+    )
+    res = wh.notify("Build failed")
+    assert res["delivered"] is True
+
+
+def test_telegram_fatal_auth_errors_do_not_mask_until_timeout() -> None:
+    """HTTP 401/403 from getUpdates must raise immediately, not retry until the
+    question timeout silently escalates (R-19)."""
+    import io
+    import urllib.error
+
+    poll_count = [0]
+
+    def fake_http(url: str, *, payload: dict[str, Any] | None = None, timeout_s: int = 30) -> Any:
+        poll_count[0] += 1
+        if "getUpdates" in url:
+            raise urllib.error.HTTPError(url, 401, "Unauthorized", {}, io.BytesIO(b"unauthorized"))
+        return {"result": {"message_id": 1}}
+
+    sleeps: list[float] = []
+    tg = TelegramBackend(
+        bot_token="fake-token",
+        chat_id="999",
+        http_call=fake_http,
+        sleep=lambda s: sleeps.append(s),
+        code_generator=lambda: "XK7M",
+    )
+    with pytest.raises(HitlError, match="permanently"):
+        tg.ask("Question?", timeout_s=60)
+    # Only one getUpdates poll attempt, then the fatal error — not a retry loop.
+    # (poll_count also counts the question sendMessage.)
+    assert poll_count[0] == 2
+
+
+def test_telegram_allowed_user_ids_reject_other_senders() -> None:
+    sent: list[dict[str, Any]] = []
+    updates: list[list[dict[str, Any]]] = [
+        [
+            {
+                "message": {
+                    "chat": {"id": 999},
+                    "from": {"id": 42},
+                    "text": "XK7M intruder reply",
+                }
+            },
+            {
+                "message": {
+                    "chat": {"id": 999},
+                    "from": {"id": 777},
+                    "text": "XK7M trusted reply",
+                }
+            },
+        ]
+    ]
+    polls = [0]
+
+    def fake_http(url: str, *, payload: dict[str, Any] | None = None, timeout_s: int = 30) -> Any:
+        if "sendMessage" in url:
+            sent.append(payload or {})
+            return {"result": {"message_id": 1}}
+        idx = polls[0]
+        polls[0] += 1
+        return {"result": updates[idx] if idx < len(updates) else []}
+
+    sleeps: list[float] = []
+    tg = TelegramBackend(
+        bot_token="fake-token",
+        chat_id="999",
+        allowed_user_ids=[777],
+        http_call=fake_http,
+        sleep=lambda s: sleeps.append(s),
+        code_generator=lambda: "XK7M",
+    )
+    reply = tg.ask("Ship it?", timeout_s=60)
+    # The intruder's code-prefixed message was ignored; only the allowlisted user matched.
+    assert reply == "trusted reply"
+
+
+def test_telegram_message_length_capped_at_4096() -> None:
+    sent: list[dict[str, Any]] = []
+
+    def fake_http(url: str, *, payload: dict[str, Any] | None = None, timeout_s: int = 30) -> Any:
+        sent.append(payload or {})
+        return {"result": {"message_id": 1}}
+
+    tg = TelegramBackend(
+        bot_token="fake-token",
+        chat_id="999",
+        http_call=fake_http,
+    )
+    tg.notify("x" * 5000)
+    assert len(sent[0]["text"]) <= 4096

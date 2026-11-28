@@ -54,6 +54,12 @@ jobs:
           set -euo pipefail
           python3 -m pip install --no-cache-dir --no-deps ./_control_plane
 
+      - name: Validate trusted config and emit label outputs
+        id: cfg
+        run: |
+          set -euo pipefail
+          rf-ci --config _control_plane/.agentic-ci.toml --github-output "$GITHUB_OUTPUT" validate-config >/dev/null
+
       - name: Resolve PR context from workflow_run payload
         id: pr
         env:
@@ -102,10 +108,10 @@ jobs:
           PR_URL: ${{ github.server_url }}/${{ github.repository }}/pull/${{ steps.pr.outputs.pr_number }}
         run: |
           set -euo pipefail
-          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/ai-review-requested" --method DELETE 2>/dev/null || true
-          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/ai-review-pending" --method DELETE 2>/dev/null || true
-          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/ai-approved" --method DELETE 2>/dev/null || true
-          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=needs-human"
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_requested }}" --method DELETE 2>/dev/null || true
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_pending }}" --method DELETE 2>/dev/null || true
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_approved }}" --method DELETE 2>/dev/null || true
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_needs_human }}"
           gh pr comment "$PR_NUMBER" \
             --body "W5 blocked (${REASON}): this PR or its linked issue requires protected-path / workflow changes and must be completed manually. Marked \`needs-human\`."
           rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
@@ -127,6 +133,9 @@ jobs:
           PREFLIGHT_REASON: ${{ steps.preflight.outputs.reason }}
           PREFLIGHT_HEAD_SHA: ${{ steps.preflight.outputs.head_sha }}
           PREFLIGHT_LABELS: ${{ steps.preflight.outputs.labels }}
+          LABEL_APPROVED: ${{ steps.cfg.outputs.label_approved }}
+          LABEL_REVIEW_PENDING: ${{ steps.cfg.outputs.label_review_pending }}
+          LABEL_REVIEW_REQUESTED: ${{ steps.cfg.outputs.label_review_requested }}
         run: |
           set -euo pipefail
           STALE_RUN=false
@@ -134,9 +143,9 @@ jobs:
             STALE_RUN=true
           fi
 
-          HAS_APPROVED="$(python3 -c 'import json,os; print("true" if "ai-approved" in json.loads(os.environ["PREFLIGHT_LABELS"]) else "false")')"
-          HAS_PENDING="$(python3 -c 'import json,os; print("true" if "ai-review-pending" in json.loads(os.environ["PREFLIGHT_LABELS"]) else "false")')"
-          HAS_REQUESTED="$(python3 -c 'import json,os; print("true" if "ai-review-requested" in json.loads(os.environ["PREFLIGHT_LABELS"]) else "false")')"
+          HAS_APPROVED="$(python3 -c 'import json,os; print("true" if os.environ["LABEL_APPROVED"] in json.loads(os.environ["PREFLIGHT_LABELS"]) else "false")')"
+          HAS_PENDING="$(python3 -c 'import json,os; print("true" if os.environ["LABEL_REVIEW_PENDING"] in json.loads(os.environ["PREFLIGHT_LABELS"]) else "false")')"
+          HAS_REQUESTED="$(python3 -c 'import json,os; print("true" if os.environ["LABEL_REVIEW_REQUESTED"] in json.loads(os.environ["PREFLIGHT_LABELS"]) else "false")')"
 
           APPROVED_STALE=false
           if [ "$HAS_APPROVED" = "true" ]; then
@@ -149,7 +158,7 @@ jobs:
           if [ "$STALE_RUN" != "true" ]; then
             if [ "$PREFLIGHT_PROCEED" = "true" ]; then
               PROCESS_CI=true
-            elif [ "$PREFLIGHT_REASON" = "blocked_label:ai-approved" ] && [ "$APPROVED_STALE" = "true" ]; then
+            elif [ "$PREFLIGHT_REASON" = "blocked_label:$LABEL_APPROVED" ] && [ "$APPROVED_STALE" = "true" ]; then
               PROCESS_CI=true
             fi
           fi
@@ -184,7 +193,7 @@ jobs:
           PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
         run: |
           set -euo pipefail
-          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/ai-approved" --method DELETE 2>/dev/null || true
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_approved }}" --method DELETE 2>/dev/null || true
 
       - name: Evaluate required CI checks at head SHA
         id: ci
@@ -215,7 +224,7 @@ jobs:
           PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
         run: |
           set -euo pipefail
-          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=ai-review-requested"
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_review_requested }}"
 
       - name: Decide CI remediation budget when checks are not green
         id: budget
@@ -227,8 +236,8 @@ jobs:
           PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
         run: |
           set -euo pipefail
-          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/ai-review-requested" --method DELETE 2>/dev/null || true
-          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/ai-review-pending" --method DELETE 2>/dev/null || true
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_requested }}" --method DELETE 2>/dev/null || true
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_pending }}" --method DELETE 2>/dev/null || true
 
           python3 - <<'PY'
           import os
@@ -269,7 +278,7 @@ jobs:
           PR_URL: ${{ github.server_url }}/${{ github.repository }}/pull/${{ steps.pr.outputs.pr_number }}
         run: |
           set -euo pipefail
-          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=needs-human"
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_needs_human }}"
           if [ "$ALREADY_ESCALATED" != "true" ]; then
             gh pr comment "$PR_NUMBER" --body "${MARKER}
           Automated CI remediation reached its limit (${MAX_RETRIES} attempts) and required checks are still not green.
@@ -366,17 +375,40 @@ jobs:
           CI_DETAILS: ${{ steps.ci.outputs.details }}
           REPO: ${{ github.repository }}
 
-      - name: Reinstall rf-ci from trusted control plane (post-agent integrity)
+      - name: Reset control plane to origin state (post-agent tamper sweep)
         if: >-
           always() &&
           steps.gate-state.outputs.process_ci == 'true' &&
           steps.budget.outputs.run_fix == 'true'
         run: |
           set -euo pipefail
-          # The agent process shares a UID with the installed rf-ci package; a
-          # prompt-injected agent could patch site-packages to neutralize the
-          # post-agent guards. Force-reinstalling from the trusted control plane
-          # restores a known-good binary before any post-agent rf-ci invocation.
+          # The agent shares a UID with everything in the job, including the
+          # _control_plane directory and the installed rf-ci modules, so either
+          # could have been tampered with during the agent run. Drop the live
+          # directory and re-checkout from the server below: a checkout that
+          # happens AFTER the agent exited cannot be influenced by it (unlike a
+          # pre-agent snapshot, which the agent could also reach, or the live
+          # agent-writable _control_plane).
+          rm -rf _control_plane
+
+      - name: Re-checkout trusted control plane (default branch)
+        if: >-
+          always() &&
+          steps.gate-state.outputs.process_ci == 'true' &&
+          steps.budget.outputs.run_fix == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: _control_plane
+          persist-credentials: false
+
+      - name: Reinstall rf-ci from freshly verified control plane
+        if: >-
+          always() &&
+          steps.gate-state.outputs.process_ci == 'true' &&
+          steps.budget.outputs.run_fix == 'true'
+        run: |
+          set -euo pipefail
           python3 -m pip install --no-cache-dir --no-deps --force-reinstall ./_control_plane
 
       - name: Safety net — scan live PR files for protected-path violations
@@ -411,7 +443,7 @@ jobs:
           \`\`\`
           Marked \`needs-human\`.
           EOF
-            gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=needs-human"
+            gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_needs_human }}"
             rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
               "W5 blocked on PR #${PR_NUMBER}: protected-path diff detected during CI remediation." \
               --repo "$GH_REPO" --issue "$PR_NUMBER" || true
@@ -474,7 +506,7 @@ jobs:
             exit 0
           fi
 
-          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=needs-human"
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_needs_human }}"
           if [ "$ALREADY_ESCALATED" != "true" ]; then
             gh pr comment "$PR_NUMBER" --body "${MARKER}
           Automated CI remediation could not push a fix on this attempt. Please take over this PR manually.

@@ -240,6 +240,12 @@ runs:
         fi
         rm -rf "$WORK_DIR/.opencode" "$WORK_DIR/opencode.json" "$WORK_DIR/opencode.jsonc" \
           "$WORK_DIR/.opencode.json" "$WORK_DIR/.opencode.jsonc"
+        # npm resolves project config (.npmrc) from the CWD upward, and project
+        # config OUTRANKS user-level config pointers — a PR-supplied .npmrc with
+        # registry=/script-shell= is a pre-agent code-execution channel for the
+        # npx fallback. Remove it; npm config env-var VALUES (set at invocation)
+        # outrank any project config as a second layer.
+        rm -f "$WORK_DIR/.npmrc"
         if [ -d "$CP_DIR/.opencode" ]; then
           cp -a "$CP_DIR/.opencode" "$WORK_DIR/.opencode"
           echo "Copied trusted control-plane .opencode into the worktree."
@@ -393,13 +399,15 @@ runs:
               && [ "$(opencode --version 2>/dev/null || true)" = "opencode v${OPENCODE_VERSION}" ]; then
               timeout -k 30s "${RF_CI_TIMEOUT_MINUTES}m" opencode "${ARGS[@]}"
             else
-              # npx fallback: run with npm project-config discovery disabled so a
-              # PR-supplied .npmrc (registry=, script-shell=, etc.) in the untrusted
-              # worktree cannot inject code execution or redirect package fetches.
-              # Only the pinned registry default is honored.
+              # npx fallback: harden npm config resolution. Only USERCONFIG is
+              # redirected (setting GLOBALCONFIG to the same file makes npm
+              # abort with "double-loading config"). The project-level channel
+              # is closed by deleting the worktree .npmrc in the sanitize step,
+              # and env-var registry values outrank any project config that
+              # might reappear above the worktree.
               timeout -k 30s "${RF_CI_TIMEOUT_MINUTES}m" env \
                 NPM_CONFIG_USERCONFIG=/dev/null \
-                NPM_CONFIG_GLOBALCONFIG=/dev/null \
+                NPM_CONFIG_REGISTRY=https://registry.npmjs.org/ \
                 npx --yes "@opencode/cli@${OPENCODE_VERSION}" "${ARGS[@]}"
             fi
             ;;

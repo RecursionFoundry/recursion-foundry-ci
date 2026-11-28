@@ -354,10 +354,13 @@ def parse_config(data: dict[str, Any]) -> Config:
 
     security_raw = _expect_section(data, "security")
     _check_unknown_keys(security_raw, {"protected_paths"}, "security")
+    # IMPORTANT: this fallback default must stay identical to the
+    # SecurityConfig dataclass default (escaped dots + .gitleaks.toml) — it is
+    # what applies when [security] is omitted entirely.
     protected_paths = _expect_str_list(
         security_raw,
         "protected_paths",
-        (r"^.github/", r"^.opencode/", r"^.agentic-ci.toml$"),
+        SecurityConfig.protected_paths,
         "security",
     )
     for pattern in protected_paths:

@@ -173,6 +173,8 @@ query($owner: String!, $name: String!, $pr: Int!, $endCursor: String) {
 }' | jq -sr '[.[] | .data.repository.pullRequest.reviewThreads.nodes[]]'
 ```
 
+> Pagination note: `reviewThreads` pages are fully traversed via `--paginate`, but each thread's `comments(first: 100)` is a single inner page — a thread with more than 100 comments is silently truncated. That is vanishingly rare in bot-managed threads; if you encounter one, fetch that thread's comments via the REST endpoint (`gh api repos/{owner}/{repo}/pulls/comments?pull_request_id=<id> --paginate`) before adjudicating it.
+
 ### Mandatory order of operations (verdict before hygiene)
 
 1. **Snapshot** all prior threads before submitting your verdict.

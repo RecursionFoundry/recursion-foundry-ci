@@ -114,6 +114,8 @@ Copy `.agentic-ci.example.toml` to `.agentic-ci.toml` at your repository root an
 | `[labels]` | `needs_human` | `"needs-human"` | Terminal human-escalation label |
 | `[labels]` | `workflow_changes` | `"workflow-changes"` | Control-plane change block label (checked on issues and PRs) |
 | `[labels]` | `container_labels` | `["epic", "initiative"]` | Parent/container issue labels skipped by W1 |
+
+> **Label renames — what is wired and what is constrained.** `rf-ci validate-config --github-output` emits every configured label name (`label_ai_pr`, `label_needs_human`, …), and all step-level label mutations in W1–W5 consume those outputs, so renaming a label in `[labels]` propagates. Two documented platform constraints remain: (1) job-level `if:` expressions run **before checkout** and cannot read this file, so the five job-level label filters keep the default literals — if you rename a loop label, update those job `if:` expressions too; (2) labels interpolated into REST URL paths (`DELETE …/labels/<name>`) must stay URL-safe (no spaces).
 | `[checks]` | `required` | `[]` | Exact check-run names required to pass before review / recovery |
 | `[checks]` | `green_conclusions` | `["success", "neutral", "skipped"]` | Completed check conclusions treated as green |
 | `[checks]` | `poll_interval_seconds` | `15` | Polling interval for `evaluate-checks --wait` |

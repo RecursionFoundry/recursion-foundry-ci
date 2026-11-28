@@ -43,6 +43,7 @@ class FakeGitHubClient:
     errors: dict[str, Exception] = field(default_factory=dict)
     pr_errors: dict[int, Exception] = field(default_factory=dict)
     issue_errors: dict[int, Exception] = field(default_factory=dict)
+    label_errors: dict[int, Exception] = field(default_factory=dict)
 
     # Recorded mutations for assertions
     posted_comments: list[tuple[str, int, str]] = field(default_factory=list)
@@ -53,6 +54,13 @@ class FakeGitHubClient:
     def _maybe_fail(self, method: str) -> None:
         if method in self.errors:
             raise self.errors[method]
+
+    def add_labels(self, repo: str, issue_number: int, labels: list[str]) -> list[dict[str, Any]]:
+        self._maybe_fail("add_labels")
+        if issue_number in self.label_errors:
+            raise self.label_errors[issue_number]
+        self.added_labels.append((repo, issue_number, list(labels)))
+        return [{"name": lbl} for lbl in labels]
 
     def get_issue(self, repo: str, issue_number: int) -> dict[str, Any]:
         self._maybe_fail("get_issue")
@@ -106,11 +114,6 @@ class FakeGitHubClient:
         comment = {"id": len(self.posted_comments), "body": body}
         self.comments.setdefault(issue_number, []).append(comment)
         return comment
-
-    def add_labels(self, repo: str, issue_number: int, labels: list[str]) -> list[dict[str, Any]]:
-        self._maybe_fail("add_labels")
-        self.added_labels.append((repo, issue_number, list(labels)))
-        return [{"name": lbl} for lbl in labels]
 
     def remove_label(self, repo: str, issue_number: int, label: str) -> None:
         self._maybe_fail("remove_label")

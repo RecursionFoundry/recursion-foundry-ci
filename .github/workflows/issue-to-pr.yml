@@ -111,7 +111,7 @@ jobs:
         id: worker
         if: steps.preflight.outputs.proceed == 'true' && steps.idempotency.outputs.skip != 'true'
         timeout-minutes: 150
-        uses: ./.github/actions/run-agent
+        uses: ./_control_plane/.github/actions/run-agent
         with:
           agent: worker
           workflow-id: w1
@@ -148,16 +148,40 @@ jobs:
           BRANCH: ${{ steps.idempotency.outputs.branch }}
           REPO: ${{ github.repository }}
 
-      - name: Reinstall rf-ci from trusted control plane (post-agent integrity)
+      - name: Reset control plane to origin state (post-agent tamper sweep)
         if: >-
           always() &&
           steps.preflight.outputs.proceed == 'true' &&
           steps.idempotency.outputs.skip != 'true'
         run: |
           set -euo pipefail
-          # The worker shares a UID with the installed rf-cli package and the repo
-          # root; force-reinstall from the trusted control plane so no patched
-          # module can influence the post-agent safety-net and body decisions.
+          # The agent shares a UID with everything in the job, including the
+          # _control_plane directory and the installed rf-ci modules, so either
+          # could have been tampered with during the agent run. Drop the live
+          # directory and re-checkout from the server below: a checkout that
+          # happens AFTER the agent exited cannot be influenced by it (unlike a
+          # pre-agent snapshot, which the agent could also reach, or the live
+          # agent-writable _control_plane).
+          rm -rf _control_plane
+
+      - name: Re-checkout trusted control plane (default branch)
+        if: >-
+          always() &&
+          steps.preflight.outputs.proceed == 'true' &&
+          steps.idempotency.outputs.skip != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: _control_plane
+          persist-credentials: false
+
+      - name: Reinstall rf-ci from freshly verified control plane
+        if: >-
+          always() &&
+          steps.preflight.outputs.proceed == 'true' &&
+          steps.idempotency.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
           python3 -m pip install --no-cache-dir --no-deps --force-reinstall ./_control_plane
 
       - name: Safety net — scan pushed branch for protected-path violations
@@ -198,7 +222,7 @@ jobs:
           \`\`\`
           Run aborted before PR creation. Marked \`needs-human\`.
           EOF
-            gh issue edit "$ISSUE_NUMBER" --add-label needs-human
+            gh issue edit "$ISSUE_NUMBER" --add-label "${{ steps.cfg.outputs.label_needs_human }}"
             rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
               "W1 blocked on issue #${ISSUE_NUMBER}: protected-path diff detected on ${TARGET_BRANCH}. Human attention required." \
               --repo "$GH_REPO" --issue "$ISSUE_NUMBER" || true
@@ -250,12 +274,18 @@ jobs:
 
           if [ -z "$PR_NUMBER" ]; then
             if ! gh api "repos/${GH_REPO}/git/ref/heads/${TARGET_BRANCH}" >/dev/null 2>&1; then
-              GH_TOKEN="$WORKFLOW_GH_TOKEN" gh issue comment "$ISSUE_NUMBER" \
-                --body "W1 could not find branch \`${TARGET_BRANCH}\` after worker execution. Marked \`needs-human\`."
-              GH_TOKEN="$WORKFLOW_GH_TOKEN" gh issue edit "$ISSUE_NUMBER" --add-label needs-human
-              GH_TOKEN="$WORKFLOW_GH_TOKEN" rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
-                "W1 failed on issue #${ISSUE_NUMBER}: expected branch ${TARGET_BRANCH} was not pushed." \
-                --repo "$GH_REPO" --issue "$ISSUE_NUMBER" || true
+              if [ "$WORKER_OUTCOME" = "success" ]; then
+                # Worker succeeded but pushed no branch: this step owns the
+                # escalation. When the worker itself failed, the dedicated
+                # "Notify human on worker failure" step owns it — escalating
+                # here too would double-post comment + HITL for the same event.
+                GH_TOKEN="$WORKFLOW_GH_TOKEN" gh issue comment "$ISSUE_NUMBER" \
+                  --body "W1 could not find branch \`${TARGET_BRANCH}\` after worker execution. Marked \`needs-human\`."
+                GH_TOKEN="$WORKFLOW_GH_TOKEN" gh issue edit "$ISSUE_NUMBER" --add-label "${{ steps.cfg.outputs.label_needs_human }}"
+                GH_TOKEN="$WORKFLOW_GH_TOKEN" rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
+                  "W1 failed on issue #${ISSUE_NUMBER}: expected branch ${TARGET_BRANCH} was not pushed." \
+                  --repo "$GH_REPO" --issue "$ISSUE_NUMBER" || true
+              fi
               exit 1
             fi
 
@@ -281,15 +311,14 @@ jobs:
             exit 1
           fi
 
-          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=ai-pr" \
-            || GH_TOKEN="$WORKFLOW_GH_TOKEN" gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=ai-pr"
-          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/ai-review-requested" --method DELETE 2>/dev/null || true
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_ai_pr }}" \
+            || GH_TOKEN="$WORKFLOW_GH_TOKEN" gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_ai_pr }}"
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_requested }}" --method DELETE 2>/dev/null || true
 
       - name: Notify human on worker failure
         if: >-
           failure() &&
           steps.worker.outcome == 'failure' &&
-          steps.pr-ensure.outcome != 'failure' &&
           steps.preflight.outputs.proceed == 'true' &&
           steps.idempotency.outputs.skip != 'true'
         env:
@@ -306,7 +335,7 @@ jobs:
           set -euo pipefail
           gh issue comment "$ISSUE_NUMBER" \
             --body "W1 implementation worker failed on branch \`${TARGET_BRANCH}\` (run: ${RUN_URL}). Marked \`needs-human\`."
-          gh issue edit "$ISSUE_NUMBER" --add-label needs-human
+          gh issue edit "$ISSUE_NUMBER" --add-label "${{ steps.cfg.outputs.label_needs_human }}"
           rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
             "W1 worker failed on issue #${ISSUE_NUMBER}. Human triage required." \
             --repo "$GH_REPO" --issue "$ISSUE_NUMBER" || true
