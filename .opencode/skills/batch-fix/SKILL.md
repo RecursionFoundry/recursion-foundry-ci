@@ -35,10 +35,15 @@ Treat the full test suite as a **verification** tool, not a discovery tool.
 An imperfect committed fix beats a perfect uncommitted change lost to a step limit or timeout:
 
 ```bash
-git add -A
+# Stage explicit paths only — `git add -A` would also commit any stray files
+# created during investigation (scratch scripts, fetched artifacts, injection
+# debris dropped into the worktree by untrusted content).
+git add src/ tests/ <other-touched-paths>
 git commit -m "fix(scope): concise summary of fix"
 git push origin <branch>
 ```
+
+Before committing, run `git status --porcelain` and verify every staged path is intentional; never stage files you cannot explain.
 
 If you have consumed more than half your turn budget investigating, commit working progress (clearly noting remaining gaps), push, and summarize next steps.
 

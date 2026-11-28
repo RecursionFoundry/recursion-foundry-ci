@@ -66,8 +66,8 @@ GitHub Actions intentionally suppresses workflow triggers caused by `GITHUB_TOKE
 
 | Identity | Config Key / Secret | Repository Permissions (Least Privilege) | Explicit Denials | Allowed State Transitions |
 | --- | --- | --- | --- | --- |
-| **Worker App** | `bots.worker_login` (e.g. `ci-worker[bot]`) | `contents: write`, `pull_requests: write`, `issues: write`, `checks: read`, `actions: read` | **NO `workflows: write`**, no repo admin, cannot approve own PRs | W1: push branch, open PR with `ai-pr` (stripping any stray `ai-review-requested`, triggering CI); W5: add `ai-review-requested` on green CI to trigger W2, or push CI-fix commits; W3: push review-fix commits or reclaim no-op rounds with `ai-review-requested` |
-| **Reviewer App** | `bots.reviewer_login` (e.g. `ci-reviewer[bot]`) | `pull_requests: write`, `issues: write`, `contents: read`, `checks: read` | **NO `contents: write`**, **NO `workflows: write`** | W2: submit `APPROVE` / `REQUEST_CHANGES` verdicts (triggers W3/W4); W4: dismiss stale approvals |
+| **Worker App** | `bots.worker_login` (e.g. `ci-worker[bot]`) | `contents: write`, `pull_requests: write`, `issues: write`, `checks: read` | **NO `workflows: write`**, no repo admin, cannot approve own PRs. `actions: read` may be granted at App level but is minted only on demand (`permission-actions` composite input, used by the W5 CI-fix agent). | W1: push branch, open PR with `ai-pr` (stripping any stray `ai-review-requested`, triggering CI); W5: add `ai-review-requested` on green CI to trigger W2, or push CI-fix commits; W3: push review-fix commits or reclaim no-op rounds with `ai-review-requested` |
+| **Reviewer App** | `bots.reviewer_login` (e.g. `ci-reviewer[bot]`) | `pull_requests: write`, `issues: read`, `contents: read`, `checks: read` | **NO `contents: write`**, **NO `workflows: write`** | W2: submit `APPROVE` / `REQUEST_CHANGES` verdicts (triggers W3/W4); W4: dismiss stale approvals |
 | **ARC Runner App** *(self-hosted only)* | K8s Secret `arc-github-app` (mounted only in controller/listener, never runner pods) | Repo `administration: write` OR Org `self_hosted_runners: write` | **NO `contents`**, **NO `pull_requests`**, **NO `workflows`** | Ephemeral runner registration & autoscaling |
 | **`GITHUB_TOKEN`** | Ephemeral per-job workflow token | Minimal per-job `permissions:` block (`issues: write`, `pull-requests: write`, `checks: read`, `actions: read` as needed) | Never triggers downstream workflows | Non-recursive housekeeping: add/remove `ai-review-pending`, add `needs-human`, post escalation/watchdog comments (`W6`) |
 
@@ -124,6 +124,8 @@ Choosing a runner substrate is the single largest infrastructure security decisi
 
 **Bottom line:** If you self-host ARC on `runc` with privileged `dind`, treat **fork-PR prohibition + default-deny egress NetworkPolicy + private/trusted-contributor scope** as mandatory compensating controls. Do not claim multi-tenant isolation without verified hardware virtualization.
 
+> **Scope of the DinD escape path (important):** the fork-PR ban is NOT the boundary that protects this substrate. When the DinD sidecar's `docker.sock` is mounted into the runner container (`DOCKER_HOST=unix:///var/run/docker.sock`), **any prompt-injected tool call inside any agent run — including runs on fully trusted repos, where Zone A inputs (issue bodies, dependency code, fetched web content) reach the agent — can execute `docker run --privileged --pid=host` against the privileged daemon and compromise the node kernel.** NetworkPolicy cannot restrict a local unix socket, and `automountServiceAccountToken: false` does not help. This is why the ARC example defaults to **No-DinD**; enable DinD only for trusted-contributor repositories with an accepted, documented residual risk (and prefer rootless BuildKit for image builds).
+
 ---
 
 ## 7. Prompt Injection & Secret Exposure Posture (Honest Assessment)
@@ -146,3 +148,17 @@ Any secret injected into the agent process environment (for example, `LITELLM_AP
    Block RFC1918 private networks and cloud metadata (`169.254.0.0/16`) at the CNI layer (`deploy/arc/networkpolicy-runners.yaml`). For higher-sensitivity repositories, place an L7 egress proxy (e.g., Squid / Envoy / Cilium L7 policy) in front of public internet access to restrict outbound domains to `api.github.com`, `github.com`, and required package registries, blocking arbitrary webhook exfiltration endpoints.
 5. **Human-in-the-loop merge boundary:**
    `recursion-foundry-ci` stops at `ai-approved` by default. Keeping a human (or separate release policy) in control of merging to `main` ensures prompt injection cannot silently ship unreviewed code to production.
+
+### Same-UID Runner Boundary (Honest Limitation)
+
+All guard execution after the agent step — `scan-protected-paths`, `decide-*`, config reload — runs on the same runner job and, by default, under the **same OS user (UID) as the agent process**. A fully compromised agent process can therefore, in principle, tamper with anything that same UID can write: installed `rf-ci` modules in site-packages, the worktree, or (without mitigations) the runner's `GITHUB_ENV`/`GITHUB_PATH` state files. `chmod`-based read-only markers or hash manifests are **not** real boundaries under a single UID.
+
+What the shipped implementation actually does (defense-in-depth, not isolation):
+
+1. `GITHUB_ENV`, `GITHUB_OUTPUT`, `GITHUB_PATH`, `GITHUB_STEP_SUMMARY`, and `GITHUB_STATE` are **scrubbed from the agent's environment** before the runtime starts, so trivially redirecting post-agent verification requires actively locating runner state files instead of echoing into `$GITHUB_PATH`.
+2. Untrusted PR-supplied agent configuration (`.opencode/`, `opencode.json*`) is **deleted from the worktree and replaced with the trusted control-plane copy** before the agent starts — closing the pre-agent code-execution channel (PR-shipped plugins/agent definitions) rather than defending after the fact.
+3. Workflows **force-reinstall `rf-ci` from the trusted control-plane checkout** after the agent step and before any post-agent guard, restoring a known-good binary over any patched site-packages.
+4. The worker App token's git credential (`http.extraheader`) is written **after** the caller setup hook and removed in an `if: always()` cleanup step, minimizing the window in which it sits in `.git/config`.
+5. `scan-protected-paths` remains the detection layer for what actually lands on the branch; branch protection and the human merge gate remain the enforcement layers.
+
+**If you need stronger assurance**, move post-agent verification into a **separate workflow job** (fresh runner, `needs:` on the agent job) or run agents in micro-VMs — the workflow structure supports adding a verification job without engine changes. What does NOT work is pretending file-permission hardening inside the same UID is a security boundary.

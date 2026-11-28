@@ -10,9 +10,11 @@
 
 | File | Purpose |
 | --- | --- |
-| `values-runner-scale-set.example.yaml` | Parameterized Helm values for `gha-runner-scale-set` with ephemeral `emptyDir` storage, `seccompProfile: RuntimeDefault`, `automountServiceAccountToken: false`, resource caps, and documented `runc` / Kata / No-DinD options. |
-| `networkpolicy-runners.yaml` | Default-deny Ingress + Egress `NetworkPolicy` set for the runner namespace. Allows only DNS, explicit internal services (optional), and public internet while blocking RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), cloud metadata (`169.254.0.0/16`), CGNAT, and node IPs. |
-| `psa-labels.sh` | Idempotent script enforcing Kubernetes Pod Security Admission labels (`baseline` on controller/support namespaces; `privileged` on runner namespace only when DinD is enabled, `baseline` in No-DinD mode). |
+| `values-runner-scale-set.example.yaml` | Parameterized Helm values for `gha-runner-scale-set` with ephemeral `emptyDir` storage, `automountServiceAccountToken: false`, resource + `ephemeral-storage` caps, **No-DinD default**, and a fully-commented opt-in DinD block with its risks spelled out. |
+| `networkpolicy-runners.yaml` | Default-deny Ingress + Egress `NetworkPolicy` set for the runner namespace. Allows only DNS, explicit internal services (optional), and HTTPS-only public internet while blocking RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), cloud metadata (`169.254.0.0/16`), CGNAT, benchmark/reserved ranges, and node IPs. |
+| `psa-labels.sh` | Idempotent script enforcing Kubernetes Pod Security Admission labels (`baseline` on controller/support namespaces; `privileged` on the runner namespace only when DinD is explicitly enabled, `baseline` in the default No-DinD mode). |
+
+> **Note on `seccompProfile: RuntimeDefault`:** it meaningfully hardens the *unprivileged* runner container in No-DinD mode. It is **void for the privileged DinD sidecar** (`privileged: true` disables seccomp enforcement for that container) — do not count it as a DinD control; the real DinD compensating controls are the fork-PR ban, egress policy, and trusted-contributor scope.
 
 ---
 
@@ -99,6 +101,7 @@ helm upgrade --install ci-agents \
 
 1. Confirm NetworkPolicy enforcement from an ephemeral test pod in `arc-runners`:
    - Public HTTPS (`https://api.github.com`) succeeds.
+   - Plain HTTP (`http://example.com`) is blocked (HTTPS-only egress by default).
    - Cloud metadata (`169.254.169.254`), RFC1918 internal services not in the allowlist, and other cluster namespaces fail immediately.
-2. Confirm `allow_fork_prs = false` in `.agentic-ci.toml` and verify fork PRs are disabled or require maintainer approval in repository Actions settings.
+2. Confirm `allow_fork_prs = false` in `.agentic-ci.toml` **and** that untrusted fork PRs are disabled in repository Actions settings. There is no "require maintainer approval" alternative that makes fork PRs safe on shared-kernel `runc` runners — a maintainer-approved fork PR still executes untrusted code on the same kernel as your secrets. Fork PRs must run on GitHub-hosted runners only.
 3. Run a smoke workflow targeting `runs-on: ci-agents` and verify both clean job execution and pod termination (`kubectl get pods -n arc-runners`).

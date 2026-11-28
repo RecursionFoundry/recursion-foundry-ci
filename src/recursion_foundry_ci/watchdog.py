@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -70,6 +70,7 @@ class WatchdogScanReport:
     grace_minutes: int
     scanned: int
     fetch_errors: int
+    mutation_errors: int
     dry_run: bool
     candidates: tuple[WatchdogCandidateEvaluation, ...]
 
@@ -83,6 +84,7 @@ class WatchdogScanReport:
             "grace_minutes": self.grace_minutes,
             "scanned": self.scanned,
             "fetch_errors": self.fetch_errors,
+            "mutation_errors": self.mutation_errors,
             "dry_run": self.dry_run,
             "flagged_prs": list(self.flagged_prs),
             "candidates": [c.to_dict() for c in self.candidates],
@@ -95,9 +97,13 @@ def _is_after_cutoff(ts_str: str | None, cutoff: datetime) -> bool:
 
 
 def _has_active_workflow_runs(runs: Sequence[dict[str, Any]], cutoff: datetime) -> bool:
+    # `waiting`/`requested`/`pending`/`action_required` are live runner states
+    # (queued jobs waiting on runners or approvals) — treat them as active so the
+    # watchdog never flags a PR whose CI simply has not been picked up yet.
+    active_statuses = {"queued", "in_progress", "waiting", "requested", "pending", "action_required"}
     for run in runs:
         status = str(run.get("status") or "").lower()
-        if status in {"queued", "in_progress"}:
+        if status in active_statuses:
             return True
         if status == "completed" and _is_after_cutoff(run.get("updated_at"), cutoff):
             return True
@@ -226,7 +232,15 @@ def evaluate_watchdog_candidate(
         )
 
     verdict = latest_substantive_verdict(reviews, config.bots.reviewer_login)
-    if verdict is None or verdict.state != "CHANGES_REQUESTED":
+
+    # Two stuck signatures share the same activity/grace gate:
+    #   1. Latest bot verdict is CHANGES_REQUESTED (fix loop stalled), or
+    #   2. NO substantive verdict at all — the first-review stranding case
+    #      (W2 wait-timeout, fail_no_token, or job timeout leave the PR with no
+    #      loop labels and no verdict, invisible to the old signature).
+    # An APPROVED verdict without the ai-approved label is W4's territory (its
+    # failure handler dismisses the approval), so it is not a stuck signature.
+    if verdict is not None and verdict.state != "CHANGES_REQUESTED":
         return WatchdogCandidateEvaluation(
             pr_number=pr_number,
             branch=branch,
@@ -234,12 +248,12 @@ def evaluate_watchdog_candidate(
             should_ensure_label=False,
             should_notify=False,
             reflag=False,
-            reason=f"latest_verdict:{verdict.state if verdict else 'none'}",
+            reason=f"latest_verdict:{verdict.state}",
             head_sha=head_sha,
             labels=labels,
-            latest_verdict_state=verdict.state if verdict else "",
-            latest_verdict_at=verdict.submitted_at if verdict else "",
-            latest_verdict_id=verdict.review_id if verdict else None,
+            latest_verdict_state=verdict.state,
+            latest_verdict_at=verdict.submitted_at,
+            latest_verdict_id=verdict.review_id,
         )
 
     runs_active = _has_active_workflow_runs(workflow_runs, cutoff)
@@ -280,8 +294,16 @@ def evaluate_watchdog_candidate(
     reflag = False
     if flag_count > 0:
         last_flag_dt = parse_iso8601_utc(last_flag_ts)
-        verdict_dt = parse_iso8601_utc(verdict.submitted_at)
-        if last_flag_dt is not None and verdict_dt is not None and last_flag_dt < verdict_dt:
+        verdict_dt = parse_iso8601_utc(verdict.submitted_at if verdict else None)
+        if last_flag_dt is None:
+            # Unparseable/missing flag timestamp: never allow a corrupt prior flag
+            # to permanently mute the watchdog — re-notify (fail-open to visibility).
+            reflag = True
+        elif verdict_dt is None:
+            # No verdict timestamp to compare against (no-verdict signature):
+            # notify once per flag; a fresh human-readable flag beats silence.
+            reflag = False
+        elif last_flag_dt < verdict_dt:
             reflag = True
 
     should_notify = (flag_count == 0) or reflag
@@ -293,12 +315,16 @@ def evaluate_watchdog_candidate(
         should_ensure_label=True,
         should_notify=should_notify,
         reflag=reflag,
-        reason="stuck_reflag" if reflag else ("stuck_new" if flag_count == 0 else "stuck_already_flagged"),
+        reason=(
+            "stuck_no_verdict"
+            if verdict is None
+            else ("stuck_reflag" if reflag else ("stuck_new" if flag_count == 0 else "stuck_already_flagged"))
+        ),
         head_sha=head_sha,
         labels=labels,
-        latest_verdict_state=verdict.state,
-        latest_verdict_at=verdict.submitted_at,
-        latest_verdict_id=verdict.review_id,
+        latest_verdict_state=verdict.state if verdict else "",
+        latest_verdict_at=verdict.submitted_at if verdict else "",
+        latest_verdict_id=verdict.review_id if verdict else None,
         last_flag_at=last_flag_ts,
         flag_count=flag_count,
         recent_runs_summary=_format_recent_runs(workflow_runs),
@@ -330,9 +356,27 @@ def run_watchdog_scan(
 
     candidates: list[WatchdogCandidateEvaluation] = []
     fetch_errors = 0
+    mutation_errors = 0
 
     for item in open_prs:
-        pr_number = int(item["number"])
+        raw_number = item.get("number")
+        try:
+            pr_number = int(raw_number)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            fetch_errors += 1
+            candidates.append(
+                WatchdogCandidateEvaluation(
+                    pr_number=-1,
+                    branch="",
+                    stuck=False,
+                    should_ensure_label=False,
+                    should_notify=False,
+                    reflag=False,
+                    reason="malformed_candidate",
+                    fetch_error=f"non-integer PR number in listing: {raw_number!r}",
+                )
+            )
+            continue
         head = item.get("head") if isinstance(item.get("head"), dict) else {}
         branch = str(item.get("headRefName") or head.get("ref") or "")
 
@@ -384,7 +428,7 @@ def run_watchdog_scan(
 
             reviews = client.list_pr_reviews(repo, pr_number)
             verdict = latest_substantive_verdict(reviews, config.bots.reviewer_login)
-            if verdict is None or verdict.state != "CHANGES_REQUESTED":
+            if verdict is not None and verdict.state != "CHANGES_REQUESTED":
                 candidates.append(
                     WatchdogCandidateEvaluation(
                         pr_number=pr_number,
@@ -393,12 +437,12 @@ def run_watchdog_scan(
                         should_ensure_label=False,
                         should_notify=False,
                         reflag=False,
-                        reason=f"latest_verdict:{verdict.state if verdict else 'none'}",
+                        reason=f"latest_verdict:{verdict.state}",
                         head_sha=head_sha,
                         labels=labels,
-                        latest_verdict_state=verdict.state if verdict else "",
-                        latest_verdict_at=verdict.submitted_at if verdict else "",
-                        latest_verdict_id=verdict.review_id if verdict else None,
+                        latest_verdict_state=verdict.state,
+                        latest_verdict_at=verdict.submitted_at,
+                        latest_verdict_id=verdict.review_id,
                     )
                 )
                 continue
@@ -427,19 +471,34 @@ def run_watchdog_scan(
 
             if evaluation.stuck and not dry_run:
                 if evaluation.should_ensure_label:
-                    with contextlib.suppress(GitHubAPIError):
+                    try:
                         client.add_labels(repo, pr_number, [config.labels.needs_human])
+                    except GitHubAPIError as exc:
+                        # Never swallow mutation failures: a flagged-but-unlabeled PR
+                        # reported with exit 0 would silently lose the escalation.
+                        mutation_errors += 1
+                        candidates[-1] = replace(
+                            evaluation,
+                            fetch_error=f"needs-human label mutation failed: {exc}",
+                        )
                 if evaluation.should_notify:
                     comment_body = format_watchdog_comment(evaluation, config, cutoff_iso)
-                    with contextlib.suppress(GitHubAPIError):
+                    try:
                         client.post_issue_comment(repo, pr_number, comment_body)
+                    except GitHubAPIError as exc:
+                        mutation_errors += 1
+                        candidates[-1] = replace(
+                            evaluation,
+                            fetch_error=f"watchdog flag comment failed: {exc}",
+                        )
                     if notify_callback is not None:
                         with contextlib.suppress(Exception):
                             notify_callback(
                                 pr_number,
                                 f"PR #{pr_number}: review-loop watchdog flagged a silent dead-end. "
-                                f"Latest bot verdict CHANGES_REQUESTED "
-                                f"({evaluation.latest_verdict_at or 'unknown'}); no loop labels; "
+                                f"Latest bot verdict "
+                                f"({evaluation.latest_verdict_state or 'none'} @ "
+                                f"{evaluation.latest_verdict_at or 'unknown'}); no loop labels; "
                                 f"no workflow activity for {config.limits.watchdog_grace_minutes} "
                                 "min. Flag-only — human takeover required.",
                             )
@@ -464,12 +523,20 @@ def run_watchdog_scan(
             f"Every candidate PR fetch failed ({fetch_errors}/{scanned}) — "
             "no stuck signature could be verified this tick"
         )
+    if mutation_errors > 0:
+        # Fail loudly: at least one stuck PR could not be labeled/notified, so a
+        # clean exit would hide a lost escalation from the operator.
+        raise WatchdogAllFetchesFailedError(
+            f"{mutation_errors} watchdog mutation(s) failed (label/flag comment) — "
+            "escalations may have been lost; failing the run for visibility"
+        )
 
     return WatchdogScanReport(
         cutoff_iso=cutoff_iso,
         grace_minutes=config.limits.watchdog_grace_minutes,
         scanned=scanned,
         fetch_errors=fetch_errors,
+        mutation_errors=mutation_errors,
         dry_run=dry_run,
         candidates=tuple(candidates),
     )

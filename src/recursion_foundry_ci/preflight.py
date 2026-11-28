@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from recursion_foundry_ci.config import Config
-from recursion_foundry_ci.github import GitHubClient
+from recursion_foundry_ci.github import GitHubAPIError, GitHubClient
 
 
 @dataclass(frozen=True)
@@ -74,14 +74,22 @@ def extract_label_names(obj: dict[str, Any]) -> tuple[str, ...]:
 
 
 def extract_linked_issue_number(head_ref: str, branch_prefix: str) -> int | None:
-    """Parse `<N>` from `<branch_prefix><N>` (e.g. `agent/issue-42` -> 42)."""
+    """Parse `<N>` from `<branch_prefix><N>` (e.g. `agent/issue-42` -> 42).
+
+    Tolerates conventional suffixes (`agent/issue-42-fix-auth`), since re-running
+    W1 or hand-edited branches commonly append one — a strict `^<prefix><N>$`
+    silently skipped the linked-issue guard for such branches.
+    """
     if not head_ref or not branch_prefix:
         return None
-    pattern = re.compile(rf"^{re.escape(branch_prefix)}([0-9]+)$")
+    pattern = re.compile(rf"^{re.escape(branch_prefix)}([0-9]+)(?:[-_.].*)?$")
     match = pattern.match(head_ref)
     if not match:
         return None
-    return int(match.group(1))
+    try:
+        return int(match.group(1))
+    except ValueError:
+        return None
 
 
 def _repo_full_name(ref_obj: dict[str, Any] | None) -> str:
@@ -101,13 +109,41 @@ def check_issue_preflight(
     issue_number: int,
     config: Config,
 ) -> IssuePreflightResult:
-    """Live-API W1 issue guard: blocks container issues and `workflow-changes` issues.
+    """Live-API W1 issue guard: blocks closed issues, missing trigger label,
+    container issues, human-parked issues, and `workflow-changes` issues.
 
     Fails closed by letting any `GitHubAPIError` propagate.
     """
     issue = client.get_issue(repo, issue_number)
     labels = extract_label_names(issue)
     label_set = set(labels)
+
+    state = str(issue.get("state") or "").strip().lower()
+    if state != "open":
+        return IssuePreflightResult(
+            issue_number=issue_number,
+            proceed=False,
+            reason=f"issue_not_open:{state}",
+            labels=labels,
+        )
+
+    if config.labels.ready_for_work not in label_set:
+        # TOCTOU guard: the trigger label may have been removed between the
+        # webhook event and this run.
+        return IssuePreflightResult(
+            issue_number=issue_number,
+            proceed=False,
+            reason=f"missing_label:{config.labels.ready_for_work}",
+            labels=labels,
+        )
+
+    if config.labels.needs_human in label_set:
+        return IssuePreflightResult(
+            issue_number=issue_number,
+            proceed=False,
+            reason=f"blocked_label:{config.labels.needs_human}",
+            labels=labels,
+        )
 
     matched_containers = tuple(
         lbl for lbl in config.labels.container_labels if lbl in label_set
@@ -164,6 +200,26 @@ def check_pr_preflight(
     pr = client.get_pull_request(repo, pr_number)
     labels = extract_label_names(pr)
     label_set = set(labels)
+
+    pr_state = str(pr.get("state") or "").strip().lower()
+    if pr_state != "open":
+        return PrPreflightResult(
+            pr_number=pr_number,
+            proceed=False,
+            blocked=True,
+            escalate=False,
+            reason=f"pr_not_open:{pr_state}",
+            labels=labels,
+        )
+    if pr.get("draft") is True:
+        return PrPreflightResult(
+            pr_number=pr_number,
+            proceed=False,
+            blocked=True,
+            escalate=False,
+            reason="pr_is_draft",
+            labels=labels,
+        )
 
     head = pr.get("head") if isinstance(pr.get("head"), dict) else {}
     base = pr.get("base") if isinstance(pr.get("base"), dict) else {}
@@ -222,22 +278,46 @@ def check_pr_preflight(
         )
 
     if linked_issue_number is not None:
-        linked_issue = client.get_issue(repo, linked_issue_number)
-        linked_issue_labels = extract_label_names(linked_issue)
-        if config.labels.workflow_changes in linked_issue_labels:
-            return PrPreflightResult(
-                pr_number=pr_number,
-                proceed=False,
-                blocked=True,
-                escalate=True,
-                reason=f"workflow_changes_on_issue:{linked_issue_number}",
-                labels=labels,
-                linked_issue_number=linked_issue_number,
-                linked_issue_labels=linked_issue_labels,
-                head_ref=head_ref,
-                head_sha=head_sha,
-                is_fork=is_fork,
-            )
+        try:
+            linked_issue = client.get_issue(repo, linked_issue_number)
+        except GitHubAPIError as exc:
+            if getattr(exc, "status_code", None) == 404:
+                # The linked issue was deleted; nothing to check against it.
+                linked_issue_number = None
+            else:
+                raise
+        else:
+            linked_issue_labels = extract_label_names(linked_issue)
+            linked_issue_label_set = set(linked_issue_labels)
+            if config.labels.workflow_changes in linked_issue_label_set:
+                return PrPreflightResult(
+                    pr_number=pr_number,
+                    proceed=False,
+                    blocked=True,
+                    escalate=True,
+                    reason=f"workflow_changes_on_issue:{linked_issue_number}",
+                    labels=labels,
+                    linked_issue_number=linked_issue_number,
+                    linked_issue_labels=linked_issue_labels,
+                    head_ref=head_ref,
+                    head_sha=head_sha,
+                    is_fork=is_fork,
+                )
+            if config.labels.needs_human in linked_issue_label_set:
+                # The source issue is human-parked; pause the PR loop too.
+                return PrPreflightResult(
+                    pr_number=pr_number,
+                    proceed=False,
+                    blocked=True,
+                    escalate=False,
+                    reason=f"linked_issue_blocked:{linked_issue_number}:{config.labels.needs_human}",
+                    labels=labels,
+                    linked_issue_number=linked_issue_number,
+                    linked_issue_labels=linked_issue_labels,
+                    head_ref=head_ref,
+                    head_sha=head_sha,
+                    is_fork=is_fork,
+                )
 
     if config.labels.needs_human in label_set:
         return PrPreflightResult(

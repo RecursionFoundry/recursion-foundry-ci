@@ -129,8 +129,8 @@ rf-ci validate-config
 ### 3. Provision Two Least-Privilege GitHub Apps
 
 Create and install two dedicated GitHub Apps on your repository (exact permission matrix in [`docs/threat-model.md`](docs/threat-model.md#3-tri-identity-github-app-permission-matrix)):
-- **Worker App (`bots.worker_login`):** `contents: write`, `pull_requests: write`, `issues: write`, `checks: read`, `actions: read` (**no `workflows: write`**).
-- **Reviewer App (`bots.reviewer_login`):** `pull_requests: write`, `issues: write`, `contents: read`, `checks: read` (**no `contents: write`, no `workflows: write`**).
+- **Worker App (`bots.worker_login`):** `contents: write`, `pull_requests: write`, `issues: write`, `checks: read` (**no `workflows: write`**). The installation may also grant `actions: read`, but the composite action mints it only when explicitly requested (`permission-actions: read`, used by the W5 CI-fix agent to fetch failing run logs).
+- **Reviewer App (`bots.reviewer_login`):** `pull_requests: write`, `issues: read`, `contents: read`, `checks: read` (**no `contents: write`, no `workflows: write`**). The token minted for W2 review sessions grants `pull_requests: write` + `issues: read`; W4 dismissal uses the same Reviewer App token.
 
 Store their App IDs and private keys in GitHub Actions secrets, alongside a **spend-capped, model-scoped LLM API key** (see [`SECURITY.md`](SECURITY.md)).
 

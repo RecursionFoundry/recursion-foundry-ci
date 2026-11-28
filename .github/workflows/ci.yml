@@ -59,23 +59,35 @@ jobs:
         run: |
           set -euo pipefail
 
-          set +e
-          VIOLATIONS=$(grep -rnP --include='action.yml' --include='action.yaml' \
-            '\$\{\{(?:(?!}}).)*\b(vars|secrets)(\.|\[)' .github/actions/ 2>/tmp/vars-secrets-grep.err)
-          GREP_EXIT=$?
-          set -e
+          # Join newlines inside workflow-expression spans before scanning: a YAML
+          # file can legally split an expression across lines, which defeats
+          # line-based grep and lets both halves of the reference evade a
+          # per-line matcher.
+          VIOLATIONS="$(python3 - <<'PY'
+          import re
+          from pathlib import Path
 
-          if [ "$GREP_EXIT" -ge 2 ]; then
-            echo "::error::composite-action guard grep failed (exit ${GREP_EXIT})"
-            cat /tmp/vars-secrets-grep.err >&2
-            exit 1
-          fi
+          pattern = re.compile(r"\$\{\{(?:(?!}})).*?\b(vars|secrets)(\.|\[)", re.DOTALL)
+          violations = []
+          for path in sorted(Path(".github/actions").rglob("action.y*ml")):
+              text = path.read_text(encoding="utf-8")
+              joined = re.sub(
+                  r"\{\{[^{}]*\}\}",
+                  lambda m: re.sub(r"\s+", "", m.group(0)),
+                  text,
+                  flags=re.DOTALL,
+              )
+              for match in pattern.finditer(joined):
+                  snippet = match.group(0)[:120]
+                  violations.append(f"{path}: vars/secrets context reference in composite action: {snippet}")
+          print("\n".join(violations))
+          PY
+          )"
 
           if [ -n "$VIOLATIONS" ]; then
             while IFS= read -r hit; do
-              file="${hit%%:*}"
-              line="$(printf '%s' "${hit#*:}" | cut -d: -f1)"
-              echo "::error file=${file},line=${line}::vars/secrets contexts are not available inside composite actions — pass values via action inputs"
+              echo "::error file=${hit%%:*}::vars/secrets contexts are not available inside composite actions — pass values via action inputs"
+              echo "$hit" >&2
             done <<< "$VIOLATIONS"
             exit 1
           fi

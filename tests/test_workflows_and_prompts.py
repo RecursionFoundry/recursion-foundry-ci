@@ -44,7 +44,6 @@ EXPECTED_PROMPTS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
             "REPO",
             "REVIEWER",
             "REVIEW_ID",
-            "REVIEW_BODY",
             "REVIEWER_LOGIN",
             "WORKER_LOGIN",
         ),
@@ -82,10 +81,16 @@ LITERAL_BACKSLASH_N_IN_BODY_RE = re.compile(r'gh\s+(?:pr|issue)\s+comment\b[^\n]
 
 
 def _load_yaml_if_available(path: Path) -> Any | None:
+    # PyYAML is a hard dev dependency: silently skipping every parsed-YAML
+    # assertion when the import fails would let whole classes of workflow
+    # regressions pass CI with a green checkmark.
     try:
         import yaml  # type: ignore[import-untyped]
-    except ImportError:
-        return None
+    except ImportError as exc:  # pragma: no cover - env misconfiguration
+        raise RuntimeError(
+            "PyYAML is required for the workflow verification suite "
+            "(install with `pip install -e .[dev]`)"
+        ) from exc
     return yaml.safe_load(path.read_text(encoding="utf-8"))
 
 
@@ -203,15 +208,31 @@ def test_every_checkout_sets_persist_credentials_false() -> None:
                 )
 
 
+def _join_expressions(text: str) -> str:
+    """Collapse whitespace inside workflow-expression spans before scanning."""
+    return re.sub(
+        r"\{\{[^{}]*\}\}",
+        lambda m: re.sub(r"\s+", "", m.group(0)),
+        text,
+        flags=re.DOTALL,
+    )
+
+
 def test_composite_actions_contain_no_vars_or_secrets_contexts() -> None:
     action_files = sorted(ACTIONS_DIR.rglob("action.yml")) + sorted(ACTIONS_DIR.rglob("action.yaml"))
     assert action_files, "Expected at least one composite action under .github/actions/"
 
     for path in action_files:
-        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
-            assert COMPOSITE_VARS_SECRETS_RE.search(line) is None, (
-                f"Forbidden vars/secrets expression in composite action {path}:{lineno}: {line}"
-            )
+        text = path.read_text(encoding="utf-8")
+        assert COMPOSITE_VARS_SECRETS_RE.search(_join_expressions(text)) is None, (
+            f"Forbidden vars/secrets expression in composite action {path}"
+        )
+
+
+def test_composite_guard_detects_multiline_expression_evasion() -> None:
+    """The guard's joined-scan catches expressions split across YAML lines."""
+    evasive = "run: echo ${{ vars\n.SOMETHING }}"
+    assert COMPOSITE_VARS_SECRETS_RE.search(_join_expressions(evasive)) is not None
 
 
 def test_pr_workflows_enforce_same_repo_fork_gate_and_trusted_control_plane() -> None:

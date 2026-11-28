@@ -1,6 +1,9 @@
 # actionlint configuration (https://github.com/rhysd/actionlint/blob/main/docs/config.md).
 # If your repository uses a custom self-hosted runner label via vars.RUNNER_LABEL,
 # list any static self-hosted labels here so actionlint recognizes them.
+# `ci-agents` matches the ARC example's runnerScaleSetName (deploy/arc/); align
+# both with your own deployment if you rename it.
 self-hosted-runner:
   labels:
     - self-hosted-agents
+    - ci-agents

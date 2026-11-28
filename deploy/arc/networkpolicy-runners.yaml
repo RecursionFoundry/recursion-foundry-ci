@@ -59,6 +59,12 @@ spec:
         # kubelet health probes / exec from node IP (replace with your node IP/CIDR)
         - ipBlock:
             cidr: 198.51.100.10/32
+        # kube-system ingress covers kubelet/CNI probe sources that do not come
+        # from the node IP. This is intentionally broad (all kube-system pods,
+        # all ports): runner pods expose no meaningful listeners, but if your
+        # cluster lets untrusted tenants schedule into kube-system, replace this
+        # selector with the specific probe/monitoring pod labels used by your
+        # CNI and delete the wildcard.
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: kube-system
@@ -163,8 +169,15 @@ spec:
 ---
 # Public internet egress (GitHub API, npm/PyPI/ghcr, hosted LLM APIs).
 # Explicitly blocks ALL RFC1918 private ranges, cloud instance metadata /
-# link-local (169.254.0.0/16), loopback, CGNAT, and the Kubernetes node IP so
-# runner workloads cannot pivot laterally into internal cluster/LAN/cloud APIs.
+# link-local (169.254.0.0/16), loopback, CGNAT, benchmark/reserved ranges, and
+# the Kubernetes node IP so runner workloads cannot pivot laterally into
+# internal cluster/LAN/cloud APIs.
+#
+# HTTPS-only by default (TCP 443). TCP 80 is intentionally NOT allowed: every
+# package registry the agents need (GitHub, npm, PyPI, ghcr) serves TLS, and
+# plaintext HTTP egress is a trivial exfiltration channel that no L7 proxy can
+# inspect. Uncomment the port 80 entry only if a specific dependency truly
+# requires it, and pair it with an allowlist of the exact hosts.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -187,6 +200,14 @@ spec:
               - 169.254.0.0/16
               # Shared Address Space / CGNAT (RFC 6598)
               - 100.64.0.0/10
+              # "This network" (RFC 791 §3.2) and IPv4 broadcast
+              - 0.0.0.0/8
+              - 240.0.0.0/4
+              # IETF protocol assignments (RFC 7534), benchmarking (RFC 2544)
+              - 192.0.0.0/24
+              - 198.18.0.0/15
+              # Multicast / reserved (Class D & E)
+              - 224.0.0.0/4
               # Loopback
               - 127.0.0.0/8
               # Cluster node public/routable IP if outside RFC1918 (RFC 5737 placeholder)
@@ -194,6 +215,7 @@ spec:
       ports:
         - protocol: TCP
           port: 443
-        # Optional: allow TCP 80 only if package mirrors require HTTP redirects.
-        - protocol: TCP
-          port: 80
+        # Optional: allow TCP 80 only if a specific dependency requires HTTP and
+        # the destination list is restricted by an L7 proxy in front of egress.
+        # - protocol: TCP
+        #   port: 80

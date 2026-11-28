@@ -2,13 +2,20 @@
 # Chart: oci://ghcr.io/actions/actions-runner-controller-charts/gha-runner-scale-set
 # Tested with ARC chart v0.15.0 (listener pods run in controller namespace).
 #
-# SECURITY WARNING:
-#   - In DinD mode (`privileged: true` on the `dind` sidecar), DO NOT run
-#     untrusted fork PRs on `runc` runners. Enforce `[repo].allow_fork_prs = false`
-#     in `.agentic-ci.toml` and pair with `networkpolicy-runners.yaml`.
-#   - If your workflows do not require Docker, use the "No-DinD mode" variant
-#     commented below so the entire runner namespace can enforce PSA `baseline`.
-#   - Pin every container image to an immutable tag or SHA-256 digest (never `:latest`).
+# SECURITY MODEL (read docs/threat-model.md §6 before changing anything here):
+#   - DEFAULT IS NO-DIND: the runner container below has no Docker socket and no
+#     `DOCKER_HOST`. The namespace can then enforce PSA `baseline` end to end.
+#   - DinD is an OPT-IN block (commented). Mounting the privileged DinD sidecar's
+#     `docker.sock` into the runner container gives ANY prompt-injected agent tool
+#     call (from a fully trusted-repo run — not just fork PRs) a path to
+#     `docker run --privileged --pid=host` and therefore the node kernel. Only
+#     enable DinD when your runner scope is trusted-contributor-only and you have
+#     accepted that residual risk in writing.
+#   - Pin every container image to an immutable version tag — ideally an
+#     `@sha256:` digest for production (tags rot; replace them at upgrade time).
+#   - Untrusted fork PRs MUST be banned regardless of mode:
+#     `[repo].allow_fork_prs = false` in `.agentic-ci.toml` + repository Actions
+#     settings. NetworkPolicy alone cannot compensate for a shared kernel.
 
 # Repository or organization URL registered with the ARC GitHub App.
 githubConfigUrl: "https://github.com/my-org/my-repo"
@@ -31,11 +38,11 @@ template:
     # RuntimeClass selection: `runc` (default) vs. Kata micro-VM isolation
     # -------------------------------------------------------------------------
     # Default (omitted): standard `runc` container runtime.
-    #   - Stable with DinD sidecars; shares the host Linux kernel.
-    #   - MUST NOT execute untrusted fork PRs when `dind` is privileged.
+    #   - Shares the host Linux kernel; relies on seccomp + capabilities drop.
+    #   - MUST NOT execute untrusted fork PRs.
     #
     # Hardware-virtualized micro-VM isolation (Kata Containers):
-    #   Uncomment ONLY after passing multi-run DinD/probe stability gates
+    #   Uncomment ONLY after passing multi-run stability gates
     #   (see docs/sandboxing-and-networking-lessons.md).
     #   Note: Kata locks guest RAM per VM, so lower `maxRunners` accordingly
     #   (e.g., maxRunners: 2-4) to avoid host memory pressure.
@@ -54,96 +61,36 @@ template:
     #   - name: registry-creds
 
     # -------------------------------------------------------------------------
-    # DinD sidecar mode (comment out `initContainers` and `dind-sock` /
-    # `dind-externals` mounts/volumes below for hardened "No-DinD mode").
+    # NO-DIND MODE (default): no docker.sock, no privileged containers.
+    # The runner namespace can enforce PSA `enforce=baseline` (see psa-labels.sh
+    # with RUNNER_PRIVILEGED=false). For image builds, use rootless BuildKit or
+    # Kaniko in a separate pipeline instead of nested dockerd.
     # -------------------------------------------------------------------------
-    initContainers:
-      - name: init-dind-externals
-        image: ghcr.io/actions/actions-runner:2.323.0
-        command: ["cp", "-r", "/home/runner/externals/.", "/home/runner/tmpDir/"]
-        securityContext:
-          allowPrivilegeEscalation: false
-          capabilities:
-            drop: ["ALL"]
-        resources:
-          requests:
-            cpu: "100m"
-            memory: "128Mi"
-          limits:
-            cpu: "500m"
-            memory: "256Mi"
-        volumeMounts:
-          - name: dind-externals
-            mountPath: /home/runner/tmpDir
-
-      - name: dind
-        # Pin to an explicit version or digest; never use `:latest` or `:dind`.
-        image: docker:27.5.1-dind
-        args:
-          - dockerd
-          - --host=unix:///var/run/docker.sock
-          - --group=$(DOCKER_GROUP_GID)
-          # Optional: if pulling from a private cluster registry without public CA:
-          # - --insecure-registry=registry.example.internal:30050
-        env:
-          - name: DOCKER_GROUP_GID
-            value: "123"
-        securityContext:
-          # Required for nested dockerd. Remove this sidecar entirely for No-DinD mode.
-          privileged: true
-        resources:
-          requests:
-            cpu: "500m"
-            memory: "512Mi"
-          limits:
-            cpu: "2"
-            memory: "2Gi"
-        # Native Kubernetes sidecar (K8s >= 1.29): terminates cleanly after main container exits.
-        restartPolicy: Always
-        startupProbe:
-          exec:
-            command:
-              - sh
-              - -c
-              # Gate startup on dockerd readiness (and optionally any preloaded CI images).
-              - docker info >/dev/null 2>&1
-          initialDelaySeconds: 2
-          periodSeconds: 5
-          # Give dockerd (and any image preloads) generous budget, especially under micro-VMs.
-          failureThreshold: 24
-        volumeMounts:
-          - name: work
-            mountPath: /home/runner/_work
-          - name: dind-sock
-            mountPath: /var/run
-          - name: dind-externals
-            mountPath: /home/runner/externals
-
     containers:
       - name: runner
-        # Pin to an immutable runner image tag or digest.
+        # Pin to an immutable runner image tag — ideally a @sha256: digest in production.
         image: ghcr.io/actions/actions-runner:2.323.0
         command: ["/home/runner/run.sh"]
         securityContext:
           allowPrivilegeEscalation: false
           capabilities:
             drop: ["ALL"]
+          # The ARC runner image runs as user `runner` (uid 1001); runAsNonRoot
+          # documents and enforces that invariant.
+          runAsNonRoot: true
         env:
-          # Remove DOCKER_HOST and RUNNER_WAIT_FOR_DOCKER_IN_SECONDS in No-DinD mode.
-          - name: DOCKER_HOST
-            value: unix:///var/run/docker.sock
-          - name: RUNNER_WAIT_FOR_DOCKER_IN_SECONDS
-            value: "120"
           - name: NODE_OPTIONS
             value: "--max-old-space-size=4096"
           # Optional: inject a spend-capped, model-scoped virtual LLM gateway key
           # rather than storing a raw provider admin key in GitHub Secrets.
-          # - name: LITELLM_API_KEY
+          # The env name MUST match what your agent runtime expects (LLM_API_KEY
+          # for the run-agent composite action's gateway provider).
+          # - name: LLM_API_KEY
           #   valueFrom:
           #     secretKeyRef:
           #       name: llm-gateway-virtual-key
-          #       key: LITELLM_API_KEY
-          # - name: LITELLM_BASE_URL
+          #       key: LLM_API_KEY
+          # - name: LLM_BASE_URL
           #   value: "http://litellm.llm-gateway.example.svc.cluster.local:4000/v1"
         resources:
           requests:
@@ -152,11 +99,11 @@ template:
           limits:
             cpu: "4"
             memory: "8Gi"
+            # Cap ephemeral storage so a runaway job cannot fill the node disk.
+            ephemeral-storage: "20Gi"
         volumeMounts:
           - name: work
             mountPath: /home/runner/_work
-          - name: dind-sock
-            mountPath: /var/run
 
     # Ephemeral emptyDir volumes only — workspace is wiped automatically when the
     # ephemeral runner pod terminates, preventing cross-job state contamination.
@@ -164,9 +111,133 @@ template:
       - name: work
         emptyDir:
           sizeLimit: 20Gi
-      - name: dind-sock
-        emptyDir:
-          sizeLimit: 1Gi
-      - name: dind-externals
-        emptyDir:
-          sizeLimit: 1Gi
+
+    # =========================================================================
+    # OPT-IN: DinD sidecar mode. Uncomment this ENTIRE block (initContainers,
+    # the runner env/mount additions, and the dind volumes) ONLY if workflows
+    # require nested Docker.
+    #
+    # !!! READ BEFORE ENABLING !!!
+    # The `dind-sock` mount below shares the privileged sidecar's docker.sock
+    # with the unprivileged runner container. Any code execution inside an
+    # agent step (prompt injection is an assumed possibility — see
+    # docs/threat-model.md §7) can then reach the privileged dockerd and the
+    # host kernel via `docker run --privileged --pid=host`. Compensate ONLY
+    # with: trusted-contributor repos, allow_fork_prs=false, default-deny
+    # egress NetworkPolicy, ephemeral emptyDir storage, and an accepted
+    # documented risk. Do not advertise seccompProfile as protection here —
+    # it is void for the privileged container.
+    # =========================================================================
+    # initContainers:
+    #   - name: init-dind-externals
+    #     image: ghcr.io/actions/actions-runner:2.323.0
+    #     command: ["cp", "-r", "/home/runner/externals/.", "/home/runner/tmpDir/"]
+    #     securityContext:
+    #       allowPrivilegeEscalation: false
+    #       capabilities:
+    #         drop: ["ALL"]
+    #     resources:
+    #       requests:
+    #         cpu: "100m"
+    #         memory: "128Mi"
+    #       limits:
+    #         cpu: "500m"
+    #         memory: "256Mi"
+    #         ephemeral-storage: "1Gi"
+    #     volumeMounts:
+    #       - name: dind-externals
+    #         mountPath: /home/runner/tmpDir
+    #
+    #   - name: dind
+    #     # Pin to an explicit version or digest; never use `:latest` or `:dind`.
+    #     image: docker:27.5.1-dind
+    #     args:
+    #       - dockerd
+    #       - --host=unix:///var/run/docker.sock
+    #       - --group=$(DOCKER_GROUP_GID)
+    #       # Keep the Docker data-root INSIDE a size-limited volume so image
+    #       # pulls cannot fill the node disk (node-disk DoS).
+    #       - --data-root=/home/runner/_work/.docker-data
+    #       # Optional: if pulling from a private cluster registry without public CA:
+    #       # - --insecure-registry=registry.example.internal:30050
+    #     env:
+    #       - name: DOCKER_GROUP_GID
+    #         value: "123"
+    #     securityContext:
+    #       # Required for nested dockerd. seccompProfile: RuntimeDefault is
+    #       # VOID for a privileged container — do not count it as a control.
+    #       privileged: true
+    #     resources:
+    #       requests:
+    #         cpu: "500m"
+    #         memory: "512Mi"
+    #       limits:
+    #         cpu: "2"
+    #         memory: "2Gi"
+    #         ephemeral-storage: "10Gi"
+    #     # Native Kubernetes sidecar (K8s >= 1.29): terminates cleanly after main container exits.
+    #     restartPolicy: Always
+    #     startupProbe:
+    #       exec:
+    #         command:
+    #           - sh
+    #           - -c
+    #           # Gate startup on dockerd readiness (and optionally any preloaded CI images).
+    #           - docker info >/dev/null 2>&1
+    #       initialDelaySeconds: 2
+    #       periodSeconds: 5
+    #       # Give dockerd (and any image preloads) generous budget, especially under micro-VMs.
+    #       failureThreshold: 24
+    #     volumeMounts:
+    #       - name: work
+    #         mountPath: /home/runner/_work
+    #       - name: dind-sock
+    #         mountPath: /var/run
+    #       - name: dind-externals
+    #         mountPath: /home/runner/externals
+    #
+    # containers:
+    #   - name: runner
+    #     image: ghcr.io/actions/actions-runner:2.323.0
+    #     command: ["/home/runner/run.sh"]
+    #     securityContext:
+    #       allowPrivilegeEscalation: false
+    #       capabilities:
+    #         drop: ["ALL"]
+    #       runAsNonRoot: true
+    #     env:
+    #       - name: DOCKER_HOST
+    #         value: unix:///var/run/docker.sock
+    #       - name: RUNNER_WAIT_FOR_DOCKER_IN_SECONDS
+    #         value: "120"
+    #       - name: NODE_OPTIONS
+    #         value: "--max-old-space-size=4096"
+    #       - name: LLM_API_KEY
+    #         valueFrom:
+    #           secretKeyRef:
+    #             name: llm-gateway-virtual-key
+    #             key: LLM_API_KEY
+    #     resources:
+    #       requests:
+    #         cpu: "500m"
+    #         memory: "2Gi"
+    #       limits:
+    #         cpu: "4"
+    #         memory: "8Gi"
+    #         ephemeral-storage: "20Gi"
+    #     volumeMounts:
+    #       - name: work
+    #         mountPath: /home/runner/_work
+    #       - name: dind-sock
+    #         mountPath: /var/run
+    #
+    # volumes:
+    #   - name: work
+    #     emptyDir:
+    #       sizeLimit: 20Gi
+    #   - name: dind-sock
+    #     emptyDir:
+    #       sizeLimit: 1Gi
+    #   - name: dind-externals
+    #     emptyDir:
+    #       sizeLimit: 1Gi

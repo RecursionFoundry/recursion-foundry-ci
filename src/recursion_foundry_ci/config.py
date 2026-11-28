@@ -102,6 +102,7 @@ class AgentConfig:
 class HitlConfig:
     backend: str = "github_comment"
     question_timeout_seconds: int = 5400
+    telegram_allowed_user_ids: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -377,16 +378,28 @@ def parse_config(data: dict[str, Any]) -> Config:
     )
 
     hitl_raw = _expect_section(data, "hitl")
-    _check_unknown_keys(hitl_raw, {"backend", "question_timeout_seconds"}, "hitl")
+    _check_unknown_keys(
+        hitl_raw,
+        {"backend", "question_timeout_seconds", "telegram_allowed_user_ids"},
+        "hitl",
+    )
     backend = _expect_str(hitl_raw, "backend", "github_comment", "hitl")
     if backend not in VALID_HITL_BACKENDS:
         valid = ", ".join(sorted(VALID_HITL_BACKENDS))
         raise ConfigError(f"[hitl].backend must be one of ({valid}), got {backend!r}")
+    allowed_ids_raw = hitl_raw.get("telegram_allowed_user_ids", [])
+    if not isinstance(allowed_ids_raw, list) or not all(
+        isinstance(item, int) and not isinstance(item, bool) for item in allowed_ids_raw
+    ):
+        raise ConfigError(
+            "[hitl].telegram_allowed_user_ids must be a list of integer Telegram user IDs"
+        )
     hitl = HitlConfig(
         backend=backend,
         question_timeout_seconds=_expect_int(
             hitl_raw, "question_timeout_seconds", 5400, "hitl", minimum=1
         ),
+        telegram_allowed_user_ids=tuple(allowed_ids_raw),
     )
 
     return Config(

@@ -564,12 +564,22 @@ def run_cli(
                 ctx = HitlContext.from_env(repo=repo, issue_number=pr_num)
                 backend.notify(message, context=ctx)
 
+            # The watchdog already posts its evidence-rich flag comment on the PR
+            # itself; a github_comment HITL backend would duplicate that comment,
+            # so only non-comment backends (telegram/webhook) get the extra notify.
+            backend_name = (
+                _resolve_hitl_backend_override(None) or config.hitl.backend
+            )
             report = run_watchdog_scan(
                 gh,
                 repo,
                 config,
                 dry_run=args.dry_run,
-                notify_callback=None if args.dry_run else _notify,
+                notify_callback=(
+                    None
+                    if (args.dry_run or backend_name == "github_comment")
+                    else _notify
+                ),
             )
             _emit_json(report.to_dict(), stdout=out, github_output=args.github_output)
             return 0

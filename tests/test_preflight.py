@@ -71,19 +71,19 @@ def test_issue_preflight_blocks_containers_and_workflow_changes_and_fails_closed
     fake_client: FakeGitHubClient,
     sample_config: Config,
 ) -> None:
-    fake_client.issues[10] = {"number": 10, "labels": [{"name": "Ready for work"}, {"name": "epic"}]}
+    fake_client.issues[10] = {"number": 10, "state": "open", "labels": [{"name": "Ready for work"}, {"name": "epic"}]}
     res_epic = check_issue_preflight(fake_client, "org/repo", 10, sample_config)
     assert res_epic.proceed is False
     assert res_epic.needs_container_guidance is True
     assert res_epic.matched_container_labels == ("epic",)
 
-    fake_client.issues[11] = {"number": 11, "labels": [{"name": "workflow-changes"}]}
+    fake_client.issues[11] = {"number": 11, "state": "open", "labels": [{"name": "Ready for work"}, {"name": "workflow-changes"}]}
     res_wf = check_issue_preflight(fake_client, "org/repo", 11, sample_config)
     assert res_wf.proceed is False
     assert res_wf.needs_container_guidance is False
     assert "workflow_changes" in res_wf.reason
 
-    fake_client.issues[12] = {"number": 12, "labels": [{"name": "Ready for work"}]}
+    fake_client.issues[12] = {"number": 12, "state": "open", "labels": [{"name": "Ready for work"}]}
     res_ok = check_issue_preflight(fake_client, "org/repo", 12, sample_config)
     assert res_ok.proceed is True
 
@@ -103,6 +103,7 @@ def test_pr_preflight_fork_gate_and_linked_issue_workflow_changes(
     # Fork PR rejected by default
     fake_client.prs[1] = {
         "number": 1,
+        "state": "open",
         "labels": [{"name": "ai-pr"}],
         "head": {"ref": "agent/issue-42", "sha": "aaa", "repo": {"full_name": "attacker/repo"}},
         "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
@@ -123,13 +124,14 @@ def test_pr_preflight_fork_gate_and_linked_issue_workflow_changes(
         agent=sample_config.agent,
         hitl=sample_config.hitl,
     )
-    fake_client.issues[42] = {"number": 42, "labels": []}
+    fake_client.issues[42] = {"number": 42, "state": "open", "labels": []}
     res_fork_allowed = check_pr_preflight(fake_client, "org/repo", 1, allow_fork_cfg)
     assert res_fork_allowed.proceed is True
 
     # Deleted fork (head.repo is None) rejected fail-closed
     fake_client.prs[2] = {
         "number": 2,
+        "state": "open",
         "labels": [{"name": "ai-pr"}],
         "head": {"ref": "agent/issue-42", "sha": "aaa", "repo": None},
         "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
@@ -139,9 +141,10 @@ def test_pr_preflight_fork_gate_and_linked_issue_workflow_changes(
     assert res_deleted_fork.is_fork is True
 
     # Linked issue carries `workflow-changes` -> hard block + escalate
-    fake_client.issues[99] = {"number": 99, "labels": [{"name": "workflow-changes"}]}
+    fake_client.issues[99] = {"number": 99, "state": "open", "labels": [{"name": "workflow-changes"}]}
     fake_client.prs[3] = {
         "number": 3,
+        "state": "open",
         "labels": [{"name": "ai-pr"}],
         "head": {"ref": "agent/issue-99", "sha": "bbb", "repo": {"full_name": "org/repo"}},
         "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
@@ -154,6 +157,7 @@ def test_pr_preflight_fork_gate_and_linked_issue_workflow_changes(
     # Terminal labels (`needs-human`, `ai-approved`) -> blocked without escalation
     fake_client.prs[4] = {
         "number": 4,
+        "state": "open",
         "labels": [{"name": "ai-pr"}, {"name": "needs-human"}],
         "head": {"ref": "agent/issue-42", "sha": "ccc", "repo": {"full_name": "org/repo"}},
         "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
@@ -162,3 +166,62 @@ def test_pr_preflight_fork_gate_and_linked_issue_workflow_changes(
     assert res_nh.proceed is False
     assert res_nh.blocked is True
     assert res_nh.escalate is False
+
+
+def test_pr_preflight_new_guards(
+    fake_client: FakeGitHubClient,
+    sample_config: Config,
+) -> None:
+    # Suffix branches (re-runs, hand-edited) still resolve the linked issue.
+    assert extract_linked_issue_number("agent/issue-42-fix-auth", "agent/issue-") == 42
+
+    # Closed PR is blocked.
+    fake_client.prs[20] = {
+        "number": 20,
+        "state": "closed",
+        "labels": [{"name": "ai-pr"}],
+        "head": {"ref": "agent/issue-42", "sha": "sha", "repo": {"full_name": "org/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+    }
+    res_closed = check_pr_preflight(fake_client, "org/repo", 20, sample_config)
+    assert res_closed.proceed is False
+    assert res_closed.reason == "pr_not_open:closed"
+
+    # Draft PR is blocked.
+    fake_client.prs[21] = {
+        "number": 21,
+        "state": "open",
+        "draft": True,
+        "labels": [{"name": "ai-pr"}],
+        "head": {"ref": "agent/issue-42", "sha": "sha", "repo": {"full_name": "org/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+    }
+    res_draft = check_pr_preflight(fake_client, "org/repo", 21, sample_config)
+    assert res_draft.proceed is False
+    assert res_draft.reason == "pr_is_draft"
+
+    # needs-human on the linked issue pauses the PR loop too.
+    fake_client.issues[50] = {"number": 50, "state": "open", "labels": [{"name": "needs-human"}]}
+    fake_client.prs[22] = {
+        "number": 22,
+        "state": "open",
+        "labels": [{"name": "ai-pr"}],
+        "head": {"ref": "agent/issue-50", "sha": "sha", "repo": {"full_name": "org/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+    }
+    res_parked = check_pr_preflight(fake_client, "org/repo", 22, sample_config)
+    assert res_parked.proceed is False
+    assert res_parked.escalate is False
+    assert "linked_issue_blocked" in res_parked.reason
+
+    # Deleted linked issue (404) degrades gracefully instead of crashing the guard.
+    fake_client.prs[23] = {
+        "number": 23,
+        "state": "open",
+        "labels": [{"name": "ai-pr"}],
+        "head": {"ref": "agent/issue-777", "sha": "sha", "repo": {"full_name": "org/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+    }
+    res_deleted_issue = check_pr_preflight(fake_client, "org/repo", 23, sample_config)
+    assert res_deleted_issue.proceed is True
+    assert res_deleted_issue.linked_issue_number is None

@@ -56,7 +56,7 @@ def test_cli_preflight_scan_checks_reviews_recovery_watchdog_prompt_and_hitl(
     tmp_path: Path,
 ) -> None:
     # Setup fake repository state
-    fake_client.issues[7] = {"number": 7, "labels": [{"name": "Ready for work"}]}
+    fake_client.issues[7] = {"number": 7, "state": "open", "labels": [{"name": "Ready for work"}]}
     fake_client.prs[7] = {
         "number": 7,
         "state": "OPEN",

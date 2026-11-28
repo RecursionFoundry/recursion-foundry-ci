@@ -84,6 +84,11 @@ inputs:
   permission-checks:
     description: "GitHub App token scope for checks ('read' or 'write')."
     default: 'read'
+  permission-actions:
+    description: >-
+      GitHub App token scope for actions ('read' needed only when the agent must
+      fetch workflow-run logs, e.g. the W5 CI-fix worker; 'none' otherwise).
+    default: 'none'
   commit-author-name:
     description: >-
       Git user.name configured for worker runs (falls back to
@@ -154,6 +159,7 @@ runs:
         permission-pull-requests: ${{ inputs.permission-pull-requests }}
         permission-issues: ${{ inputs.permission-issues }}
         permission-checks: ${{ inputs.permission-checks }}
+        permission-actions: ${{ inputs.permission-actions }}
 
     # 2. Resolve control-plane paths & load defaults from .agentic-ci.toml
     - name: Resolve control-plane paths and config

@@ -18,7 +18,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
@@ -30,6 +30,10 @@ TELEGRAM_POLL_CYCLE_S = 20
 TELEGRAM_RETRY_SLEEP_S = 15
 TELEGRAM_SKIP_SLEEP_S = 10
 TELEGRAM_CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"  # no I, L, O, U, 0, 1
+TELEGRAM_MESSAGE_MAX_CHARS = 4096
+# HTTP statuses that are permanent failures for polling (auth/permission) and
+# must surface immediately instead of being retried until the question timeout.
+_FATAL_HTTP_CODES = {401, 403, 404}
 
 
 class HitlError(RuntimeError):
@@ -198,17 +202,27 @@ def match_telegram_reply(
     chat_id: str,
     question_message_id: int,
     code: str,
+    allowed_user_ids: Sequence[int] | None = None,
 ) -> str | None:
     """Return reply text if `message` answers the question from `chat_id`, else None.
 
     Matches either:
     - direct Telegram `reply_to_message.message_id == question_message_id`, OR
-    - message text starting with `<CODE> <reply>` (case-insensitive, trailing punctuation ok).
+    - message text starting with `<CODE> <reply>` (case-insensitive, any whitespace
+      or light punctuation separator).
+
+    When `allowed_user_ids` is non-empty, only messages from those Telegram user
+    IDs are accepted (chat-level membership alone is not authentication in groups).
     """
     chat = message.get("chat")
     actual_chat_id = str(chat.get("id", "")) if isinstance(chat, dict) else ""
     if actual_chat_id != str(chat_id):
         return None
+    if allowed_user_ids:
+        sender = message.get("from")
+        sender_id = sender.get("id") if isinstance(sender, dict) else None
+        if not isinstance(sender_id, int) or sender_id not in allowed_user_ids:
+            return None
     text = str(message.get("text") or "").strip()
     if not text:
         return None
@@ -218,6 +232,13 @@ def match_telegram_reply(
     head, separator, rest = text.partition(" ")
     if separator and rest.strip() and head.upper().rstrip(".,:;!") == code.upper():
         return rest.strip()
+    # Newline/tab-separated code prefix (`<CODE>\n<reply>`).
+    first_line, _, remainder = text.partition("\n")
+    if (
+        remainder.strip()
+        and first_line.strip().upper().rstrip(".,:;!") == code.upper()
+    ):
+        return remainder.strip()
     return None
 
 
@@ -236,7 +257,14 @@ def _default_http_json(
         req.add_header(k, v)
     with urllib.request.urlopen(req, timeout=timeout_s) as resp:
         raw = resp.read()
-    return json.loads(raw.decode("utf-8")) if raw else {}
+    if not raw:
+        return {}
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        # Many webhooks (e.g. Slack incoming webhooks) answer plain-text "ok" on
+        # success — that is a DELIVERY SUCCESS, not a failure. Return the raw body.
+        return {"raw": raw.decode("utf-8", errors="replace")}
 
 
 class TelegramBackend:
@@ -252,6 +280,7 @@ class TelegramBackend:
         *,
         bot_token: str | None = None,
         chat_id: str | None = None,
+        allowed_user_ids: Sequence[int] | None = None,
         api_base_url: str = "https://api.telegram.org",
         http_call: Callable[..., Any] = _default_http_json,
         clock: Callable[[], float] = time.time,
@@ -263,6 +292,7 @@ class TelegramBackend:
     ) -> None:
         self._bot_token = bot_token
         self._chat_id = chat_id
+        self._allowed_user_ids: tuple[int, ...] = tuple(allowed_user_ids or ())
         self._api_base_url = api_base_url.rstrip("/")
         self._http_call = http_call
         self._clock = clock
@@ -301,7 +331,9 @@ class TelegramBackend:
     def _send_message(self, text: str) -> int:
         _, chat_id = self._credentials()
         # Plain text on purpose — no parse_mode so Markdown characters in agent text
-        # never trigger HTTP 400 errors.
+        # never trigger HTTP 400 errors. Telegram rejects messages over 4096 chars.
+        if len(text) > TELEGRAM_MESSAGE_MAX_CHARS:
+            text = text[: TELEGRAM_MESSAGE_MAX_CHARS - 1] + "…"
         result = self._api("sendMessage", payload={"chat_id": chat_id, "text": text})
         try:
             return int(result["result"]["message_id"])
@@ -365,8 +397,19 @@ class TelegramBackend:
             poll_timeout = max(1, min(self._poll_cycle_s, int(remaining)))
             try:
                 updates = self._get_updates(poll_timeout)
-            except Exception:
+            except urllib.error.HTTPError as exc:
+                if exc.code in _FATAL_HTTP_CODES:
+                    # Auth/permission failures are permanent: retrying silently for
+                    # the full window masks a broken token until the timeout fires.
+                    raise HitlError(
+                        f"Telegram getUpdates failed permanently (HTTP {exc.code}); "
+                        "check TELEGRAM_BOT_TOKEN."
+                    ) from exc
                 # Transient errors include 409 Conflict from another concurrent poller.
+                self._sleep(self._retry_sleep_s)
+                continue
+            except Exception:
+                # Network hiccups etc. — retry until the deadline.
                 self._sleep(self._retry_sleep_s)
                 continue
 
@@ -380,6 +423,7 @@ class TelegramBackend:
                     chat_id=chat_id,
                     question_message_id=question_id,
                     code=code,
+                    allowed_user_ids=self._allowed_user_ids or None,
                 )
                 if reply is not None:
                     return reply
@@ -467,7 +511,7 @@ def create_hitl_backend(
     if name == "github_comment":
         return GitHubCommentBackend(client=github_client, repo=repo, issue_number=issue_number)
     if name == "telegram":
-        return TelegramBackend()
+        return TelegramBackend(allowed_user_ids=config.hitl.telegram_allowed_user_ids)
     if name == "webhook":
         return WebhookBackend()
     if name == "noop":

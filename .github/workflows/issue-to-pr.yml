@@ -225,6 +225,7 @@ jobs:
           permission-issues: write
 
       - name: Decide PR body and ensure PR exists with base labels
+        id: pr-ensure
         if: >-
           !cancelled() &&
           steps.preflight.outputs.proceed == 'true' &&
@@ -288,6 +289,7 @@ jobs:
         if: >-
           failure() &&
           steps.worker.outcome == 'failure' &&
+          steps.pr-ensure.outcome != 'failure' &&
           steps.preflight.outputs.proceed == 'true' &&
           steps.idempotency.outputs.skip != 'true'
         env:
@@ -308,3 +310,20 @@ jobs:
           rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
             "W1 worker failed on issue #${ISSUE_NUMBER}. Human triage required." \
             --repo "$GH_REPO" --issue "$ISSUE_NUMBER" || true
+
+      - name: Note cancellation (no takeover of a newer run)
+        if: >-
+          cancelled() &&
+          steps.preflight.outputs.proceed == 'true' &&
+          steps.idempotency.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          # Cancellation is usually concurrency-eviction by a newer W1 run for this
+          # same issue, so do NOT add needs-human (that would park a PR that the
+          # newer run is about to continue). Leave a visible breadcrumb instead.
+          gh issue comment "$ISSUE_NUMBER" \
+            --body "W1 run was cancelled (run: ${RUN_URL}). If no newer W1 run is in progress for this issue, re-apply \`Ready for work\` to retry." || true

@@ -344,6 +344,7 @@ jobs:
           permission-pull-requests: write
           permission-issues: write
           permission-checks: read
+          permission-actions: read
           setup-command: ${{ vars.WORKER_SETUP_COMMAND || '' }}
           llm-base-url: ${{ vars.LLM_BASE_URL || '' }}
           llm-api-key: ${{ secrets.LLM_API_KEY }}
