@@ -1,0 +1,388 @@
+name: Run Autonomous Agent
+description: >-
+  Pluggable composite action for autonomous CI agents: scoped GitHub App token
+  minting, worker-only git credentials, optional caller setup hook, strict
+  allowlisted prompt rendering via rf-ci, optional observability and HITL env
+  wiring, and process-group timeout execution across pluggable agent runtimes.
+
+inputs:
+  agent:
+    description: "Agent role: 'worker' or 'reviewer'."
+    required: true
+  workflow-id:
+    description: "Workflow identifier (e.g., 'w1', 'w2', 'w3', or 'w5')."
+    required: true
+  prompt-file:
+    description: >-
+      Path to the prompt template file (resolved relative to control-plane-dir
+      if not absolute).
+    required: true
+  prompt-allow-vars:
+    description: >-
+      Comma-separated allowlist of ${VAR} names permitted for rf-ci render-prompt
+      substitution. All other $VAR / ${VAR} tokens remain verbatim.
+    required: true
+  prompt-require-vars:
+    description: >-
+      Comma-separated subset of prompt-allow-vars that must be non-empty when
+      rendering the prompt (fail-closed).
+    default: ''
+  control-plane-dir:
+    description: >-
+      Directory containing trusted control-plane files (.agentic-ci.toml,
+      .github/opencode-version, .opencode/, and prompt templates). Defaults to
+      github.workspace; PR-handling workflows should pass their trusted
+      default-branch checkout directory (e.g., '_control_plane').
+    default: '.'
+  working-directory:
+    description: >-
+      Directory where the agent executes (e.g., repository root or isolated PR
+      worktree path).
+    default: '.'
+  config-path:
+    description: >-
+      Path to .agentic-ci.toml (resolved relative to control-plane-dir if not
+      absolute).
+    default: '.agentic-ci.toml'
+  runtime:
+    description: >-
+      Pluggable agent runtime adapter: 'opencode' (default), 'claude-code',
+      'codex', or 'custom-command'.
+    default: 'opencode'
+  custom-command:
+    description: >-
+      Shell command executed when runtime == 'custom-command'. Receives
+      RF_CI_PROMPT_FILE, RF_CI_AGENT, and RF_CI_MODEL in the environment.
+    default: ''
+  model:
+    description: >-
+      Optional model identifier passed to the selected runtime adapter.
+    default: ''
+  timeout-minutes:
+    description: Timeout in minutes enforced via process-group timeout -k 30s.
+    default: '60'
+  app-client-id:
+    description: GitHub App Client ID passed by the caller workflow.
+    required: true
+  app-private-key:
+    description: GitHub App private key passed by the caller workflow.
+    required: true
+  token-repositories:
+    description: >-
+      Explicit repository name(s) for actions/create-github-app-token. Defaults
+      to the current repository name.
+    default: ''
+  permission-contents:
+    description: "GitHub App token scope for contents ('read' or 'write')."
+    default: 'read'
+  permission-pull-requests:
+    description: "GitHub App token scope for pull_requests ('read' or 'write')."
+    default: 'write'
+  permission-issues:
+    description: "GitHub App token scope for issues ('read' or 'write')."
+    default: 'read'
+  permission-checks:
+    description: "GitHub App token scope for checks ('read' or 'write')."
+    default: 'read'
+  commit-author-name:
+    description: >-
+      Git user.name configured for worker runs (falls back to
+      [bots].commit_author_name in .agentic-ci.toml).
+    default: ''
+  commit-author-email:
+    description: >-
+      Git user.email configured for worker runs (falls back to
+      [bots].commit_author_email in .agentic-ci.toml).
+    default: ''
+  setup-command:
+    description: >-
+      Optional caller-supplied shell command run inside working-directory before
+      invoking the agent (e.g., installing project dependencies or starting test
+      services).
+    default: ''
+  llm-base-url:
+    description: Optional OpenAI-compatible / LiteLLM gateway base URL.
+    default: ''
+  llm-api-key:
+    description: Optional LLM API key passed by the caller workflow.
+    default: ''
+  langfuse-public-key:
+    description: Optional Langfuse public key for tracing (empty disables).
+    default: ''
+  langfuse-secret-key:
+    description: Optional Langfuse secret key for tracing (empty disables).
+    default: ''
+  langfuse-base-url:
+    description: Optional Langfuse API base URL for tracing (empty disables).
+    default: ''
+  langfuse-environment:
+    description: Optional Langfuse environment tag.
+    default: 'github-actions'
+  otel-exporter-otlp-endpoint:
+    description: Optional OpenTelemetry OTLP exporter endpoint.
+    default: ''
+  hitl-backend:
+    description: >-
+      Optional HITL backend override ('github_comment', 'telegram', 'webhook',
+      or 'noop'). Defaults to .agentic-ci.toml [hitl].backend.
+    default: ''
+  telegram-bot-token:
+    description: Optional Telegram bot token for HITL (passed by caller).
+    default: ''
+  telegram-chat-id:
+    description: Optional Telegram chat ID for HITL (passed by caller).
+    default: ''
+  hitl-webhook-url:
+    description: Optional HTTP webhook URL for HITL (passed by caller).
+    default: ''
+  pr-url:
+    description: Optional PR or issue URL attached to HITL notifications.
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    # 1. Scoped GitHub App token mint (minimal explicit repository & permissions)
+    - name: Mint scoped GitHub App token
+      id: app-token
+      uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+      with:
+        client-id: ${{ inputs.app-client-id }}
+        private-key: ${{ inputs.app-private-key }}
+        repositories: ${{ inputs.token-repositories || github.event.repository.name }}
+        permission-contents: ${{ inputs.permission-contents }}
+        permission-pull-requests: ${{ inputs.permission-pull-requests }}
+        permission-issues: ${{ inputs.permission-issues }}
+        permission-checks: ${{ inputs.permission-checks }}
+
+    # 2. Resolve control-plane paths & load defaults from .agentic-ci.toml
+    - name: Resolve control-plane paths and config
+      id: paths
+      shell: bash
+      env:
+        INPUT_CONTROL_PLANE_DIR: ${{ inputs.control-plane-dir }}
+        INPUT_WORKING_DIR: ${{ inputs.working-directory }}
+        INPUT_CONFIG_PATH: ${{ inputs.config-path }}
+        INPUT_PROMPT_FILE: ${{ inputs.prompt-file }}
+        INPUT_COMMIT_NAME: ${{ inputs.commit-author-name }}
+        INPUT_COMMIT_EMAIL: ${{ inputs.commit-author-email }}
+      run: |
+        set -euo pipefail
+
+        resolve_path() {
+          local base="$1"
+          local target="$2"
+          if [[ "$target" = /* ]]; then
+            printf '%s' "$target"
+          else
+            printf '%s/%s' "$base" "$target"
+          fi
+        }
+
+        CP_DIR="$(cd "$(resolve_path "$GITHUB_WORKSPACE" "$INPUT_CONTROL_PLANE_DIR")" && pwd)"
+        WORK_DIR="$(cd "$(resolve_path "$GITHUB_WORKSPACE" "$INPUT_WORKING_DIR")" && pwd)"
+        CFG_PATH="$(resolve_path "$CP_DIR" "$INPUT_CONFIG_PATH")"
+        PROMPT_PATH="$(resolve_path "$CP_DIR" "$INPUT_PROMPT_FILE")"
+
+        if [ ! -f "$CFG_PATH" ]; then
+          echo "::error::Config file not found: $CFG_PATH" >&2
+          exit 1
+        fi
+        if [ ! -f "$PROMPT_PATH" ]; then
+          echo "::error::Prompt template not found: $PROMPT_PATH" >&2
+          exit 1
+        fi
+
+        # Resolve commit author defaults from .agentic-ci.toml when not overridden.
+        CFG_JSON="$(rf-ci --config "$CFG_PATH" validate-config)"
+        DEFAULT_AUTHOR_NAME="$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["config"]["bots"]["commit_author_name"])' <<< "$CFG_JSON")"
+        DEFAULT_AUTHOR_EMAIL="$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["config"]["bots"]["commit_author_email"])' <<< "$CFG_JSON")"
+
+        AUTHOR_NAME="${INPUT_COMMIT_NAME:-$DEFAULT_AUTHOR_NAME}"
+        AUTHOR_EMAIL="${INPUT_COMMIT_EMAIL:-$DEFAULT_AUTHOR_EMAIL}"
+
+        {
+          echo "control_plane_dir=${CP_DIR}"
+          echo "working_directory=${WORK_DIR}"
+          echo "config_path=${CFG_PATH}"
+          echo "prompt_path=${PROMPT_PATH}"
+          echo "commit_author_name=${AUTHOR_NAME}"
+          echo "commit_author_email=${AUTHOR_EMAIL}"
+        } >> "$GITHUB_OUTPUT"
+
+    # 3. Worker-only git credentials & configurable commit author setup
+    - name: Configure git credentials (worker only)
+      if: ${{ inputs.agent == 'worker' }}
+      shell: bash
+      env:
+        APP_TOKEN: ${{ steps.app-token.outputs.token }}
+        WORK_DIR: ${{ steps.paths.outputs.working_directory }}
+        AUTHOR_NAME: ${{ steps.paths.outputs.commit_author_name }}
+        AUTHOR_EMAIL: ${{ steps.paths.outputs.commit_author_email }}
+      run: |
+        set -euo pipefail
+        ENCODED="$(printf 'x-access-token:%s' "$APP_TOKEN" | base64 -w0)"
+        git -C "$WORK_DIR" config --local http.https://github.com/.extraheader \
+          "AUTHORIZATION: basic ${ENCODED}"
+        git -C "$WORK_DIR" config --local user.name "$AUTHOR_NAME"
+        git -C "$WORK_DIR" config --local user.email "$AUTHOR_EMAIL"
+
+    # 4. Optional caller-supplied setup hook (replaces hardcoded language/DB bootstrap)
+    - name: Run caller setup hook
+      if: ${{ inputs.setup-command != '' }}
+      shell: bash
+      working-directory: ${{ steps.paths.outputs.working_directory }}
+      env:
+        RF_CI_SETUP_COMMAND: ${{ inputs.setup-command }}
+      run: |
+        set -euo pipefail
+        bash -euo pipefail -c "$RF_CI_SETUP_COMMAND"
+
+    # 5. Strict allowlisted prompt rendering via rf-ci render-prompt (never bare envsubst)
+    - name: Render prompt with rf-ci render-prompt
+      id: prompt
+      shell: bash
+      env:
+        PROMPT_PATH: ${{ steps.paths.outputs.prompt_path }}
+        ALLOW_VARS: ${{ inputs.prompt-allow-vars }}
+        REQUIRE_VARS: ${{ inputs.prompt-require-vars }}
+      run: |
+        set -euo pipefail
+        mkdir -p /tmp/opencode
+        OUT_FILE="/tmp/opencode/rf-ci-prompt-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}.md"
+        CMD=(rf-ci render-prompt --template "$PROMPT_PATH" --allow "$ALLOW_VARS" --output "$OUT_FILE")
+        if [ -n "$REQUIRE_VARS" ]; then
+          CMD+=(--require "$REQUIRE_VARS")
+        fi
+        "${CMD[@]}" >/dev/null
+        echo "file=${OUT_FILE}" >> "$GITHUB_OUTPUT"
+
+    # 6. Prepare OpenCode CI configuration when runtime == 'opencode'
+    - name: Prepare OpenCode runtime config
+      if: ${{ inputs.runtime == 'opencode' }}
+      id: opencode-cfg
+      shell: bash
+      env:
+        CP_DIR: ${{ steps.paths.outputs.control_plane_dir }}
+        AGENT_NAME: ${{ inputs.agent }}
+      run: |
+        set -euo pipefail
+        VERSION_FILE="${CP_DIR}/.github/opencode-version"
+        if [ ! -f "$VERSION_FILE" ]; then
+          echo "::error::Missing pinned OpenCode version file: $VERSION_FILE" >&2
+          exit 1
+        fi
+        VERSION="$(tr -d '[:space:]' < "$VERSION_FILE")"
+        echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+        TEMPLATE_FILE="${CP_DIR}/.opencode/opencode.ci.template.json"
+        if [ -f "$TEMPLATE_FILE" ]; then
+          RENDERED_CFG="$(rf-ci render-prompt \
+            --template "$TEMPLATE_FILE" \
+            --allow DEFAULT_AGENT \
+            --require DEFAULT_AGENT \
+            --var "DEFAULT_AGENT=${AGENT_NAME}")"
+          # Validate strict JSON before exporting
+          COMPACT_CFG="$(python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin), separators=(",", ":")))' <<< "$RENDERED_CFG")"
+          DELIM="RF_CI_OC_CFG_$(python3 -c 'import secrets; print(secrets.token_hex(8))')"
+          {
+            printf 'OPENCODE_CONFIG_CONTENT<<%s\n' "$DELIM"
+            printf '%s\n' "$COMPACT_CFG"
+            printf '%s\n' "$DELIM"
+          } >> "$GITHUB_ENV"
+        fi
+
+    # 7. Invoke pluggable agent runtime under process-group timeout -k 30s
+    - name: Execute agent runtime
+      shell: bash
+      working-directory: ${{ steps.paths.outputs.working_directory }}
+      env:
+        GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+        WORKFLOW_ID: ${{ inputs.workflow-id }}
+        RF_CI_CONFIG: ${{ steps.paths.outputs.config_path }}
+        RF_CI_CONTROL_PLANE_DIR: ${{ steps.paths.outputs.control_plane_dir }}
+        RF_CI_RUNTIME: ${{ inputs.runtime }}
+        RF_CI_AGENT: ${{ inputs.agent }}
+        RF_CI_MODEL: ${{ inputs.model }}
+        RF_CI_TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
+        RF_CI_PROMPT_FILE: ${{ steps.prompt.outputs.file }}
+        RF_CI_CUSTOM_COMMAND: ${{ inputs.custom-command }}
+        OPENCODE_VERSION: ${{ steps.opencode-cfg.outputs.version }}
+        LLM_BASE_URL: ${{ inputs.llm-base-url }}
+        LLM_API_KEY: ${{ inputs.llm-api-key }}
+        LANGFUSE_PUBLIC_KEY: ${{ inputs.langfuse-public-key }}
+        LANGFUSE_SECRET_KEY: ${{ inputs.langfuse-secret-key }}
+        LANGFUSE_BASE_URL: ${{ inputs.langfuse-base-url }}
+        LANGFUSE_ENVIRONMENT: ${{ inputs.langfuse-environment }}
+        LANGFUSE_USER_ID: ${{ inputs.agent }}
+        OTEL_EXPORTER_OTLP_ENDPOINT: ${{ inputs.otel-exporter-otlp-endpoint }}
+        RF_CI_HITL_BACKEND: ${{ inputs.hitl-backend }}
+        TELEGRAM_BOT_TOKEN: ${{ inputs.telegram-bot-token }}
+        TELEGRAM_CHAT_ID: ${{ inputs.telegram-chat-id }}
+        HITL_WEBHOOK_URL: ${{ inputs.hitl-webhook-url }}
+        PR_URL: ${{ inputs.pr-url }}
+      run: |
+        set -euo pipefail
+
+        if ! [[ "$RF_CI_TIMEOUT_MINUTES" =~ ^[0-9]+$ ]] || [ "$RF_CI_TIMEOUT_MINUTES" -lt 1 ]; then
+          echo "::error::timeout-minutes must be a positive integer, got: $RF_CI_TIMEOUT_MINUTES" >&2
+          exit 1
+        fi
+
+        PROMPT_CONTENT="$(cat "$RF_CI_PROMPT_FILE")"
+
+        case "$RF_CI_RUNTIME" in
+          opencode)
+            if command -v opencode >/dev/null 2>&1 \
+              && [ "$(opencode --version 2>/dev/null || true)" = "opencode v${OPENCODE_VERSION}" ]; then
+              CMD=(opencode)
+            else
+              CMD=(npx --yes "@opencode/cli@${OPENCODE_VERSION}")
+            fi
+            ARGS=(run --standalone --agent "$RF_CI_AGENT")
+            if [ -n "$RF_CI_MODEL" ]; then
+              ARGS+=(--model "$RF_CI_MODEL")
+            fi
+            ARGS+=("$PROMPT_CONTENT")
+            timeout -k 30s "${RF_CI_TIMEOUT_MINUTES}m" "${CMD[@]}" "${ARGS[@]}"
+            ;;
+
+          claude-code)
+            if ! command -v claude >/dev/null 2>&1; then
+              echo "::error::claude CLI not found on PATH for runtime=claude-code" >&2
+              exit 1
+            fi
+            ARGS=(-p "$PROMPT_CONTENT")
+            if [ -n "$RF_CI_MODEL" ]; then
+              ARGS+=(--model "$RF_CI_MODEL")
+            fi
+            timeout -k 30s "${RF_CI_TIMEOUT_MINUTES}m" claude "${ARGS[@]}"
+            ;;
+
+          codex)
+            if ! command -v codex >/dev/null 2>&1; then
+              echo "::error::codex CLI not found on PATH for runtime=codex" >&2
+              exit 1
+            fi
+            ARGS=(exec)
+            if [ -n "$RF_CI_MODEL" ]; then
+              ARGS+=(--model "$RF_CI_MODEL")
+            fi
+            ARGS+=("$PROMPT_CONTENT")
+            timeout -k 30s "${RF_CI_TIMEOUT_MINUTES}m" codex "${ARGS[@]}"
+            ;;
+
+          custom-command)
+            if [ -z "$RF_CI_CUSTOM_COMMAND" ]; then
+              echo "::error::runtime=custom-command requires non-empty custom-command input" >&2
+              exit 1
+            fi
+            timeout -k 30s "${RF_CI_TIMEOUT_MINUTES}m" bash -euo pipefail -c "$RF_CI_CUSTOM_COMMAND"
+            ;;
+
+          *)
+            echo "::error::Unsupported agent runtime: $RF_CI_RUNTIME (expected opencode, claude-code, codex, or custom-command)" >&2
+            exit 1
+            ;;
+        esac

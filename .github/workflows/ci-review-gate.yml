@@ -1,0 +1,436 @@
+name: CI Review Gate (W5)
+
+on:
+  # zizmor: ignore[dangerous-triggers] -- W5 intentionally uses workflow_run to observe CI completion; protected by same-repo fork gate (head_repository.full_name == github.repository + rf-ci preflight-pr) and trusted default-branch control-plane checkout.
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  contents: read
+
+env:
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  gate:
+    name: CI gate and test-fix loop (W5)
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
+    timeout-minutes: 180
+    # Same-repo fork-PR gate: never trigger secret-bearing orchestration on fork PRs.
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      checks: read
+      statuses: read
+    concurrency:
+      group: ci-review-gate-${{ github.event.workflow_run.id }}
+      cancel-in-progress: true
+    steps:
+      # Trusted control-plane checkout from default branch: never execute actions,
+      # prompts, configs, or scripts from an untrusted PR head.
+      - name: Checkout trusted control plane (default branch)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: _control_plane
+          persist-credentials: false
+
+      - name: Set up Python 3.11 and rf-ci from trusted control plane
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.11'
+
+      - name: Install rf-ci from trusted control plane
+        run: |
+          set -euo pipefail
+          python3 -m pip install --no-cache-dir --no-deps ./_control_plane
+
+      - name: Resolve PR context from workflow_run payload
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          PR_NUMBER="$(jq -r '.workflow_run.pull_requests[0].number // empty' "$GITHUB_EVENT_PATH")"
+          RUN_SHA="$(jq -r '.workflow_run.head_sha // empty' "$GITHUB_EVENT_PATH")"
+          RUN_URL="$(jq -r '.workflow_run.html_url // empty' "$GITHUB_EVENT_PATH")"
+
+          if [ -z "$PR_NUMBER" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          {
+            echo "skip=false"
+            echo "pr_number=${PR_NUMBER}"
+            echo "run_sha=${RUN_SHA}"
+            echo "run_url=${RUN_URL}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Live-API PR preflight guard (fork, ai-pr, terminal labels, workflow-changes)
+        id: preflight
+        if: steps.pr.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          rf-ci --config _control_plane/.agentic-ci.toml --github-output "$GITHUB_OUTPUT" \
+            preflight-pr --repo "$GH_REPO" --pr "$PR_NUMBER" --require-ai-pr
+
+      - name: Inspect approval staleness and compute gate eligibility
+        id: gate-state
+        if: steps.pr.outputs.skip != 'true' && steps.preflight.outputs.is_fork != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
+          RUN_SHA: ${{ steps.pr.outputs.run_sha }}
+          PREFLIGHT_PROCEED: ${{ steps.preflight.outputs.proceed }}
+          PREFLIGHT_REASON: ${{ steps.preflight.outputs.reason }}
+          PREFLIGHT_HEAD_SHA: ${{ steps.preflight.outputs.head_sha }}
+          PREFLIGHT_LABELS: ${{ steps.preflight.outputs.labels }}
+        run: |
+          set -euo pipefail
+          STALE_RUN=false
+          if [ -n "$RUN_SHA" ] && [ "$RUN_SHA" != "$PREFLIGHT_HEAD_SHA" ]; then
+            STALE_RUN=true
+          fi
+
+          HAS_APPROVED="$(python3 -c 'import json,os; print("true" if "ai-approved" in json.loads(os.environ["PREFLIGHT_LABELS"]) else "false")')"
+          HAS_PENDING="$(python3 -c 'import json,os; print("true" if "ai-review-pending" in json.loads(os.environ["PREFLIGHT_LABELS"]) else "false")')"
+          HAS_REQUESTED="$(python3 -c 'import json,os; print("true" if "ai-review-requested" in json.loads(os.environ["PREFLIGHT_LABELS"]) else "false")')"
+
+          APPROVED_STALE=false
+          if [ "$HAS_APPROVED" = "true" ]; then
+            REV_JSON="$(rf-ci --config _control_plane/.agentic-ci.toml review-state \
+              --repo "$GH_REPO" --pr "$PR_NUMBER" --check-stale-approved)"
+            APPROVED_STALE="$(python3 -c 'import json,sys; print("true" if json.load(sys.stdin).get("approved_label_stale") else "false")' <<< "$REV_JSON")"
+          fi
+
+          PROCESS_CI=false
+          if [ "$STALE_RUN" != "true" ]; then
+            if [ "$PREFLIGHT_PROCEED" = "true" ]; then
+              PROCESS_CI=true
+            elif [ "$PREFLIGHT_REASON" = "blocked_label:ai-approved" ] && [ "$APPROVED_STALE" = "true" ]; then
+              PROCESS_CI=true
+            fi
+          fi
+
+          {
+            echo "stale_run=${STALE_RUN}"
+            echo "has_approved=${HAS_APPROVED}"
+            echo "approved_stale=${APPROVED_STALE}"
+            echo "has_pending=${HAS_PENDING}"
+            echo "has_requested=${HAS_REQUESTED}"
+            echo "process_ci=${PROCESS_CI}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Mint scoped orchestration token
+        id: orchestration-token
+        if: steps.gate-state.outputs.process_ci == 'true'
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ vars.WORKER_APP_CLIENT_ID }}
+          private-key: ${{ secrets.WORKER_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-issues: write
+          permission-pull-requests: write
+
+      - name: Clear stale ai-approved label
+        if: >-
+          steps.gate-state.outputs.process_ci == 'true' &&
+          steps.gate-state.outputs.has_approved == 'true' &&
+          steps.gate-state.outputs.approved_stale == 'true'
+        env:
+          GH_TOKEN: ${{ steps.orchestration-token.outputs.token }}
+          PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/ai-approved" --method DELETE 2>/dev/null || true
+
+      - name: Evaluate required CI checks at head SHA
+        id: ci
+        if: steps.gate-state.outputs.process_ci == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HEAD_SHA: ${{ steps.preflight.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          set +e
+          rf-ci --config _control_plane/.agentic-ci.toml --github-output "$GITHUB_OUTPUT" \
+            evaluate-checks --repo "$GH_REPO" --ref "$HEAD_SHA"
+          EVAL_EXIT=$?
+          set -e
+          if [ "$EVAL_EXIT" -ne 0 ] && [ "$EVAL_EXIT" -ne 1 ]; then
+            echo "::error::evaluate-checks failed unexpectedly (exit ${EVAL_EXIT})" >&2
+            exit 1
+          fi
+
+      - name: Request automated review when required checks are green
+        if: >-
+          steps.gate-state.outputs.process_ci == 'true' &&
+          steps.ci.outputs.all_green == 'true' &&
+          steps.gate-state.outputs.has_pending != 'true' &&
+          steps.gate-state.outputs.has_requested != 'true'
+        env:
+          GH_TOKEN: ${{ steps.orchestration-token.outputs.token }}
+          PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=ai-review-requested"
+
+      - name: Decide CI remediation budget when checks are not green
+        id: budget
+        if: >-
+          steps.gate-state.outputs.process_ci == 'true' &&
+          steps.ci.outputs.all_green != 'true'
+        env:
+          GH_TOKEN: ${{ steps.orchestration-token.outputs.token }}
+          PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/ai-review-requested" --method DELETE 2>/dev/null || true
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/ai-review-pending" --method DELETE 2>/dev/null || true
+
+          python3 - <<'PY'
+          import os
+          from recursion_foundry_ci.cli import write_github_outputs
+          from recursion_foundry_ci.config import load_config
+          from recursion_foundry_ci.github import UrllibGitHubClient
+          from recursion_foundry_ci.recovery import decide_ci_remediation_budget
+
+          cfg = load_config("_control_plane/.agentic-ci.toml")
+          gh = UrllibGitHubClient.from_env()
+          repo = os.environ["GH_REPO"]
+          pr_num = int(os.environ["PR_NUMBER"])
+          comments = gh.list_issue_comments(repo, pr_num)
+          decision = decide_ci_remediation_budget(comments, cfg.limits.ci_fix_retries)
+          write_github_outputs(os.environ["GITHUB_OUTPUT"], decision.to_dict())
+          PY
+
+      - name: Escalate when CI remediation budget is exhausted
+        if: >-
+          steps.gate-state.outputs.process_ci == 'true' &&
+          steps.ci.outputs.all_green != 'true' &&
+          steps.budget.outputs.escalate == 'true'
+        env:
+          GH_TOKEN: ${{ steps.orchestration-token.outputs.token }}
+          PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
+          MAX_RETRIES: ${{ steps.budget.outputs.max_retries }}
+          ALREADY_ESCALATED: ${{ steps.budget.outputs.already_escalated }}
+          MARKER: ${{ steps.budget.outputs.marker }}
+          RUN_URL: ${{ steps.pr.outputs.run_url }}
+          CI_DETAILS: ${{ steps.ci.outputs.details }}
+          RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          HITL_WEBHOOK_URL: ${{ secrets.HITL_WEBHOOK_URL }}
+          PR_URL: ${{ github.server_url }}/${{ github.repository }}/pull/${{ steps.pr.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=needs-human"
+          if [ "$ALREADY_ESCALATED" != "true" ]; then
+            gh pr comment "$PR_NUMBER" --body "${MARKER}
+          Automated CI remediation reached its limit (${MAX_RETRIES} attempts) and required checks are still not green.
+
+          Latest CI run: ${RUN_URL}
+
+          Current check state:
+          ${CI_DETAILS}"
+            rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
+              "PR #${PR_NUMBER}: automated CI remediation exhausted (${MAX_RETRIES} attempts). Human takeover required." \
+              --repo "$GH_REPO" --issue "$PR_NUMBER" || true
+          fi
+
+      - name: Post CI-fix attempt marker
+        if: >-
+          steps.gate-state.outputs.process_ci == 'true' &&
+          steps.ci.outputs.all_green != 'true' &&
+          steps.budget.outputs.run_fix == 'true'
+        env:
+          GH_TOKEN: ${{ steps.orchestration-token.outputs.token }}
+          PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
+          NEXT_ATTEMPT: ${{ steps.budget.outputs.next_attempt }}
+          MAX_RETRIES: ${{ steps.budget.outputs.max_retries }}
+          MARKER: ${{ steps.budget.outputs.marker }}
+          RUN_URL: ${{ steps.pr.outputs.run_url }}
+          CI_DETAILS: ${{ steps.ci.outputs.details }}
+        run: |
+          set -euo pipefail
+          gh pr comment "$PR_NUMBER" --body "${MARKER}
+          Starting automated CI remediation (attempt ${NEXT_ATTEMPT}/${MAX_RETRIES}).
+
+          Failing CI run: ${RUN_URL}
+
+          Current check state:
+          ${CI_DETAILS}"
+
+      - name: Checkout PR branch into isolated worktree for CI remediation
+        if: >-
+          steps.gate-state.outputs.process_ci == 'true' &&
+          steps.ci.outputs.all_green != 'true' &&
+          steps.budget.outputs.run_fix == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.preflight.outputs.head_ref }}
+          path: _pr_worktree
+          persist-credentials: false
+
+      - name: Run worker agent to fix failing CI
+        id: worker
+        if: >-
+          steps.gate-state.outputs.process_ci == 'true' &&
+          steps.ci.outputs.all_green != 'true' &&
+          steps.budget.outputs.run_fix == 'true'
+        continue-on-error: true
+        timeout-minutes: 150
+        uses: ./_control_plane/.github/actions/run-agent
+        with:
+          agent: worker
+          workflow-id: w5
+          prompt-file: .github/prompts/w5-ci-fix.md
+          prompt-allow-vars: PR_NUMBER,BRANCH,HEAD_SHA,RUN_URL,CI_DETAILS,REPO
+          prompt-require-vars: PR_NUMBER,BRANCH,HEAD_SHA,RUN_URL,CI_DETAILS,REPO
+          control-plane-dir: _control_plane
+          working-directory: _pr_worktree
+          runtime: ${{ vars.AGENT_RUNTIME || 'opencode' }}
+          model: ${{ vars.AGENT_MODEL || '' }}
+          timeout-minutes: ${{ vars.WORKER_TIMEOUT_MINUTES || '120' }}
+          app-client-id: ${{ vars.WORKER_APP_CLIENT_ID }}
+          app-private-key: ${{ secrets.WORKER_APP_PRIVATE_KEY }}
+          token-repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+          permission-checks: read
+          setup-command: ${{ vars.WORKER_SETUP_COMMAND || '' }}
+          llm-base-url: ${{ vars.LLM_BASE_URL || '' }}
+          llm-api-key: ${{ secrets.LLM_API_KEY }}
+          langfuse-public-key: ${{ vars.LANGFUSE_PUBLIC_KEY || '' }}
+          langfuse-secret-key: ${{ secrets.LANGFUSE_SECRET_KEY }}
+          langfuse-base-url: ${{ vars.LANGFUSE_BASE_URL || '' }}
+          langfuse-environment: ${{ vars.LANGFUSE_ENVIRONMENT || 'w5-ci-review-gate' }}
+          otel-exporter-otlp-endpoint: ${{ vars.OTEL_EXPORTER_OTLP_ENDPOINT || '' }}
+          hitl-backend: ${{ vars.HITL_BACKEND || '' }}
+          telegram-bot-token: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          telegram-chat-id: ${{ secrets.TELEGRAM_CHAT_ID }}
+          hitl-webhook-url: ${{ secrets.HITL_WEBHOOK_URL }}
+          pr-url: ${{ github.server_url }}/${{ github.repository }}/pull/${{ steps.pr.outputs.pr_number }}
+        env:
+          PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
+          BRANCH: ${{ steps.preflight.outputs.head_ref }}
+          HEAD_SHA: ${{ steps.preflight.outputs.head_sha }}
+          RUN_URL: ${{ steps.pr.outputs.run_url }}
+          CI_DETAILS: ${{ steps.ci.outputs.details }}
+          REPO: ${{ github.repository }}
+
+      - name: Safety net — scan live PR files for protected-path violations
+        id: safety-net
+        if: >-
+          !cancelled() &&
+          steps.gate-state.outputs.process_ci == 'true' &&
+          steps.ci.outputs.all_green != 'true' &&
+          steps.budget.outputs.run_fix == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
+          RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          HITL_WEBHOOK_URL: ${{ secrets.HITL_WEBHOOK_URL }}
+          PR_URL: ${{ github.server_url }}/${{ github.repository }}/pull/${{ steps.pr.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          set +e
+          SCAN_OUT="$(rf-ci --config _control_plane/.agentic-ci.toml scan-protected-paths \
+            --repo "$GH_REPO" --pr "$PR_NUMBER")"
+          SCAN_EXIT=$?
+          set -e
+
+          if [ "$SCAN_EXIT" -eq 2 ]; then
+            VIOLATIONS="$(python3 -c 'import json,sys; print("\n".join(json.load(sys.stdin)["violations"]))' <<< "$SCAN_OUT")"
+            gh pr comment "$PR_NUMBER" --body-file - <<EOF
+          Protected-path changes were detected on PR #${PR_NUMBER} during CI remediation:
+          \`\`\`
+          ${VIOLATIONS}
+          \`\`\`
+          Marked \`needs-human\`.
+          EOF
+            gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=needs-human"
+            rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
+              "W5 blocked on PR #${PR_NUMBER}: protected-path diff detected during CI remediation." \
+              --repo "$GH_REPO" --issue "$PR_NUMBER" || true
+            exit 1
+          elif [ "$SCAN_EXIT" -ne 0 ]; then
+            echo "::error::Protected-path scan failed unexpectedly (exit ${SCAN_EXIT}) — failing closed." >&2
+            exit 1
+          fi
+
+      - name: Escalate when CI remediation failed or pushed no commits
+        if: >-
+          always() && !cancelled() &&
+          steps.gate-state.outputs.process_ci == 'true' &&
+          steps.ci.outputs.all_green != 'true' &&
+          steps.budget.outputs.run_fix == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
+          BEFORE_SHA: ${{ steps.preflight.outputs.head_sha }}
+          WORKER_OUTCOME: ${{ steps.worker.outcome }}
+          RUN_URL: ${{ steps.pr.outputs.run_url }}
+          RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          HITL_WEBHOOK_URL: ${{ secrets.HITL_WEBHOOK_URL }}
+          PR_URL: ${{ github.server_url }}/${{ github.repository }}/pull/${{ steps.pr.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          DECISION_JSON="$(python3 - <<'PY'
+          import json, os
+          from recursion_foundry_ci.config import load_config
+          from recursion_foundry_ci.github import UrllibGitHubClient
+          from recursion_foundry_ci.preflight import extract_label_names
+          from recursion_foundry_ci.recovery import decide_ci_remediation_post_run
+
+          cfg = load_config("_control_plane/.agentic-ci.toml")
+          gh = UrllibGitHubClient.from_env()
+          repo = os.environ["GH_REPO"]
+          pr_num = int(os.environ["PR_NUMBER"])
+          pr = gh.get_pull_request(repo, pr_num)
+          after_sha = str(pr.get("headRefOid") or (pr.get("head") or {}).get("sha") or "")
+          comments = gh.list_issue_comments(repo, pr_num)
+          decision = decide_ci_remediation_post_run(
+              worker_outcome=os.environ["WORKER_OUTCOME"],
+              before_sha=os.environ["BEFORE_SHA"],
+              after_sha=after_sha,
+              live_labels=extract_label_names(pr),
+              comments=comments,
+              config=cfg,
+          )
+          print(json.dumps(decision.to_dict()))
+          PY
+          )"
+
+          ESCALATE="$(python3 -c 'import json,sys; print(str(json.load(sys.stdin)["escalate"]).lower())' <<< "$DECISION_JSON")"
+          ALREADY_ESCALATED="$(python3 -c 'import json,sys; print(str(json.load(sys.stdin)["already_escalated"]).lower())' <<< "$DECISION_JSON")"
+          MARKER="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["marker"])' <<< "$DECISION_JSON")"
+
+          if [ "$ESCALATE" != "true" ]; then
+            exit 0
+          fi
+
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=needs-human"
+          if [ "$ALREADY_ESCALATED" != "true" ]; then
+            gh pr comment "$PR_NUMBER" --body "${MARKER}
+          Automated CI remediation could not push a fix on this attempt. Please take over this PR manually.
+
+          Latest CI run: ${RUN_URL}"
+          fi
+          rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
+            "PR #${PR_NUMBER} needs human attention: automated CI remediation did not produce a pushed fix." \
+            --repo "$GH_REPO" --issue "$PR_NUMBER" || true

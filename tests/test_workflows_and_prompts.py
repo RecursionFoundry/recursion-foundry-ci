@@ -1,0 +1,355 @@
+"""Offline verification suite for workflows, composite actions, prompts, and .opencode assets."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from recursion_foundry_ci.prompts import PromptRenderError, render_prompt
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+GITHUB_DIR = REPO_ROOT / ".github"
+WORKFLOWS_DIR = GITHUB_DIR / "workflows"
+ACTIONS_DIR = GITHUB_DIR / "actions"
+PROMPTS_DIR = GITHUB_DIR / "prompts"
+OPENCODE_DIR = REPO_ROOT / ".opencode"
+
+EXPECTED_WORKFLOWS = (
+    "ci.yml",
+    "issue-to-pr.yml",
+    "pr-auto-review.yml",
+    "address-feedback.yml",
+    "pr-approved.yml",
+    "ci-review-gate.yml",
+    "ai-review-watchdog.yml",
+)
+
+EXPECTED_PROMPTS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "w1-implement.md": (
+        ("ISSUE_NUMBER", "BRANCH", "REPO"),
+        ("ISSUE_NUMBER", "BRANCH", "REPO"),
+    ),
+    "w2-review.md": (
+        ("PR_NUMBER", "HEAD_SHA", "REPO", "REVIEWER_LOGIN", "WORKER_LOGIN"),
+        ("PR_NUMBER", "HEAD_SHA", "REPO", "REVIEWER_LOGIN", "WORKER_LOGIN"),
+    ),
+    "w3-address-feedback.md": (
+        (
+            "PR_NUMBER",
+            "BRANCH",
+            "REPO",
+            "REVIEWER",
+            "REVIEW_ID",
+            "REVIEW_BODY",
+            "REVIEWER_LOGIN",
+            "WORKER_LOGIN",
+        ),
+        (
+            "PR_NUMBER",
+            "BRANCH",
+            "REPO",
+            "REVIEWER",
+            "REVIEW_ID",
+            "REVIEWER_LOGIN",
+            "WORKER_LOGIN",
+        ),
+    ),
+    "w5-ci-fix.md": (
+        ("PR_NUMBER", "BRANCH", "HEAD_SHA", "RUN_URL", "CI_DETAILS", "REPO"),
+        ("PR_NUMBER", "BRANCH", "HEAD_SHA", "RUN_URL", "CI_DETAILS", "REPO"),
+    ),
+}
+
+EXTERNAL_USES_RE = re.compile(r"^\s*(?:-\s*)?uses:\s*['\"]?([^'\"\s#]+)")
+SHA_PIN_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_./-]+)?@[0-9a-f]{40}$")
+COMPOSITE_VARS_SECRETS_RE = re.compile(r"\$\{\{(?:(?!\}\}).)*\b(vars|secrets)(\.|\[)")
+
+# Generic OSS hygiene patterns (no private/personal literals embedded in source).
+HOME_PATH_RE = re.compile(r"(?:/home/[A-Za-z0-9_.-]+|/Users/[A-Za-z0-9_.-]+)")
+RFC1918_IP_RE = re.compile(
+    r"\b(?:10\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)"
+    r"|172\.(?:1[6-9]|2\d|3[01])\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)"
+    r"|192\.168\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d))\b"
+)
+# Documented RFC1918 network prefixes (not host addresses), e.g., 10.0.0.0/8.
+DOCUMENTED_CIDR_BASES = frozenset({"10.0.0.0", "172.16.0.0", "192.168.0.0"})
+SECRET_TOKEN_RE = re.compile(r"\b(?:ghp_[A-Za-z0-9]{20,}|ghs_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{20,})\b")
+LITERAL_BACKSLASH_N_IN_BODY_RE = re.compile(r'gh\s+(?:pr|issue)\s+comment\b[^\n]*--body\s+"[^"\n]*\\n')
+
+
+def _load_yaml_if_available(path: Path) -> Any | None:
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        return None
+    return yaml.safe_load(path.read_text(encoding="utf-8"))
+
+
+def _iter_yaml_files() -> list[Path]:
+    files = sorted(WORKFLOWS_DIR.glob("*.yml")) + sorted(WORKFLOWS_DIR.glob("*.yaml"))
+    files += sorted(ACTIONS_DIR.rglob("action.yml")) + sorted(ACTIONS_DIR.rglob("action.yaml"))
+    return files
+
+
+def _iter_steps_from_parsed(doc: Any) -> list[dict[str, Any]]:
+    steps: list[dict[str, Any]] = []
+    if not isinstance(doc, dict):
+        return steps
+    jobs = doc.get("jobs")
+    if isinstance(jobs, dict):
+        for job in jobs.values():
+            if isinstance(job, dict) and isinstance(job.get("steps"), list):
+                steps.extend(s for s in job["steps"] if isinstance(s, dict))
+    runs = doc.get("runs")
+    if isinstance(runs, dict) and isinstance(runs.get("steps"), list):
+        steps.extend(s for s in runs["steps"] if isinstance(s, dict))
+    return steps
+
+
+def _extract_checkout_blocks_fallback(text: str) -> list[tuple[int, str]]:
+    """Stdlib fallback that extracts every `actions/checkout@...` step block."""
+    lines = text.splitlines()
+    blocks: list[tuple[int, str]] = []
+    for idx, line in enumerate(lines):
+        if "uses:" in line and "actions/checkout@" in line:
+            step_indent = len(line) - len(line.lstrip(" "))
+            block_lines = [line]
+            for next_line in lines[idx + 1 :]:
+                stripped = next_line.lstrip(" ")
+                if not stripped or stripped.startswith("#"):
+                    block_lines.append(next_line)
+                    continue
+                next_indent = len(next_line) - len(stripped)
+                if next_indent <= step_indent and stripped.startswith("- "):
+                    break
+                if next_indent < step_indent:
+                    break
+                block_lines.append(next_line)
+            blocks.append((idx + 1, "\n".join(block_lines)))
+    return blocks
+
+
+def test_expected_workflows_and_support_files_exist() -> None:
+    for name in EXPECTED_WORKFLOWS:
+        assert (WORKFLOWS_DIR / name).is_file(), f"Missing workflow: {name}"
+
+    assert (ACTIONS_DIR / "run-agent" / "action.yml").is_file()
+    assert (GITHUB_DIR / "opencode-version").is_file()
+    assert (GITHUB_DIR / "opencode-version").read_text(encoding="utf-8").strip() == "2.0.26"
+    assert (GITHUB_DIR / "actionlint.yaml").is_file()
+    assert (REPO_ROOT / ".gitleaks.toml").is_file()
+    assert (OPENCODE_DIR / "opencode.ci.template.json").is_file()
+    assert (OPENCODE_DIR / "agents" / "worker.md").is_file()
+    assert (OPENCODE_DIR / "agents" / "reviewer.md").is_file()
+    assert (OPENCODE_DIR / "skills" / "pr-review" / "SKILL.md").is_file()
+    assert (OPENCODE_DIR / "skills" / "batch-fix" / "SKILL.md").is_file()
+
+
+def test_workflows_and_actions_parse_cleanly_and_have_no_id_token_write() -> None:
+    yaml_files = _iter_yaml_files()
+    assert len(yaml_files) >= len(EXPECTED_WORKFLOWS) + 1
+
+    for path in yaml_files:
+        text = path.read_text(encoding="utf-8")
+        assert text.strip(), f"Empty YAML file: {path}"
+        assert "\t" not in text, f"Tab indentation found in YAML file: {path}"
+        assert "id-token: write" not in text, f"Forbidden id-token: write in {path}"
+        assert re.search(r"id-token\s*:\s*write", text) is None, f"Forbidden id-token write in {path}"
+
+        parsed = _load_yaml_if_available(path)
+        if parsed is not None:
+            assert isinstance(parsed, dict), f"Top-level YAML must be mapping: {path}"
+            assert "name" in parsed, f"Missing top-level name in {path}"
+
+
+def test_all_external_uses_are_sha_pinned() -> None:
+    for path in _iter_yaml_files():
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+            stripped = line.lstrip()
+            if stripped.startswith("#"):
+                continue
+            match = EXTERNAL_USES_RE.match(line)
+            if not match:
+                continue
+            target = match.group(1)
+            if target.startswith("./"):
+                continue
+            assert SHA_PIN_RE.match(target), (
+                f"External action is not pinned to a 40-char SHA in {path}:{lineno}: {target}"
+            )
+
+
+def test_every_checkout_sets_persist_credentials_false() -> None:
+    for path in _iter_yaml_files():
+        text = path.read_text(encoding="utf-8")
+        parsed = _load_yaml_if_available(path)
+        if parsed is not None:
+            for step in _iter_steps_from_parsed(parsed):
+                uses = str(step.get("uses") or "")
+                if uses.startswith("actions/checkout@"):
+                    with_cfg = step.get("with") or {}
+                    assert isinstance(with_cfg, dict)
+                    assert with_cfg.get("persist-credentials") is False, (
+                        f"actions/checkout missing persist-credentials: false in {path}"
+                    )
+        else:
+            for lineno, block in _extract_checkout_blocks_fallback(text):
+                assert re.search(r"persist-credentials\s*:\s*false", block), (
+                    f"actions/checkout at {path}:{lineno} missing persist-credentials: false"
+                )
+
+
+def test_composite_actions_contain_no_vars_or_secrets_contexts() -> None:
+    action_files = sorted(ACTIONS_DIR.rglob("action.yml")) + sorted(ACTIONS_DIR.rglob("action.yaml"))
+    assert action_files, "Expected at least one composite action under .github/actions/"
+
+    for path in action_files:
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+            assert COMPOSITE_VARS_SECRETS_RE.search(line) is None, (
+                f"Forbidden vars/secrets expression in composite action {path}:{lineno}: {line}"
+            )
+
+
+def test_pr_workflows_enforce_same_repo_fork_gate_and_trusted_control_plane() -> None:
+    for wf_name in ("pr-auto-review.yml", "address-feedback.yml", "ci-review-gate.yml"):
+        text = (WORKFLOWS_DIR / wf_name).read_text(encoding="utf-8")
+        assert "path: _control_plane" in text, f"{wf_name} must checkout trusted _control_plane"
+        assert "path: _pr_worktree" in text, f"{wf_name} must isolate PR checkout in _pr_worktree"
+        assert "uses: ./_control_plane/.github/actions/run-agent" in text, (
+            f"{wf_name} must invoke run-agent from _control_plane"
+        )
+        assert "preflight-pr" in text, f"{wf_name} must run rf-ci preflight-pr"
+
+    for wf_name in ("pr-auto-review.yml", "address-feedback.yml", "pr-approved.yml"):
+        text = (WORKFLOWS_DIR / wf_name).read_text(encoding="utf-8")
+        assert "github.event.pull_request.head.repo.full_name == github.repository" in text, (
+            f"{wf_name} missing same-repo fork-PR gate in job if:"
+        )
+
+    w5_text = (WORKFLOWS_DIR / "ci-review-gate.yml").read_text(encoding="utf-8")
+    assert "github.event.workflow_run.head_repository.full_name == github.repository" in w5_text
+
+    w3_text = (WORKFLOWS_DIR / "address-feedback.yml").read_text(encoding="utf-8")
+    assert "cancel-in-progress: false" in w3_text
+
+
+def test_opencode_ci_template_renders_to_valid_json() -> None:
+    template_path = OPENCODE_DIR / "opencode.ci.template.json"
+    rendered = render_prompt(
+        template_path.read_text(encoding="utf-8"),
+        values={"DEFAULT_AGENT": "worker"},
+        allowed_vars=("DEFAULT_AGENT",),
+        required_vars=("DEFAULT_AGENT",),
+    )
+    parsed = json.loads(rendered)
+    assert parsed["default_agent"] == "worker"
+    assert "{env:LLM_BASE_URL}" in rendered
+    assert "{env:LLM_API_KEY}" in rendered
+
+
+@pytest.mark.parametrize("filename", sorted(EXPECTED_PROMPTS.keys()))
+def test_prompts_render_cleanly_and_preserve_shell_and_graphql_vars(filename: str) -> None:
+    allowed, required = EXPECTED_PROMPTS[filename]
+    template_text = (PROMPTS_DIR / filename).read_text(encoding="utf-8")
+    assert "rf-ci hitl-ask" in template_text or filename == "w2-review.md"
+    assert "ask_human.py" not in template_text
+
+    sample_values = {
+        "ISSUE_NUMBER": "42",
+        "PR_NUMBER": "108",
+        "BRANCH": "agent/issue-42",
+        "HEAD_SHA": "abcdef0123456789abcdef0123456789abcdef01",
+        "REPO": "org/example-repo",
+        "REVIEWER": "rf-ci-reviewer[bot]",
+        "REVIEW_ID": "99001",
+        "REVIEW_BODY": "Please check $shell_var and $graphql_var and ${UNRELATED_VAR}.",
+        "REVIEWER_LOGIN": "rf-ci-reviewer[bot]",
+        "WORKER_LOGIN": "rf-ci-worker[bot]",
+        "RUN_URL": "https://github.com/org/example-repo/actions/runs/12345",
+        "CI_DETAILS": "Unit Tests=failure\nLint=success",
+    }
+
+    # Append synthetic shell/GraphQL tokens to confirm single-pass preservation.
+    augmented = template_text + "\nPreserve $shell_var, $owner, and ${UNRELATED_TOKEN}.\n"
+    rendered = render_prompt(
+        augmented,
+        values=sample_values,
+        allowed_vars=allowed,
+        required_vars=required,
+    )
+
+    for var in allowed:
+        assert f"${{{var}}}" not in rendered, f"Unexpanded allowed placeholder ${{{var}}} in {filename}"
+    assert "$shell_var" in rendered
+    assert "$owner" in rendered
+    assert "${UNRELATED_TOKEN}" in rendered
+
+    # Missing a required var must fail closed.
+    missing_values = dict(sample_values)
+    missing_values.pop(required[0])
+    with pytest.raises(PromptRenderError):
+        render_prompt(
+            template_text,
+            values=missing_values,
+            allowed_vars=allowed,
+            required_vars=required,
+        )
+
+
+def test_public_oss_hygiene_in_github_opencode_and_gitleaks() -> None:
+    scan_paths: list[Path] = []
+    for directory in (GITHUB_DIR, OPENCODE_DIR):
+        scan_paths.extend(p for p in directory.rglob("*") if p.is_file())
+    scan_paths.append(REPO_ROOT / ".gitleaks.toml")
+
+    for path in sorted(scan_paths):
+        rel = path.relative_to(REPO_ROOT)
+        text = path.read_text(encoding="utf-8")
+
+        assert HOME_PATH_RE.search(text) is None, f"Hardcoded workstation home path in {rel}"
+        assert SECRET_TOKEN_RE.search(text) is None, f"Potential secret token literal in {rel}"
+
+        for match in RFC1918_IP_RE.finditer(text):
+            ip = match.group(0)
+            after = text[match.end() : match.end() + 3]
+            if ip in DOCUMENTED_CIDR_BASES and after.startswith("/"):
+                continue
+            pytest.fail(f"Hardcoded RFC1918 private IP {ip!r} found in {rel}")
+
+
+def test_workflow_hardening_invariants() -> None:
+    # W1 must use authenticated gh api for branch existence, never unauthenticated git ls-remote.
+    w1_text = (WORKFLOWS_DIR / "issue-to-pr.yml").read_text(encoding="utf-8")
+    assert "git ls-remote" not in w1_text
+    assert 'gh api "repos/${GH_REPO}/git/ref/heads/${TARGET_BRANCH}"' in w1_text
+
+    # W2 must escalate when preflight detects workflow-changes.
+    w2_text = (WORKFLOWS_DIR / "pr-auto-review.yml").read_text(encoding="utf-8")
+    assert "steps.preflight.outputs.escalate == 'true'" in w2_text
+
+    # W4 must dismiss stale approvals using REVIEWER_TOKEN before/alongside label cleanup.
+    w4_text = (WORKFLOWS_DIR / "pr-approved.yml").read_text(encoding="utf-8")
+    assert "Stale bot approval auto-dismissed" in w4_text
+    assert 'GH_TOKEN="$REVIEWER_TOKEN" gh api' in w4_text
+
+    # Every workflow step calling rf-ci hitl-notify or watchdog-scan must pass RF_CI_HITL_BACKEND,
+    # and no gh pr/issue comment --body "..." may embed literal \n escapes.
+    for wf_path in sorted(WORKFLOWS_DIR.glob("*.yml")):
+        text = wf_path.read_text(encoding="utf-8")
+        assert LITERAL_BACKSLASH_N_IN_BODY_RE.search(text) is None, (
+            f"Literal \\n inside double-quoted gh comment --body in {wf_path.name}"
+        )
+        parsed = _load_yaml_if_available(wf_path)
+        if parsed is not None:
+            for step in _iter_steps_from_parsed(parsed):
+                run_cmd = str(step.get("run") or "")
+                if "hitl-notify" in run_cmd or "watchdog-scan" in run_cmd:
+                    step_env = step.get("env") or {}
+                    assert isinstance(step_env, dict)
+                    assert "RF_CI_HITL_BACKEND" in step_env, (
+                        f"Step {step.get('name')!r} in {wf_path.name} missing RF_CI_HITL_BACKEND env"
+                    )

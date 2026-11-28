@@ -1,0 +1,51 @@
+# Dogfooding configuration for recursion-foundry-ci.
+
+[repo]
+default_branch = "main"
+branch_prefix = "agent/issue-"
+allow_fork_prs = false
+
+[bots]
+worker_login = "rf-ci-worker[bot]"
+reviewer_login = "rf-ci-reviewer[bot]"
+commit_author_name = "rf-ci-worker[bot]"
+commit_author_email = "rf-ci-worker[bot]@users.noreply.github.com"
+
+[labels]
+ready_for_work = "Ready for work"
+ai_pr = "ai-pr"
+review_requested = "ai-review-requested"
+review_pending = "ai-review-pending"
+approved = "ai-approved"
+needs_human = "needs-human"
+workflow_changes = "workflow-changes"
+container_labels = ["epic", "initiative"]
+
+[checks]
+required = ["Guardrails", "Secret Scan"]
+green_conclusions = ["success", "neutral", "skipped"]
+poll_interval_seconds = 15
+poll_timeout_seconds = 1800
+
+[limits]
+review_no_verdict_retries = 2
+ci_fix_retries = 2
+review_round_limit = 7
+watchdog_grace_minutes = 180
+watchdog_max_prs = 25
+
+[security]
+protected_paths = [
+  "^.github/",
+  "^.opencode/",
+  "^.agentic-ci.toml$",
+]
+
+[agent]
+runtime = "opencode"
+model = ""
+timeout_minutes = 120
+
+[hitl]
+backend = "github_comment"
+question_timeout_seconds = 5400

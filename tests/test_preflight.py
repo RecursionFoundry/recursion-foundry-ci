@@ -1,0 +1,153 @@
+"""Tests for HTML comment markers and preflight TOCTOU / fork-PR / workflow-changes guards."""
+
+from __future__ import annotations
+
+import pytest
+
+from recursion_foundry_ci.config import Config, RepoConfig
+from recursion_foundry_ci.github import GitHubAPIError
+from recursion_foundry_ci.markers import (
+    MARKER_DEFERRED_WORKFLOWS,
+    MARKER_WATCHDOG_FLAGGED,
+    count_marker,
+    extract_post_marker_section,
+    has_marker_from_author,
+    latest_marker_timestamp,
+)
+from recursion_foundry_ci.preflight import (
+    check_issue_preflight,
+    check_pr_preflight,
+    extract_linked_issue_number,
+)
+from tests.conftest import FakeGitHubClient
+
+
+def test_marker_utilities() -> None:
+    comments = [
+        {
+            "user": {"login": "random-user"},
+            "body": f"{MARKER_DEFERRED_WORKFLOWS}\nSpoofed",
+            "created_at": "2026-10-01T10:00:00Z",
+        },
+        {
+            "user": {"login": "ci-worker[bot]"},
+            "body": f"Intro\n{MARKER_DEFERRED_WORKFLOWS}\n### Deferred\n- Add CI step\n",
+            "created_at": "2026-10-01T11:00:00Z",
+        },
+        {
+            "user": {"login": "bot"},
+            "body": f"{MARKER_WATCHDOG_FLAGGED}\nFirst",
+            "created_at": "2026-10-02T01:00:00Z",
+        },
+        {
+            "user": {"login": "bot"},
+            "body": f"{MARKER_WATCHDOG_FLAGGED}\nSecond",
+            "created_at": "2026-10-03T01:00:00Z",
+        },
+    ]
+    assert count_marker(comments, MARKER_DEFERRED_WORKFLOWS) == 2
+    assert count_marker(comments, MARKER_DEFERRED_WORKFLOWS, author_login="ci-worker[bot]") == 1
+    assert has_marker_from_author(comments, MARKER_DEFERRED_WORKFLOWS, "ci-worker[bot]") is True
+    assert has_marker_from_author(comments, MARKER_DEFERRED_WORKFLOWS, "other[bot]") is False
+    assert latest_marker_timestamp(comments, MARKER_WATCHDOG_FLAGGED) == "2026-10-03T01:00:00Z"
+    assert (
+        extract_post_marker_section(comments[1]["body"], MARKER_DEFERRED_WORKFLOWS)
+        == "### Deferred\n- Add CI step"
+    )
+
+
+def test_issue_preflight_blocks_containers_and_workflow_changes_and_fails_closed(
+    fake_client: FakeGitHubClient,
+    sample_config: Config,
+) -> None:
+    fake_client.issues[10] = {"number": 10, "labels": [{"name": "Ready for work"}, {"name": "epic"}]}
+    res_epic = check_issue_preflight(fake_client, "org/repo", 10, sample_config)
+    assert res_epic.proceed is False
+    assert res_epic.needs_container_guidance is True
+    assert res_epic.matched_container_labels == ("epic",)
+
+    fake_client.issues[11] = {"number": 11, "labels": [{"name": "workflow-changes"}]}
+    res_wf = check_issue_preflight(fake_client, "org/repo", 11, sample_config)
+    assert res_wf.proceed is False
+    assert res_wf.needs_container_guidance is False
+    assert "workflow_changes" in res_wf.reason
+
+    fake_client.issues[12] = {"number": 12, "labels": [{"name": "Ready for work"}]}
+    res_ok = check_issue_preflight(fake_client, "org/repo", 12, sample_config)
+    assert res_ok.proceed is True
+
+    # Fail closed on API error (TOCTOU guard must never proceed on stale state)
+    fake_client.issue_errors[13] = GitHubAPIError("timeout")
+    with pytest.raises(GitHubAPIError):
+        check_issue_preflight(fake_client, "org/repo", 13, sample_config)
+
+
+def test_pr_preflight_fork_gate_and_linked_issue_workflow_changes(
+    fake_client: FakeGitHubClient,
+    sample_config: Config,
+) -> None:
+    assert extract_linked_issue_number("agent/issue-42", "agent/issue-") == 42
+    assert extract_linked_issue_number("feature/other-42", "agent/issue-") is None
+
+    # Fork PR rejected by default
+    fake_client.prs[1] = {
+        "number": 1,
+        "labels": [{"name": "ai-pr"}],
+        "head": {"ref": "agent/issue-42", "sha": "aaa", "repo": {"full_name": "attacker/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+    }
+    res_fork = check_pr_preflight(fake_client, "org/repo", 1, sample_config)
+    assert res_fork.proceed is False
+    assert res_fork.is_fork is True
+    assert res_fork.reason == "fork_pr_disallowed"
+
+    # Fork PR allowed when allow_fork_prs=True
+    allow_fork_cfg = Config(
+        repo=RepoConfig(default_branch="main", branch_prefix="agent/issue-", allow_fork_prs=True),
+        bots=sample_config.bots,
+        labels=sample_config.labels,
+        checks=sample_config.checks,
+        limits=sample_config.limits,
+        security=sample_config.security,
+        agent=sample_config.agent,
+        hitl=sample_config.hitl,
+    )
+    fake_client.issues[42] = {"number": 42, "labels": []}
+    res_fork_allowed = check_pr_preflight(fake_client, "org/repo", 1, allow_fork_cfg)
+    assert res_fork_allowed.proceed is True
+
+    # Deleted fork (head.repo is None) rejected fail-closed
+    fake_client.prs[2] = {
+        "number": 2,
+        "labels": [{"name": "ai-pr"}],
+        "head": {"ref": "agent/issue-42", "sha": "aaa", "repo": None},
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+    }
+    res_deleted_fork = check_pr_preflight(fake_client, "org/repo", 2, sample_config)
+    assert res_deleted_fork.proceed is False
+    assert res_deleted_fork.is_fork is True
+
+    # Linked issue carries `workflow-changes` -> hard block + escalate
+    fake_client.issues[99] = {"number": 99, "labels": [{"name": "workflow-changes"}]}
+    fake_client.prs[3] = {
+        "number": 3,
+        "labels": [{"name": "ai-pr"}],
+        "head": {"ref": "agent/issue-99", "sha": "bbb", "repo": {"full_name": "org/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+    }
+    res_linked = check_pr_preflight(fake_client, "org/repo", 3, sample_config)
+    assert res_linked.proceed is False
+    assert res_linked.escalate is True
+    assert res_linked.linked_issue_number == 99
+
+    # Terminal labels (`needs-human`, `ai-approved`) -> blocked without escalation
+    fake_client.prs[4] = {
+        "number": 4,
+        "labels": [{"name": "ai-pr"}, {"name": "needs-human"}],
+        "head": {"ref": "agent/issue-42", "sha": "ccc", "repo": {"full_name": "org/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+    }
+    res_nh = check_pr_preflight(fake_client, "org/repo", 4, sample_config)
+    assert res_nh.proceed is False
+    assert res_nh.blocked is True
+    assert res_nh.escalate is False

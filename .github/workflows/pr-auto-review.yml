@@ -1,0 +1,349 @@
+name: PR Auto Review (W2)
+
+on:
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+env:
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  review:
+    name: Automated PR review (W2)
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
+    timeout-minutes: 150
+    # Same-repo fork-PR gate: never execute secret-bearing agent runs on fork PRs.
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.label.name == 'ai-review-requested' &&
+      contains(github.event.pull_request.labels.*.name, 'ai-pr')
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      checks: read
+      statuses: read
+    concurrency:
+      group: pr-auto-review-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      # Trusted control-plane checkout from default branch: never execute actions,
+      # prompts, configs, or scripts from an untrusted PR head.
+      - name: Checkout trusted control plane (default branch)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: _control_plane
+          persist-credentials: false
+
+      - name: Checkout PR head into isolated worktree
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: _pr_worktree
+          persist-credentials: false
+
+      - name: Set up Python 3.11 and rf-ci from trusted control plane
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.11'
+
+      - name: Install rf-ci from trusted control plane
+        run: |
+          set -euo pipefail
+          python3 -m pip install --no-cache-dir --no-deps ./_control_plane
+
+      - name: Validate trusted config
+        id: cfg
+        run: |
+          set -euo pipefail
+          rf-ci --config _control_plane/.agentic-ci.toml --github-output "$GITHUB_OUTPUT" validate-config >/dev/null
+
+      - name: Live-API PR preflight guard (fork & terminal-label gate)
+        id: preflight
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          rf-ci --config _control_plane/.agentic-ci.toml --github-output "$GITHUB_OUTPUT" \
+            preflight-pr --repo "$GH_REPO" --pr "$PR_NUMBER" --require-ai-pr
+
+      - name: Consume trigger label
+        if: steps.preflight.outputs.proceed == 'true' || steps.preflight.outputs.escalate == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/ai-review-requested" --method DELETE 2>/dev/null || true
+
+      - name: Escalate when preflight detected workflow-changes
+        if: steps.preflight.outputs.escalate == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REASON: ${{ steps.preflight.outputs.reason }}
+          RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          HITL_WEBHOOK_URL: ${{ secrets.HITL_WEBHOOK_URL }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/ai-review-pending" --method DELETE 2>/dev/null || true
+          gh pr comment "$PR_NUMBER" \
+            --body "W2 blocked (${REASON}): this PR or its linked issue requires protected-path / workflow changes and must be reviewed manually. Marked \`needs-human\`."
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=needs-human"
+          rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
+            "W2 blocked on PR #${PR_NUMBER} (${REASON}). Human review required." \
+            --repo "$GH_REPO" --issue "$PR_NUMBER" || true
+          exit 1
+
+      - name: Wait for required CI checks
+        id: wait-ci
+        if: steps.preflight.outputs.proceed == 'true'
+        timeout-minutes: 35
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HEAD_SHA: ${{ steps.preflight.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          rf-ci --config _control_plane/.agentic-ci.toml --github-output "$GITHUB_OUTPUT" \
+            evaluate-checks --repo "$GH_REPO" --ref "$HEAD_SHA" --wait
+
+      - name: Handle non-green CI wait failure
+        if: failure() && (steps.wait-ci.outcome == 'failure' || steps.wait-ci.outcome == 'cancelled')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/ai-review-pending" --method DELETE 2>/dev/null || true
+          gh pr comment "$PR_NUMBER" \
+            --body "Required CI checks are not green, so automated review is deferred. The CI review gate (W5) will attempt remediation and re-request review once checks pass."
+
+      - name: Mark review in progress
+        if: steps.preflight.outputs.proceed == 'true' && steps.wait-ci.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=ai-review-pending"
+
+      - name: Run reviewer agent (primary)
+        id: reviewer
+        if: steps.preflight.outputs.proceed == 'true' && steps.wait-ci.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 65
+        uses: ./_control_plane/.github/actions/run-agent
+        with:
+          agent: reviewer
+          workflow-id: w2
+          prompt-file: .github/prompts/w2-review.md
+          prompt-allow-vars: PR_NUMBER,HEAD_SHA,REPO,REVIEWER_LOGIN,WORKER_LOGIN
+          prompt-require-vars: PR_NUMBER,HEAD_SHA,REPO,REVIEWER_LOGIN,WORKER_LOGIN
+          control-plane-dir: _control_plane
+          working-directory: _pr_worktree
+          runtime: ${{ vars.AGENT_RUNTIME || 'opencode' }}
+          model: ${{ vars.REVIEWER_MODEL || vars.AGENT_MODEL || '' }}
+          timeout-minutes: ${{ vars.REVIEWER_TIMEOUT_MINUTES || '60' }}
+          app-client-id: ${{ vars.REVIEWER_APP_CLIENT_ID }}
+          app-private-key: ${{ secrets.REVIEWER_APP_PRIVATE_KEY }}
+          token-repositories: ${{ github.event.repository.name }}
+          permission-contents: read
+          permission-pull-requests: write
+          permission-issues: read
+          permission-checks: read
+          setup-command: ${{ vars.REVIEWER_SETUP_COMMAND || '' }}
+          llm-base-url: ${{ vars.LLM_BASE_URL || '' }}
+          llm-api-key: ${{ secrets.LLM_API_KEY }}
+          langfuse-public-key: ${{ vars.LANGFUSE_PUBLIC_KEY || '' }}
+          langfuse-secret-key: ${{ secrets.LANGFUSE_SECRET_KEY }}
+          langfuse-base-url: ${{ vars.LANGFUSE_BASE_URL || '' }}
+          langfuse-environment: ${{ vars.LANGFUSE_ENVIRONMENT || 'w2-pr-auto-review' }}
+          otel-exporter-otlp-endpoint: ${{ vars.OTEL_EXPORTER_OTLP_ENDPOINT || '' }}
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ steps.preflight.outputs.head_sha }}
+          REPO: ${{ github.repository }}
+          REVIEWER_LOGIN: ${{ steps.cfg.outputs.reviewer_login }}
+          WORKER_LOGIN: ${{ steps.cfg.outputs.worker_login }}
+
+      - name: Evaluate Tier 1 no-verdict recovery decision
+        id: tier1
+        if: >-
+          always() && !cancelled() &&
+          steps.preflight.outputs.proceed == 'true' &&
+          steps.wait-ci.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ steps.preflight.outputs.head_sha }}
+          PRIMARY_OUTCOME: ${{ steps.reviewer.outcome }}
+        run: |
+          set -euo pipefail
+          EXIT_CODE=1
+          if [ "$PRIMARY_OUTCOME" = "success" ]; then
+            EXIT_CODE=0
+          fi
+          rf-ci --config _control_plane/.agentic-ci.toml --github-output "$GITHUB_OUTPUT" \
+            decide-no-verdict \
+            --repo "$GH_REPO" \
+            --pr "$PR_NUMBER" \
+            --head-sha "$HEAD_SHA" \
+            --primary-exit-code "$EXIT_CODE"
+
+      # Tier 1 free in-job retry when primary reviewer exited 0 without posting a verdict.
+      - name: Run reviewer agent (Tier 1 in-job retry)
+        id: reviewer-retry
+        if: >-
+          always() && !cancelled() &&
+          steps.tier1.outputs.action == 'in_job_retry'
+        continue-on-error: true
+        timeout-minutes: 65
+        uses: ./_control_plane/.github/actions/run-agent
+        with:
+          agent: reviewer
+          workflow-id: w2
+          prompt-file: .github/prompts/w2-review.md
+          prompt-allow-vars: PR_NUMBER,HEAD_SHA,REPO,REVIEWER_LOGIN,WORKER_LOGIN
+          prompt-require-vars: PR_NUMBER,HEAD_SHA,REPO,REVIEWER_LOGIN,WORKER_LOGIN
+          control-plane-dir: _control_plane
+          working-directory: _pr_worktree
+          runtime: ${{ vars.AGENT_RUNTIME || 'opencode' }}
+          model: ${{ vars.REVIEWER_MODEL || vars.AGENT_MODEL || '' }}
+          timeout-minutes: ${{ vars.REVIEWER_TIMEOUT_MINUTES || '60' }}
+          app-client-id: ${{ vars.REVIEWER_APP_CLIENT_ID }}
+          app-private-key: ${{ secrets.REVIEWER_APP_PRIVATE_KEY }}
+          token-repositories: ${{ github.event.repository.name }}
+          permission-contents: read
+          permission-pull-requests: write
+          permission-issues: read
+          permission-checks: read
+          setup-command: ${{ vars.REVIEWER_SETUP_COMMAND || '' }}
+          llm-base-url: ${{ vars.LLM_BASE_URL || '' }}
+          llm-api-key: ${{ secrets.LLM_API_KEY }}
+          langfuse-public-key: ${{ vars.LANGFUSE_PUBLIC_KEY || '' }}
+          langfuse-secret-key: ${{ secrets.LANGFUSE_SECRET_KEY }}
+          langfuse-base-url: ${{ vars.LANGFUSE_BASE_URL || '' }}
+          langfuse-environment: ${{ vars.LANGFUSE_ENVIRONMENT || 'w2-pr-auto-review' }}
+          otel-exporter-otlp-endpoint: ${{ vars.OTEL_EXPORTER_OTLP_ENDPOINT || '' }}
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ steps.preflight.outputs.head_sha }}
+          REPO: ${{ github.repository }}
+          REVIEWER_LOGIN: ${{ steps.cfg.outputs.reviewer_login }}
+          WORKER_LOGIN: ${{ steps.cfg.outputs.worker_login }}
+
+      - name: Mint scoped retry token for Tier 2 label re-trigger
+        id: retry-token
+        if: >-
+          always() && !cancelled() &&
+          steps.preflight.outputs.proceed == 'true' &&
+          steps.wait-ci.outcome == 'success' &&
+          steps.tier1.outputs.action != 'none'
+        continue-on-error: true
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ vars.WORKER_APP_CLIENT_ID }}
+          private-key: ${{ secrets.WORKER_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-issues: write
+
+      - name: Verify final verdict and execute Tier 2 recovery
+        if: >-
+          always() && !cancelled() &&
+          steps.preflight.outputs.proceed == 'true' &&
+          steps.wait-ci.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RETRY_TOKEN: ${{ steps.retry-token.outputs.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ steps.preflight.outputs.head_sha }}
+          PRIMARY_OUTCOME: ${{ steps.reviewer.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          HITL_WEBHOOK_URL: ${{ secrets.HITL_WEBHOOK_URL }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          set -euo pipefail
+          EXIT_CODE=1
+          if [ "$PRIMARY_OUTCOME" = "success" ]; then
+            EXIT_CODE=0
+          fi
+
+          CMD=(rf-ci --config _control_plane/.agentic-ci.toml decide-no-verdict
+            --repo "$GH_REPO"
+            --pr "$PR_NUMBER"
+            --head-sha "$HEAD_SHA"
+            --primary-exit-code "$EXIT_CODE"
+            --in-job-retry-attempted)
+          if [ -n "$RETRY_TOKEN" ]; then
+            CMD+=(--retry-token-available)
+          fi
+
+          DECISION_JSON="$("${CMD[@]}")"
+          ACTION="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["action"])' <<< "$DECISION_JSON")"
+          NEXT_ATTEMPT="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["next_attempt"])' <<< "$DECISION_JSON")"
+          MAX_RETRIES="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["max_retries"])' <<< "$DECISION_JSON")"
+          ALREADY_ESCALATED="$(python3 -c 'import json,sys; print(str(json.load(sys.stdin)["already_escalated"]).lower())' <<< "$DECISION_JSON")"
+          MARKER="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["marker"])' <<< "$DECISION_JSON")"
+
+          if [ "$ACTION" = "none" ]; then
+            echo "Substantive verdict confirmed for ${HEAD_SHA}."
+            exit 0
+          fi
+
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/ai-review-pending" --method DELETE 2>/dev/null || true
+
+          case "$ACTION" in
+            escalate)
+              gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=needs-human"
+              if [ "$ALREADY_ESCALATED" != "true" ]; then
+                gh pr comment "$PR_NUMBER" --body "${MARKER}
+          Automated review produced no verdict for \`${HEAD_SHA}\` after ${MAX_RETRIES} retries. Please take over review manually.
+
+          Run: ${RUN_URL}"
+                rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
+                  "PR #${PR_NUMBER}: automated review produced no verdict after ${MAX_RETRIES} retries. Human takeover required." \
+                  --repo "$GH_REPO" --issue "$PR_NUMBER" || true
+              fi
+              exit 1
+              ;;
+
+            retrigger)
+              gh pr comment "$PR_NUMBER" --body "${MARKER}
+          Automated review produced no verdict for \`${HEAD_SHA}\` (attempt ${NEXT_ATTEMPT}/${MAX_RETRIES}). Re-triggering review.
+
+          Run: ${RUN_URL}"
+              GH_TOKEN="$RETRY_TOKEN" gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" \
+                --method POST -f "labels[]=ai-review-requested"
+              exit 1
+              ;;
+
+            fail_no_token)
+              echo "::error::Retry token unavailable; failing without consuming retry budget." >&2
+              exit 1
+              ;;
+
+            *)
+              echo "::error::Unexpected no-verdict recovery action: ${ACTION}" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Clear pending label on external cancellation
+        if: cancelled()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/ai-review-pending" --method DELETE 2>/dev/null || true

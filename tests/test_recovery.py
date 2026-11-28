@@ -1,0 +1,265 @@
+"""Tests for W1 PR body, W2 two-tier no-verdict, W3 no-op round, and W5 CI remediation."""
+
+from __future__ import annotations
+
+import pytest
+
+from recursion_foundry_ci.checks import evaluate_checks
+from recursion_foundry_ci.config import Config
+from recursion_foundry_ci.markers import (
+    MARKER_DEFERRED_WORKFLOWS,
+    MARKER_REVIEW_ATTEMPT,
+    MARKER_REVIEW_ESCALATED,
+    MARKER_TEST_FIX_ATTEMPT,
+    MARKER_TEST_FIX_ESCALATED,
+)
+from recursion_foundry_ci.recovery import (
+    decide_ci_remediation_budget,
+    decide_ci_remediation_post_run,
+    decide_no_verdict_recovery,
+    decide_noop_round_recovery,
+    decide_pr_body,
+)
+
+
+def test_w1_pr_body_complete_vs_worker_crash_vs_authenticated_deferred_marker() -> None:
+    # 1. Normal success, no marker -> Closes #N
+    normal = decide_pr_body(
+        issue_number=42,
+        worker_outcome="success",
+        comments=[],
+        worker_login="ci-worker[bot]",
+    )
+    assert normal.closes_issue is True
+    assert normal.body.startswith("Closes #42.")
+
+    # 2. Spoofed marker from non-worker user must be ignored -> still Closes #N
+    spoofed = decide_pr_body(
+        issue_number=42,
+        worker_outcome="success",
+        comments=[
+            {
+                "user": {"login": "untrusted-user"},
+                "body": f"{MARKER_DEFERRED_WORKFLOWS}\nFake deferred note",
+            }
+        ],
+        worker_login="ci-worker[bot]",
+    )
+    assert spoofed.closes_issue is True
+    assert "Fake deferred note" not in spoofed.body
+
+    # 3. Authenticated deferred-workflows marker -> Part of #N + disclosure section
+    deferred = decide_pr_body(
+        issue_number=42,
+        worker_outcome="success",
+        comments=[
+            {
+                "user": {"login": "ci-worker[bot]"},
+                "body": (
+                    f"{MARKER_DEFERRED_WORKFLOWS}\n"
+                    "### Deferred (requires workflows scope)\n"
+                    "- Tracked in #99"
+                ),
+            }
+        ],
+        worker_login="ci-worker[bot]",
+    )
+    assert deferred.closes_issue is False
+    assert deferred.body.startswith("Part of #42.")
+    assert "Tracked in #99" in deferred.body
+
+    # 4. Crashed/OOM worker -> Part of #N, never auto-closes
+    crashed = decide_pr_body(
+        issue_number=42,
+        worker_outcome="failure",
+        comments=[],
+        worker_login="ci-worker[bot]",
+    )
+    assert crashed.closes_issue is False
+    assert crashed.body.startswith("Part of #42.")
+
+
+def test_w2_two_tier_no_verdict_recovery() -> None:
+    # Verdict already present -> none
+    ok = decide_no_verdict_recovery(
+        has_verdict=True,
+        primary_exit_code=0,
+        in_job_retry_attempted=False,
+        comments=[],
+        max_retries=2,
+        retry_token_available=True,
+    )
+    assert ok.action == "none"
+
+    # Tier 1: exit 0 with no verdict -> free in-job retry (does not consume budget)
+    tier1 = decide_no_verdict_recovery(
+        has_verdict=False,
+        primary_exit_code=0,
+        in_job_retry_attempted=False,
+        comments=[],
+        max_retries=2,
+        retry_token_available=False,
+    )
+    assert tier1.action == "in_job_retry"
+    assert tier1.consume_budget is False
+
+    # Tier 2 without retry token -> fail_no_token WITHOUT burning budget!
+    no_tok = decide_no_verdict_recovery(
+        has_verdict=False,
+        primary_exit_code=0,
+        in_job_retry_attempted=True,
+        comments=[],
+        max_retries=2,
+        retry_token_available=False,
+    )
+    assert no_tok.action == "fail_no_token"
+    assert no_tok.consume_budget is False
+
+    # Tier 2 with token and remaining budget -> retrigger (consumes 1 attempt)
+    retrigger = decide_no_verdict_recovery(
+        has_verdict=False,
+        primary_exit_code=1,
+        in_job_retry_attempted=False,
+        comments=[{"body": f"{MARKER_REVIEW_ATTEMPT}\nAttempt 1"}],
+        max_retries=2,
+        retry_token_available=True,
+    )
+    assert retrigger.action == "retrigger"
+    assert retrigger.next_attempt == 2
+    assert retrigger.consume_budget is True
+
+    # Budget exhausted -> escalate (tracks already_escalated for idempotency)
+    escalate = decide_no_verdict_recovery(
+        has_verdict=False,
+        primary_exit_code=1,
+        in_job_retry_attempted=True,
+        comments=[
+            {"body": f"{MARKER_REVIEW_ATTEMPT}\n1"},
+            {"body": f"{MARKER_REVIEW_ATTEMPT}\n2"},
+            {"body": f"{MARKER_REVIEW_ESCALATED}\ndone"},
+        ],
+        max_retries=2,
+        retry_token_available=True,
+    )
+    assert escalate.action == "escalate"
+    assert escalate.already_escalated is True
+
+
+def test_w3_noop_round_recovery_bot_vs_human_and_green_vs_red(sample_config: Config) -> None:
+    green_ci = evaluate_checks(
+        [
+            {"name": "Unit Tests", "status": "completed", "conclusion": "success", "started_at": "2026-10-01T00:00:00Z"},
+            {"name": "Lint", "status": "completed", "conclusion": "success", "started_at": "2026-10-01T00:00:00Z"},
+            {"name": "Secret Scan", "status": "completed", "conclusion": "success", "started_at": "2026-10-01T00:00:00Z"},
+        ],
+        sample_config.checks.required,
+    )
+    red_ci = evaluate_checks(
+        [
+            {"name": "Unit Tests", "status": "completed", "conclusion": "failure", "started_at": "2026-10-01T00:00:00Z"},
+            {"name": "Lint", "status": "completed", "conclusion": "success", "started_at": "2026-10-01T00:00:00Z"},
+            {"name": "Secret Scan", "status": "completed", "conclusion": "success", "started_at": "2026-10-01T00:00:00Z"},
+        ],
+        sample_config.checks.required,
+    )
+
+    # Human review -> never auto-reclaimed
+    human = decide_noop_round_recovery(
+        reviewer_login="human-reviewer",
+        expected_bot_reviewer=sample_config.bots.reviewer_login,
+        before_sha="sha1",
+        live_head_sha="sha1",
+        live_labels=["ai-pr"],
+        checks_evaluation=green_ci,
+        config=sample_config,
+    )
+    assert human.action == "none"
+
+    # Commits pushed -> W5 handles it
+    pushed = decide_noop_round_recovery(
+        reviewer_login=sample_config.bots.reviewer_login,
+        expected_bot_reviewer=sample_config.bots.reviewer_login,
+        before_sha="sha1",
+        live_head_sha="sha2",
+        live_labels=["ai-pr"],
+        checks_evaluation=green_ci,
+        config=sample_config,
+    )
+    assert pushed.action == "none"
+
+    # Unchanged head + bot reviewer + green CI -> reclaim
+    reclaim = decide_noop_round_recovery(
+        reviewer_login=sample_config.bots.reviewer_login,
+        expected_bot_reviewer=sample_config.bots.reviewer_login,
+        before_sha="sha1",
+        live_head_sha="sha1",
+        live_labels=["ai-pr"],
+        checks_evaluation=green_ci,
+        config=sample_config,
+    )
+    assert reclaim.action == "reclaim"
+
+    # Unchanged head + bot reviewer + red CI -> stall_escalate
+    stall = decide_noop_round_recovery(
+        reviewer_login=sample_config.bots.reviewer_login,
+        expected_bot_reviewer=sample_config.bots.reviewer_login,
+        before_sha="sha1",
+        live_head_sha="sha1",
+        live_labels=["ai-pr"],
+        checks_evaluation=red_ci,
+        config=sample_config,
+    )
+    assert stall.action == "stall_escalate"
+    assert "Unit Tests=failure" in stall.check_details
+
+    # Missing SHA -> fail closed
+    with pytest.raises(ValueError, match="fail-closed"):
+        decide_noop_round_recovery(
+            reviewer_login=sample_config.bots.reviewer_login,
+            expected_bot_reviewer=sample_config.bots.reviewer_login,
+            before_sha="",
+            live_head_sha="sha1",
+            live_labels=["ai-pr"],
+            checks_evaluation=green_ci,
+            config=sample_config,
+        )
+
+
+def test_w5_ci_remediation_budget_and_unchanged_sha_escalation(sample_config: Config) -> None:
+    d1 = decide_ci_remediation_budget([], max_retries=2)
+    assert d1.action == "run_fix"
+    assert d1.next_attempt == 1
+
+    d_cap = decide_ci_remediation_budget(
+        [
+            {"body": f"{MARKER_TEST_FIX_ATTEMPT}\n1"},
+            {"body": f"{MARKER_TEST_FIX_ATTEMPT}\n2"},
+            {"body": f"{MARKER_TEST_FIX_ESCALATED}\nprior"},
+        ],
+        max_retries=2,
+    )
+    assert d_cap.action == "escalate"
+    assert d_cap.already_escalated is True
+
+    # Post-run: unchanged SHA escalates even when worker exited 0
+    post_unchanged = decide_ci_remediation_post_run(
+        worker_outcome="success",
+        before_sha="sha1",
+        after_sha="sha1",
+        live_labels=["ai-pr"],
+        comments=[],
+        config=sample_config,
+    )
+    assert post_unchanged.action == "escalate"
+    assert post_unchanged.reason == "unchanged_head_sha"
+
+    # Post-run: pushed new commit -> no escalation
+    post_progress = decide_ci_remediation_post_run(
+        worker_outcome="success",
+        before_sha="sha1",
+        after_sha="sha2",
+        live_labels=["ai-pr"],
+        comments=[],
+        config=sample_config,
+    )
+    assert post_progress.action == "none"

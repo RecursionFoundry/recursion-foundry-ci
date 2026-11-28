@@ -1,0 +1,67 @@
+"""Tests for declarative `.agentic-ci.toml` config loading and validation."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from recursion_foundry_ci.config import Config, ConfigError, load_config, parse_config
+
+
+def test_load_repo_example_and_dogfood_configs() -> None:
+    root = Path(__file__).resolve().parent.parent
+    example = load_config(root / ".agentic-ci.example.toml")
+    dogfood = load_config(root / ".agentic-ci.toml")
+
+    assert example.repo.default_branch == "main"
+    assert example.repo.branch_prefix == "agent/issue-"
+    assert example.repo.allow_fork_prs is False
+    assert example.limits.review_round_limit == 7
+    assert example.hitl.backend == "github_comment"
+    assert example.security.protected_paths == (
+        "^.github/",
+        "^.opencode/",
+        "^.agentic-ci.toml$",
+    )
+    assert dogfood.checks.required == ("Guardrails", "Secret Scan")
+    assert dogfood.to_dict()["repo"]["default_branch"] == "main"
+
+
+def test_parse_empty_config_uses_defaults() -> None:
+    cfg = parse_config({})
+    assert cfg == Config()
+
+
+def test_missing_file_raises_config_error(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError, match="not found"):
+        load_config(tmp_path / "missing.toml")
+
+
+def test_invalid_toml_syntax_raises_config_error(tmp_path: Path) -> None:
+    bad = tmp_path / "bad.toml"
+    bad.write_text("[repo\ndefault_branch = 'main'\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="Invalid TOML"):
+        load_config(bad)
+
+
+def test_unknown_section_and_key_rejected() -> None:
+    with pytest.raises(ConfigError, match="Unknown top-level section"):
+        parse_config({"bogus": {}})
+    with pytest.raises(ConfigError, match="Unknown key"):
+        parse_config({"repo": {"nonexistent": "x"}})
+
+
+def test_type_and_range_validation() -> None:
+    with pytest.raises(ConfigError, match="must be a boolean"):
+        parse_config({"repo": {"allow_fork_prs": "yes"}})
+    with pytest.raises(ConfigError, match="must be an integer"):
+        parse_config({"limits": {"review_round_limit": True}})
+    with pytest.raises(ConfigError, match=">= 1"):
+        parse_config({"limits": {"review_round_limit": 0}})
+    with pytest.raises(ConfigError, match="must be one of"):
+        parse_config({"hitl": {"backend": "carrier_pigeon"}})
+    with pytest.raises(ConfigError, match="Invalid regex"):
+        parse_config({"security": {"protected_paths": ["[unclosed"]}})
+    with pytest.raises(ConfigError, match="must not be empty"):
+        parse_config({"checks": {"green_conclusions": []}})

@@ -1,0 +1,199 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  guardrails:
+    name: Guardrails
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.11'
+
+      - name: Install package and dev dependencies
+        run: |
+          set -euo pipefail
+          python3 -m pip install --no-cache-dir --editable '.[dev]'
+
+      - name: Validate .agentic-ci.toml config
+        run: |
+          set -euo pipefail
+          rf-ci --config .agentic-ci.toml validate-config
+          rf-ci --config .agentic-ci.example.toml validate-config
+
+      - name: Run unit tests
+        run: |
+          set -euo pipefail
+          python3 -m pytest -v
+
+      - name: Lint Python with ruff
+        run: |
+          set -euo pipefail
+          ruff check src tests
+
+      # vars and secrets contexts are structurally unavailable inside composite
+      # actions; a single reference fails at manifest-load time for all callers.
+      - name: Forbid vars/secrets contexts in composite actions
+        run: |
+          set -euo pipefail
+
+          set +e
+          VIOLATIONS=$(grep -rnP --include='action.yml' --include='action.yaml' \
+            '\$\{\{(?:(?!}}).)*\b(vars|secrets)(\.|\[)' .github/actions/ 2>/tmp/vars-secrets-grep.err)
+          GREP_EXIT=$?
+          set -e
+
+          if [ "$GREP_EXIT" -ge 2 ]; then
+            echo "::error::composite-action guard grep failed (exit ${GREP_EXIT})"
+            cat /tmp/vars-secrets-grep.err >&2
+            exit 1
+          fi
+
+          if [ -n "$VIOLATIONS" ]; then
+            while IFS= read -r hit; do
+              file="${hit%%:*}"
+              line="$(printf '%s' "${hit#*:}" | cut -d: -f1)"
+              echo "::error file=${file},line=${line}::vars/secrets contexts are not available inside composite actions — pass values via action inputs"
+            done <<< "$VIOLATIONS"
+            exit 1
+          fi
+
+          echo "No vars/secrets context usage found under .github/actions/."
+
+      - name: Lint workflows with actionlint and shellcheck
+        run: |
+          set -euo pipefail
+
+          ACTIONLINT_VERSION=1.7.9
+          SHELLCHECK_VERSION=0.10.0
+
+          case "$(uname -m)" in
+            x86_64)
+              ACTIONLINT_ARCH=amd64
+              SHELLCHECK_ARCH=x86_64
+              ACTIONLINT_SHA256=233b280d05e100837f4af1433c7b40a5dcb306e3aa68fb4f17f8a7f45a7df7b4
+              SHELLCHECK_SHA256=6c881ab0698e4e6ea235245f22832860544f17ba386442fe7e9d629f8cbedf87
+              ;;
+            aarch64|arm64)
+              ACTIONLINT_ARCH=arm64
+              SHELLCHECK_ARCH=aarch64
+              ACTIONLINT_SHA256=6b82a3b8c808bf1bcd39a95aced22fc1a026eef08ede410f81e274af8deadbbc
+              SHELLCHECK_SHA256=324a7e89de8fa2aed0d0c28f3dab59cf84c6d74264022c00c22af665ed1a09bb
+              ;;
+            *)
+              echo "Unsupported architecture: $(uname -m)" >&2
+              exit 1
+              ;;
+          esac
+
+          TOOLS=/tmp/guardrails-tools
+          mkdir -p "$TOOLS"
+
+          ACTIONLINT_TARBALL="actionlint_${ACTIONLINT_VERSION}_linux_${ACTIONLINT_ARCH}.tar.gz"
+          curl -fsSL -o "/tmp/${ACTIONLINT_TARBALL}" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${ACTIONLINT_TARBALL}"
+          echo "${ACTIONLINT_SHA256}  /tmp/${ACTIONLINT_TARBALL}" | sha256sum -c -
+          tar -xzf "/tmp/${ACTIONLINT_TARBALL}" -C "$TOOLS"
+
+          SHELLCHECK_TARBALL="shellcheck-v${SHELLCHECK_VERSION}.linux.${SHELLCHECK_ARCH}.tar.xz"
+          curl -fsSL -o "/tmp/${SHELLCHECK_TARBALL}" \
+            "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/${SHELLCHECK_TARBALL}"
+          echo "${SHELLCHECK_SHA256}  /tmp/${SHELLCHECK_TARBALL}" | sha256sum -c -
+          tar -xJf "/tmp/${SHELLCHECK_TARBALL}" -C "$TOOLS" --strip-components=1
+
+          export PATH="${TOOLS}:${PATH}"
+          actionlint --version
+          shellcheck --version | sed -n '2p'
+          actionlint
+
+      - name: Security audit workflows with zizmor
+        run: |
+          set -euo pipefail
+
+          ZIZMOR_VERSION=1.33.1
+
+          case "$(uname -m)" in
+            x86_64)
+              ZIZMOR_TARGET=x86_64-unknown-linux-gnu
+              ZIZMOR_SHA256=3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43
+              ;;
+            aarch64|arm64)
+              ZIZMOR_TARGET=aarch64-unknown-linux-gnu
+              ZIZMOR_SHA256=aa487c792a7cbbe86e4f8dccd3b66de33b3b51813c090aaa0842d7ea08a3fc35
+              ;;
+            *)
+              echo "Unsupported architecture: $(uname -m)" >&2
+              exit 1
+              ;;
+          esac
+
+          TOOLS=/tmp/zizmor-tools
+          mkdir -p "$TOOLS"
+
+          ZIZMOR_TARBALL="zizmor-${ZIZMOR_TARGET}.tar.gz"
+          curl -fsSL -o "/tmp/${ZIZMOR_TARBALL}" \
+            "https://github.com/zizmorcore/zizmor/releases/download/v${ZIZMOR_VERSION}/${ZIZMOR_TARBALL}"
+          echo "${ZIZMOR_SHA256}  /tmp/${ZIZMOR_TARBALL}" | sha256sum -c -
+          tar -xzf "/tmp/${ZIZMOR_TARBALL}" -C "$TOOLS"
+
+          export PATH="${TOOLS}:${PATH}"
+          zizmor --version
+          zizmor --offline --min-severity medium .github/workflows .github/actions
+
+  secret-scan:
+    name: Secret Scan
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Scan full git history with gitleaks
+        run: |
+          set -euo pipefail
+
+          GITLEAKS_VERSION=8.30.1
+
+          case "$(uname -m)" in
+            x86_64)
+              GITLEAKS_ARCH=x64
+              GITLEAKS_SHA256=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+              ;;
+            aarch64|arm64)
+              GITLEAKS_ARCH=arm64
+              GITLEAKS_SHA256=e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080
+              ;;
+            *)
+              echo "Unsupported architecture: $(uname -m)" >&2
+              exit 1
+              ;;
+          esac
+
+          TOOLS=/tmp/secret-scan-tools
+          mkdir -p "$TOOLS"
+
+          GITLEAKS_TARBALL="gitleaks_${GITLEAKS_VERSION}_linux_${GITLEAKS_ARCH}.tar.gz"
+          curl -fsSL -o "/tmp/${GITLEAKS_TARBALL}" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${GITLEAKS_TARBALL}"
+          echo "${GITLEAKS_SHA256}  /tmp/${GITLEAKS_TARBALL}" | sha256sum -c -
+          tar -xzf "/tmp/${GITLEAKS_TARBALL}" -C "$TOOLS"
+
+          export PATH="${TOOLS}:${PATH}"
+          gitleaks version
+          gitleaks detect -v --redact --config .gitleaks.toml --source .

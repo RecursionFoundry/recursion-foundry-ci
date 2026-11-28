@@ -1,0 +1,336 @@
+name: Address Feedback (W3)
+
+on:
+  pull_request_review:
+    types: [submitted]
+
+permissions:
+  contents: read
+
+env:
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  address-feedback:
+    name: Address review feedback (W3)
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
+    timeout-minutes: 180
+    # Same-repo fork-PR gate: never execute secret-bearing worker runs on fork PRs.
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.review.state == 'changes_requested' &&
+      contains(github.event.pull_request.labels.*.name, 'ai-pr') &&
+      !contains(github.event.pull_request.labels.*.name, 'needs-human') &&
+      !contains(github.event.pull_request.labels.*.name, 'ai-approved')
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      checks: read
+      statuses: read
+    concurrency:
+      group: address-feedback-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    steps:
+      # Trusted control-plane checkout from default branch: never execute actions,
+      # prompts, configs, or scripts from an untrusted PR head.
+      - name: Checkout trusted control plane (default branch)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: _control_plane
+          persist-credentials: false
+
+      - name: Checkout PR branch into isolated worktree
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.ref }}
+          path: _pr_worktree
+          persist-credentials: false
+
+      - name: Set up Python 3.11 and rf-ci from trusted control plane
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.11'
+
+      - name: Install rf-ci from trusted control plane
+        run: |
+          set -euo pipefail
+          python3 -m pip install --no-cache-dir --no-deps ./_control_plane
+
+      - name: Validate trusted config
+        id: cfg
+        run: |
+          set -euo pipefail
+          rf-ci --config _control_plane/.agentic-ci.toml --github-output "$GITHUB_OUTPUT" validate-config >/dev/null
+
+      - name: Live-API PR preflight guard (fork, terminal labels, workflow-changes)
+        id: preflight
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          rf-ci --config _control_plane/.agentic-ci.toml --github-output "$GITHUB_OUTPUT" \
+            preflight-pr --repo "$GH_REPO" --pr "$PR_NUMBER" --require-ai-pr
+
+      - name: Clear pending review state
+        if: steps.preflight.outputs.proceed == 'true' || steps.preflight.outputs.escalate == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/ai-review-pending" --method DELETE 2>/dev/null || true
+
+      - name: Escalate when preflight detected workflow-changes
+        if: steps.preflight.outputs.escalate == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REASON: ${{ steps.preflight.outputs.reason }}
+          RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          HITL_WEBHOOK_URL: ${{ secrets.HITL_WEBHOOK_URL }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          set -euo pipefail
+          gh pr comment "$PR_NUMBER" \
+            --body "W3 blocked (${REASON}): this PR or its linked issue requires protected-path / workflow changes and must be completed manually. Marked \`needs-human\`."
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=needs-human"
+          rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
+            "W3 blocked on PR #${PR_NUMBER} (${REASON}). Human implementation required." \
+            --repo "$GH_REPO" --issue "$PR_NUMBER" || true
+          exit 1
+
+      - name: Inspect review-round state
+        id: review-state
+        if: steps.preflight.outputs.proceed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          rf-ci --config _control_plane/.agentic-ci.toml --github-output "$GITHUB_OUTPUT" \
+            review-state --repo "$GH_REPO" --pr "$PR_NUMBER"
+
+      - name: Escalate if bot review round limit reached
+        if: >-
+          steps.preflight.outputs.proceed == 'true' &&
+          steps.review-state.outputs.round_limit_reached == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          ROUNDS: ${{ steps.review-state.outputs.bot_changes_requested_rounds }}
+          RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          HITL_WEBHOOK_URL: ${{ secrets.HITL_WEBHOOK_URL }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=needs-human"
+          gh pr comment "$PR_NUMBER" \
+            --body "The automated review loop reached its round limit (${ROUNDS} bot changes-requested rounds). Human review required."
+          rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
+            "PR #${PR_NUMBER} escalated after ${ROUNDS} bot review rounds. Human review required." \
+            --repo "$GH_REPO" --issue "$PR_NUMBER" || true
+
+      - name: Capture head SHA before worker run
+        id: head-before
+        if: >-
+          steps.preflight.outputs.proceed == 'true' &&
+          steps.review-state.outputs.round_limit_reached != 'true'
+        run: |
+          set -euo pipefail
+          echo "head_sha=$(git -C _pr_worktree rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Run worker agent to address feedback
+        id: worker
+        if: >-
+          steps.preflight.outputs.proceed == 'true' &&
+          steps.review-state.outputs.round_limit_reached != 'true'
+        timeout-minutes: 150
+        uses: ./_control_plane/.github/actions/run-agent
+        with:
+          agent: worker
+          workflow-id: w3
+          prompt-file: .github/prompts/w3-address-feedback.md
+          prompt-allow-vars: PR_NUMBER,BRANCH,REPO,REVIEWER,REVIEW_ID,REVIEW_BODY,REVIEWER_LOGIN,WORKER_LOGIN
+          prompt-require-vars: PR_NUMBER,BRANCH,REPO,REVIEWER,REVIEW_ID,REVIEWER_LOGIN,WORKER_LOGIN
+          control-plane-dir: _control_plane
+          working-directory: _pr_worktree
+          runtime: ${{ vars.AGENT_RUNTIME || 'opencode' }}
+          model: ${{ vars.AGENT_MODEL || '' }}
+          timeout-minutes: ${{ vars.WORKER_TIMEOUT_MINUTES || '120' }}
+          app-client-id: ${{ vars.WORKER_APP_CLIENT_ID }}
+          app-private-key: ${{ secrets.WORKER_APP_PRIVATE_KEY }}
+          token-repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+          permission-checks: read
+          setup-command: ${{ vars.WORKER_SETUP_COMMAND || '' }}
+          llm-base-url: ${{ vars.LLM_BASE_URL || '' }}
+          llm-api-key: ${{ secrets.LLM_API_KEY }}
+          langfuse-public-key: ${{ vars.LANGFUSE_PUBLIC_KEY || '' }}
+          langfuse-secret-key: ${{ secrets.LANGFUSE_SECRET_KEY }}
+          langfuse-base-url: ${{ vars.LANGFUSE_BASE_URL || '' }}
+          langfuse-environment: ${{ vars.LANGFUSE_ENVIRONMENT || 'w3-address-feedback' }}
+          otel-exporter-otlp-endpoint: ${{ vars.OTEL_EXPORTER_OTLP_ENDPOINT || '' }}
+          hitl-backend: ${{ vars.HITL_BACKEND || '' }}
+          telegram-bot-token: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          telegram-chat-id: ${{ secrets.TELEGRAM_CHAT_ID }}
+          hitl-webhook-url: ${{ secrets.HITL_WEBHOOK_URL }}
+          pr-url: ${{ github.event.pull_request.html_url }}
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+          REPO: ${{ github.repository }}
+          REVIEWER: ${{ github.event.review.user.login }}
+          REVIEW_ID: ${{ github.event.review.id }}
+          REVIEW_BODY: ${{ github.event.review.body }}
+          REVIEWER_LOGIN: ${{ steps.cfg.outputs.reviewer_login }}
+          WORKER_LOGIN: ${{ steps.cfg.outputs.worker_login }}
+
+      - name: Safety net — scan live PR files for protected-path violations
+        id: safety-net
+        if: >-
+          !cancelled() &&
+          steps.preflight.outputs.proceed == 'true' &&
+          steps.review-state.outputs.round_limit_reached != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          HITL_WEBHOOK_URL: ${{ secrets.HITL_WEBHOOK_URL }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          set -euo pipefail
+          set +e
+          SCAN_OUT="$(rf-ci --config _control_plane/.agentic-ci.toml scan-protected-paths \
+            --repo "$GH_REPO" --pr "$PR_NUMBER")"
+          SCAN_EXIT=$?
+          set -e
+
+          if [ "$SCAN_EXIT" -eq 2 ]; then
+            VIOLATIONS="$(python3 -c 'import json,sys; print("\n".join(json.load(sys.stdin)["violations"]))' <<< "$SCAN_OUT")"
+            gh pr comment "$PR_NUMBER" --body-file - <<EOF
+          Protected-path changes were detected on PR #${PR_NUMBER}:
+          \`\`\`
+          ${VIOLATIONS}
+          \`\`\`
+          Run aborted and marked \`needs-human\`.
+          EOF
+            gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=needs-human"
+            gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/ai-review-pending" --method DELETE 2>/dev/null || true
+            rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
+              "W3 blocked on PR #${PR_NUMBER}: protected-path diff detected. Human attention required." \
+              --repo "$GH_REPO" --issue "$PR_NUMBER" || true
+            exit 1
+          elif [ "$SCAN_EXIT" -ne 0 ]; then
+            echo "::error::Protected-path scan failed unexpectedly (exit ${SCAN_EXIT}) — failing closed." >&2
+            exit 1
+          fi
+
+      - name: Decide no-op bot review round recovery
+        id: noop
+        if: >-
+          !cancelled() &&
+          steps.preflight.outputs.proceed == 'true' &&
+          steps.review-state.outputs.round_limit_reached != 'true' &&
+          steps.worker.outcome == 'success' &&
+          steps.safety-net.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BEFORE_SHA: ${{ steps.head-before.outputs.head_sha }}
+          REVIEWER: ${{ github.event.review.user.login }}
+        run: |
+          set -euo pipefail
+          rf-ci --config _control_plane/.agentic-ci.toml --github-output "$GITHUB_OUTPUT" \
+            decide-noop-round \
+            --repo "$GH_REPO" \
+            --pr "$PR_NUMBER" \
+            --before-sha "$BEFORE_SHA" \
+            --reviewer "$REVIEWER"
+
+      - name: Mint scoped token for no-op round re-review trigger
+        id: recovery-token
+        if: steps.noop.outputs.reclaim == 'true'
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ vars.WORKER_APP_CLIENT_ID }}
+          private-key: ${{ secrets.WORKER_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-issues: write
+
+      - name: Re-request review for bookkeeping-only bot round
+        if: steps.noop.outputs.reclaim == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RECOVERY_TOKEN: ${{ steps.recovery-token.outputs.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ steps.noop.outputs.head_sha }}
+          MARKER: ${{ steps.noop.outputs.marker }}
+        run: |
+          set -euo pipefail
+          gh pr comment "$PR_NUMBER" --body "${MARKER}
+          This bot review round completed without pushing new commits. Required checks are green at \`${HEAD_SHA}\`; re-requesting automated review."
+          GH_TOKEN="$RECOVERY_TOKEN" gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" \
+            --method POST -f "labels[]=ai-review-requested"
+
+      - name: Escalate no-op bot round stalled on non-green checks
+        if: steps.noop.outputs.stall == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          CHECK_DETAILS: ${{ steps.noop.outputs.check_details }}
+          MARKER: ${{ steps.noop.outputs.marker }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          HITL_WEBHOOK_URL: ${{ secrets.HITL_WEBHOOK_URL }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          set -euo pipefail
+          gh pr comment "$PR_NUMBER" --body "${MARKER}
+          This bot review round pushed no commits and required checks are not green at head, so re-review cannot be re-requested automatically.
+
+          Current check state:
+          ${CHECK_DETAILS}
+
+          Run: ${RUN_URL}"
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=needs-human"
+          rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
+            "PR #${PR_NUMBER}: no-op bot review round stalled because required checks are not green. Human attention required." \
+            --repo "$GH_REPO" --issue "$PR_NUMBER" || true
+
+      - name: Notify human on worker failure
+        if: >-
+          failure() &&
+          steps.worker.outcome == 'failure' &&
+          steps.preflight.outputs.proceed == 'true' &&
+          steps.review-state.outputs.round_limit_reached != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          HITL_WEBHOOK_URL: ${{ secrets.HITL_WEBHOOK_URL }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          set -euo pipefail
+          gh pr comment "$PR_NUMBER" \
+            --body "W3 worker failed while addressing feedback on branch \`${BRANCH}\` (run: ${RUN_URL}). Marked \`needs-human\`."
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=needs-human"
+          rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
+            "W3 worker failed on PR #${PR_NUMBER}. Human triage required." \
+            --repo "$GH_REPO" --issue "$PR_NUMBER" || true

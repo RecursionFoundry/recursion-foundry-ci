@@ -1,0 +1,172 @@
+# Hardened Helm values example for GitHub Actions Runner Controller (ARC)
+# Chart: oci://ghcr.io/actions/actions-runner-controller-charts/gha-runner-scale-set
+# Tested with ARC chart v0.15.0 (listener pods run in controller namespace).
+#
+# SECURITY WARNING:
+#   - In DinD mode (`privileged: true` on the `dind` sidecar), DO NOT run
+#     untrusted fork PRs on `runc` runners. Enforce `[repo].allow_fork_prs = false`
+#     in `.agentic-ci.toml` and pair with `networkpolicy-runners.yaml`.
+#   - If your workflows do not require Docker, use the "No-DinD mode" variant
+#     commented below so the entire runner namespace can enforce PSA `baseline`.
+#   - Pin every container image to an immutable tag or SHA-256 digest (never `:latest`).
+
+# Repository or organization URL registered with the ARC GitHub App.
+githubConfigUrl: "https://github.com/my-org/my-repo"
+
+# Kubernetes Secret in the runner namespace holding:
+#   github_app_id, github_app_installation_id, github_app_private_key
+githubConfigSecret: "arc-github-app"
+
+# Workflow `runs-on:` target name.
+runnerScaleSetName: "ci-agents"
+
+# Scale-to-zero by default so idle pods do not sit holding credentials.
+# Note: with minRunners=0, cold-start latency is ~15-45s while the runner boots.
+minRunners: 0
+maxRunners: 4
+
+template:
+  spec:
+    # -------------------------------------------------------------------------
+    # RuntimeClass selection: `runc` (default) vs. Kata micro-VM isolation
+    # -------------------------------------------------------------------------
+    # Default (omitted): standard `runc` container runtime.
+    #   - Stable with DinD sidecars; shares the host Linux kernel.
+    #   - MUST NOT execute untrusted fork PRs when `dind` is privileged.
+    #
+    # Hardware-virtualized micro-VM isolation (Kata Containers):
+    #   Uncomment ONLY after passing multi-run DinD/probe stability gates
+    #   (see docs/sandboxing-and-networking-lessons.md).
+    #   Note: Kata locks guest RAM per VM, so lower `maxRunners` accordingly
+    #   (e.g., maxRunners: 2-4) to avoid host memory pressure.
+    #
+    # runtimeClassName: kata-qemu-runtime-rs
+
+    # Prevent pods from mounting the Kubernetes service account token unless needed.
+    automountServiceAccountToken: false
+
+    securityContext:
+      seccompProfile:
+        type: RuntimeDefault
+
+    # Optional: imagePullSecrets for a private container registry.
+    # imagePullSecrets:
+    #   - name: registry-creds
+
+    # -------------------------------------------------------------------------
+    # DinD sidecar mode (comment out `initContainers` and `dind-sock` /
+    # `dind-externals` mounts/volumes below for hardened "No-DinD mode").
+    # -------------------------------------------------------------------------
+    initContainers:
+      - name: init-dind-externals
+        image: ghcr.io/actions/actions-runner:2.323.0
+        command: ["cp", "-r", "/home/runner/externals/.", "/home/runner/tmpDir/"]
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+        resources:
+          requests:
+            cpu: "100m"
+            memory: "128Mi"
+          limits:
+            cpu: "500m"
+            memory: "256Mi"
+        volumeMounts:
+          - name: dind-externals
+            mountPath: /home/runner/tmpDir
+
+      - name: dind
+        # Pin to an explicit version or digest; never use `:latest` or `:dind`.
+        image: docker:27.5.1-dind
+        args:
+          - dockerd
+          - --host=unix:///var/run/docker.sock
+          - --group=$(DOCKER_GROUP_GID)
+          # Optional: if pulling from a private cluster registry without public CA:
+          # - --insecure-registry=registry.example.internal:30050
+        env:
+          - name: DOCKER_GROUP_GID
+            value: "123"
+        securityContext:
+          # Required for nested dockerd. Remove this sidecar entirely for No-DinD mode.
+          privileged: true
+        resources:
+          requests:
+            cpu: "500m"
+            memory: "512Mi"
+          limits:
+            cpu: "2"
+            memory: "2Gi"
+        # Native Kubernetes sidecar (K8s >= 1.29): terminates cleanly after main container exits.
+        restartPolicy: Always
+        startupProbe:
+          exec:
+            command:
+              - sh
+              - -c
+              # Gate startup on dockerd readiness (and optionally any preloaded CI images).
+              - docker info >/dev/null 2>&1
+          initialDelaySeconds: 2
+          periodSeconds: 5
+          # Give dockerd (and any image preloads) generous budget, especially under micro-VMs.
+          failureThreshold: 24
+        volumeMounts:
+          - name: work
+            mountPath: /home/runner/_work
+          - name: dind-sock
+            mountPath: /var/run
+          - name: dind-externals
+            mountPath: /home/runner/externals
+
+    containers:
+      - name: runner
+        # Pin to an immutable runner image tag or digest.
+        image: ghcr.io/actions/actions-runner:2.323.0
+        command: ["/home/runner/run.sh"]
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+        env:
+          # Remove DOCKER_HOST and RUNNER_WAIT_FOR_DOCKER_IN_SECONDS in No-DinD mode.
+          - name: DOCKER_HOST
+            value: unix:///var/run/docker.sock
+          - name: RUNNER_WAIT_FOR_DOCKER_IN_SECONDS
+            value: "120"
+          - name: NODE_OPTIONS
+            value: "--max-old-space-size=4096"
+          # Optional: inject a spend-capped, model-scoped virtual LLM gateway key
+          # rather than storing a raw provider admin key in GitHub Secrets.
+          # - name: LITELLM_API_KEY
+          #   valueFrom:
+          #     secretKeyRef:
+          #       name: llm-gateway-virtual-key
+          #       key: LITELLM_API_KEY
+          # - name: LITELLM_BASE_URL
+          #   value: "http://litellm.llm-gateway.svc.cluster.local:4000/v1"
+        resources:
+          requests:
+            cpu: "500m"
+            memory: "2Gi"
+          limits:
+            cpu: "4"
+            memory: "8Gi"
+        volumeMounts:
+          - name: work
+            mountPath: /home/runner/_work
+          - name: dind-sock
+            mountPath: /var/run
+
+    # Ephemeral emptyDir volumes only — workspace is wiped automatically when the
+    # ephemeral runner pod terminates, preventing cross-job state contamination.
+    volumes:
+      - name: work
+        emptyDir:
+          sizeLimit: 20Gi
+      - name: dind-sock
+        emptyDir:
+          sizeLimit: 1Gi
+      - name: dind-externals
+        emptyDir:
+          sizeLimit: 1Gi

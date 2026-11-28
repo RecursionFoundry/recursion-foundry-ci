@@ -1,0 +1,199 @@
+# Hardened Kubernetes NetworkPolicy set for self-hosted ARC runner pods.
+#
+# Threat posture:
+#   Runner pods execute AI-agent-generated code and build/test toolchains.
+#   Treat the runner namespace as an untrusted execution zone:
+#     1. Default-deny ALL ingress and egress.
+#     2. Allow ONLY kubelet/kube-system probes on ingress.
+#     3. Allow ONLY explicit egress targets:
+#        - CoreDNS / kube-dns (UDP/TCP 53)
+#        - Optional internal LLM gateway (e.g., LiteLLM proxy on TCP 4000)
+#        - Optional internal observability / tracing collector (e.g., TCP 3000)
+#        - Optional internal container registry (pre-DNAT NodePort + post-DNAT pod port)
+#        - Public internet (GitHub API, package registries, LLM APIs)
+#          EXPLICITLY EXCLUDING all RFC1918 private networks, link-local /
+#          cloud metadata (169.254.0.0/16), CGNAT, and cluster node IPs.
+#
+# IMPORTANT — kube-router / CNI post-DNAT egress note:
+#   CNI policy engines such as kube-router (embedded in k3s) evaluate egress
+#   NetworkPolicies AFTER kube-proxy/iptables DNAT. Allowing a Service
+#   ClusterIP alone (e.g., 10.43.0.1/32:443) will fail with ECONNREFUSED once
+#   DNAT rewrites the destination to the backend pod IP or node endpoint IP.
+#   Therefore:
+#     - For in-cluster Services backed by pods, ALWAYS prefer
+#       namespaceSelector + podSelector targeting the backend pod port.
+#     - For host-bound endpoints (e.g., apiserver on node:6443 or NodePort
+#       registry on node:30050), allow BOTH the pre-DNAT target AND the
+#       post-DNAT endpoint IP:port.
+#   See docs/sandboxing-and-networking-lessons.md for full root-cause details.
+#
+# Customize before applying:
+#   - Replace `namespace: arc-runners` if using a different runner namespace.
+#   - Replace `198.51.100.10/32` (RFC 5737 TEST-NET-2 placeholder) with your
+#     Kubernetes node IP(s) or CIDR.
+#   - Remove optional policies (LLM gateway, observability, internal registry)
+#     if your cluster does not host those services.
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: arc-runners
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-node-and-system-ingress
+  namespace: arc-runners
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        # kubelet health probes / exec from node IP (replace with your node IP/CIDR)
+        - ipBlock:
+            cidr: 198.51.100.10/32
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns-egress
+  namespace: arc-runners
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+# Optional: allow egress to an in-cluster LLM gateway (e.g., LiteLLM proxy).
+# Uses namespaceSelector + podSelector so egress matches post-DNAT pod IPs.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-llm-gateway-egress
+  namespace: arc-runners
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: llm-gateway
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: litellm
+      ports:
+        - protocol: TCP
+          port: 4000
+---
+# Optional: allow egress to an in-cluster tracing/observability collector (e.g., Langfuse/OTEL).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-observability-egress
+  namespace: arc-runners
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agent-observability
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: trace-collector
+      ports:
+        - protocol: TCP
+          port: 3000
+---
+# Optional: allow egress to an in-cluster container registry for DinD image pulls.
+# Allows BOTH pre-DNAT NodePort (node IP :30050) AND post-DNAT registry pods (:5000)
+# to remain compatible with both pre-DNAT and post-DNAT CNI policy evaluators.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-internal-registry-egress
+  namespace: arc-runners
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 198.51.100.10/32
+      ports:
+        - protocol: TCP
+          port: 30050
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: container-registry
+          podSelector:
+            matchLabels:
+              app: docker-registry
+      ports:
+        - protocol: TCP
+          port: 5000
+---
+# Public internet egress (GitHub API, npm/PyPI/ghcr, hosted LLM APIs).
+# Explicitly blocks ALL RFC1918 private ranges, cloud instance metadata /
+# link-local (169.254.0.0/16), loopback, CGNAT, and the Kubernetes node IP so
+# runner workloads cannot pivot laterally into internal cluster/LAN/cloud APIs.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-public-internet-egress
+  namespace: arc-runners
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              # RFC1918 private networks (covers standard k8s pod/service CIDRs and internal LANs)
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              # Link-local & cloud provider metadata (AWS/GCP/Azure IMDS 169.254.169.254)
+              - 169.254.0.0/16
+              # Shared Address Space / CGNAT (RFC 6598)
+              - 100.64.0.0/10
+              # Loopback
+              - 127.0.0.0/8
+              # Cluster node public/routable IP if outside RFC1918 (RFC 5737 placeholder)
+              - 198.51.100.10/32
+      ports:
+        - protocol: TCP
+          port: 443
+        # Optional: allow TCP 80 only if package mirrors require HTTP redirects.
+        - protocol: TCP
+          port: 80
