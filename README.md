@@ -60,7 +60,7 @@ stateDiagram-v2
     Approved --> W5 : new commit invalidates\nai-approved (timestamp check)
     Approved --> [*] : Human merges PR
 
-    W6 --> NeedsHuman : silent dead-end > grace window\n(flag-only; never re-triggers)\n(GITHUB_TOKEN)
+    W6 --> NeedsHuman : silent dead-end > grace window\n(flag-only, never re-triggers)\n(GITHUB_TOKEN)
     NeedsHuman --> [*] : Human takeover
 ```
 
