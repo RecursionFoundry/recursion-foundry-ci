@@ -1,0 +1,775 @@
+"""Command-line interface (`rf-ci`) for recursion-foundry-ci."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import secrets
+import sys
+from pathlib import Path
+from typing import Any, TextIO
+
+from recursion_foundry_ci.checks import evaluate_checks_live, wait_for_checks
+from recursion_foundry_ci.config import DEFAULT_CONFIG_FILENAME, Config, ConfigError, load_config
+from recursion_foundry_ci.github import GitHubAPIError, GitHubClient, UrllibGitHubClient
+from recursion_foundry_ci.hitl import HitlContext, HitlError, create_hitl_backend
+from recursion_foundry_ci.preflight import (
+    check_issue_preflight,
+    check_pr_preflight,
+    extract_label_names,
+)
+from recursion_foundry_ci.prompts import PromptRenderError, render_prompt
+from recursion_foundry_ci.protected_paths import (
+    scan_compare_protected_paths,
+    scan_pr_protected_paths,
+)
+from recursion_foundry_ci.recovery import (
+    decide_ci_remediation_budget,
+    decide_ci_remediation_post_run,
+    decide_no_verdict_recovery,
+    decide_noop_round_recovery,
+    decide_pr_body,
+)
+from recursion_foundry_ci.reviews import (
+    count_changes_requested,
+    extract_commit_timestamp,
+    has_verdict_for_sha,
+    is_approved_label_stale,
+    latest_substantive_verdict,
+    validate_approval_freshness,
+)
+from recursion_foundry_ci.watchdog import WatchdogAllFetchesFailedError, run_watchdog_scan
+
+
+def write_github_outputs(path: str | Path, values: dict[str, Any]) -> None:
+    """Append key=value entries to a GitHub Actions `$GITHUB_OUTPUT` file safely.
+
+    Uses randomized heredoc delimiters for any multi-line string values so untrusted
+    content cannot forge output lines.
+    """
+    out_path = Path(path)
+    with out_path.open("a", encoding="utf-8") as fh:
+        for key, raw_val in values.items():
+            if raw_val is None:
+                val_str = ""
+            elif isinstance(raw_val, bool):
+                val_str = "true" if raw_val else "false"
+            elif isinstance(raw_val, (list, dict)):
+                val_str = json.dumps(raw_val, separators=(",", ":"))
+            else:
+                val_str = str(raw_val)
+
+            if "\n" in val_str or "\r" in val_str:
+                delimiter = f"RF_CI_EOF_{secrets.token_hex(8)}"
+                fh.write(f"{key}<<{delimiter}\n{val_str}\n{delimiter}\n")
+            else:
+                fh.write(f"{key}={val_str}\n")
+
+
+def _resolve_repo(repo_arg: str | None) -> str:
+    repo = (
+        repo_arg or os.environ.get("GITHUB_REPOSITORY", "") or os.environ.get("GH_REPO", "")
+    ).strip()
+    if not repo:
+        raise ValueError("Repository is required (--repo owner/name or GITHUB_REPOSITORY env var)")
+    return repo
+
+
+def _emit_json(
+    payload: dict[str, Any],
+    *,
+    stdout: TextIO,
+    github_output: str | None = None,
+    output_fields: dict[str, Any] | None = None,
+) -> None:
+    stdout.write(json.dumps(payload, indent=2, sort_keys=False) + "\n")
+    if github_output:
+        write_github_outputs(github_output, output_fields if output_fields is not None else payload)
+
+
+def _load_or_default_config(config_path: str | None) -> Config:
+    resolved = (
+        (config_path or "").strip()
+        or os.environ.get("RF_CI_CONFIG", "").strip()
+        or DEFAULT_CONFIG_FILENAME
+    )
+    return load_config(resolved)
+
+
+def _resolve_hitl_backend_override(backend_arg: str | None) -> str | None:
+    if backend_arg is not None and backend_arg.strip():
+        return backend_arg.strip()
+    env_backend = os.environ.get("RF_CI_HITL_BACKEND", "").strip()
+    return env_backend or None
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="rf-ci",
+        description="Zero-dependency declarative state-machine CLI for autonomous GitHub Actions PR loops.",
+    )
+    parser.add_argument(
+        "--config",
+        default=None,
+        help=(
+            f"Path to declarative TOML config (default: $RF_CI_CONFIG or {DEFAULT_CONFIG_FILENAME})"
+        ),
+    )
+    parser.add_argument(
+        "--github-output",
+        default=None,
+        help="Optional path to GitHub Actions $GITHUB_OUTPUT file for step outputs.",
+    )
+
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # 1. validate-config
+    sub.add_parser("validate-config", help="Validate .agentic-ci.toml and emit parsed JSON.")
+
+    # 2. preflight-issue
+    p_issue = sub.add_parser("preflight-issue", help="Run live-API W1 issue preflight guard.")
+    p_issue.add_argument("--repo", default=None, help="Repository owner/name.")
+    p_issue.add_argument("--issue", type=int, required=True, help="Issue number.")
+
+    # 3. preflight-pr
+    p_pr = sub.add_parser("preflight-pr", help="Run live-API PR preflight guard.")
+    p_pr.add_argument("--repo", default=None, help="Repository owner/name.")
+    p_pr.add_argument("--pr", type=int, required=True, help="Pull request number.")
+    p_pr.add_argument(
+        "--require-ai-pr",
+        action="store_true",
+        help="Require the configured ai_pr label to be present.",
+    )
+
+    # 4. scan-protected-paths
+    p_scan = sub.add_parser(
+        "scan-protected-paths",
+        help="Scan a PR or base...head compare diff for protected-path violations.",
+    )
+    p_scan.add_argument("--repo", default=None, help="Repository owner/name.")
+    p_scan.add_argument("--pr", type=int, default=None, help="Pull request number to scan.")
+    p_scan.add_argument("--base", default=None, help="Base branch/SHA for compare scan.")
+    p_scan.add_argument("--head", default=None, help="Head branch/SHA for compare scan.")
+
+    # 5. evaluate-checks
+    p_checks = sub.add_parser(
+        "evaluate-checks",
+        help="Evaluate (or poll) required check-runs on a commit ref.",
+    )
+    p_checks.add_argument("--repo", default=None, help="Repository owner/name.")
+    p_checks.add_argument("--ref", required=True, help="Commit SHA or git ref.")
+    p_checks.add_argument(
+        "--wait",
+        action="store_true",
+        help="Poll until all required checks pass, any fails, or timeout expires.",
+    )
+
+    # 6. review-state
+    p_rev = sub.add_parser(
+        "review-state",
+        help="Inspect paginated bot reviews, verdict presence, freshness, and label staleness.",
+    )
+    p_rev.add_argument("--repo", default=None, help="Repository owner/name.")
+    p_rev.add_argument("--pr", type=int, required=True, help="Pull request number.")
+    p_rev.add_argument(
+        "--head-sha", default=None, help="Expected head SHA (fetches live if omitted)."
+    )
+    p_rev.add_argument(
+        "--review-commit-id",
+        default=None,
+        help="Optional approval review commit_id to validate against live head SHA (W4).",
+    )
+    p_rev.add_argument(
+        "--check-stale-approved",
+        action="store_true",
+        help="Evaluate W5 ai-approved timestamp staleness against the head commit date.",
+    )
+
+    # 7. decide-pr-body
+    p_body = sub.add_parser(
+        "decide-pr-body",
+        help="Decide W1 PR body (`Part of #N` vs `Closes #N`) from worker outcome & comments.",
+    )
+    p_body.add_argument("--repo", default=None, help="Repository owner/name.")
+    p_body.add_argument("--issue", type=int, required=True, help="Issue number.")
+    p_body.add_argument(
+        "--worker-outcome",
+        default="success",
+        help="Worker step outcome ('success', 'failure', 'cancelled', etc.).",
+    )
+
+    # 8. decide-no-verdict
+    p_nv = sub.add_parser(
+        "decide-no-verdict",
+        help="Decide W2 two-tier recovery when R1 review produced no verdict.",
+    )
+    p_nv.add_argument("--repo", default=None, help="Repository owner/name.")
+    p_nv.add_argument("--pr", type=int, required=True, help="Pull request number.")
+    p_nv.add_argument("--head-sha", required=True, help="PR head SHA under review.")
+    p_nv.add_argument(
+        "--primary-exit-code",
+        type=int,
+        default=0,
+        help="Primary reviewer process exit code (0 enables free Tier 1 in-job retry).",
+    )
+    p_nv.add_argument(
+        "--in-job-retry-attempted",
+        action="store_true",
+        help="Set if the free Tier 1 in-job retry has already been attempted.",
+    )
+    p_nv.add_argument(
+        "--retry-token-available",
+        action="store_true",
+        help="Set if an app installation token is available to re-add the trigger label.",
+    )
+
+    # 9. decide-noop-round
+    p_noop = sub.add_parser(
+        "decide-noop-round",
+        help="Decide W3 recovery for a bot review round that pushed no commits.",
+    )
+    p_noop.add_argument("--repo", default=None, help="Repository owner/name.")
+    p_noop.add_argument("--pr", type=int, required=True, help="Pull request number.")
+    p_noop.add_argument("--before-sha", required=True, help="Head SHA captured before worker ran.")
+    p_noop.add_argument(
+        "--reviewer",
+        required=True,
+        help="GitHub login of the reviewer who triggered W3.",
+    )
+
+    # 9b. decide-ci-gate
+    p_gate = sub.add_parser(
+        "decide-ci-gate",
+        help="Compute W5 CI gate eligibility, label flags, and stale-approval state.",
+    )
+    p_gate.add_argument("--repo", default=None, help="Repository owner/name.")
+    p_gate.add_argument("--pr", type=int, required=True, help="Pull request number.")
+    p_gate.add_argument("--run-sha", default="", help="Head SHA of the completed CI workflow_run.")
+    p_gate.add_argument(
+        "--preflight-proceed",
+        required=True,
+        help="Preflight proceed flag ('true' or 'false').",
+    )
+    p_gate.add_argument("--preflight-reason", default="", help="Preflight reason string.")
+    p_gate.add_argument("--preflight-head-sha", required=True, help="Live head SHA from preflight.")
+    p_gate.add_argument(
+        "--preflight-labels",
+        required=True,
+        help="JSON array of live PR label names from preflight.",
+    )
+
+    # 9c. decide-ci-budget
+    p_budget = sub.add_parser(
+        "decide-ci-budget",
+        help="Decide W5 pre-fix CI remediation budget (run_fix vs escalate).",
+    )
+    p_budget.add_argument("--repo", default=None, help="Repository owner/name.")
+    p_budget.add_argument("--pr", type=int, required=True, help="Pull request number.")
+
+    # 9d. decide-ci-post-run
+    p_post = sub.add_parser(
+        "decide-ci-post-run",
+        help="Decide W5 post-fix escalation (worker failed or pushed no commits).",
+    )
+    p_post.add_argument("--repo", default=None, help="Repository owner/name.")
+    p_post.add_argument("--pr", type=int, required=True, help="Pull request number.")
+    p_post.add_argument("--before-sha", required=True, help="Head SHA captured before worker ran.")
+    p_post.add_argument(
+        "--worker-outcome",
+        required=True,
+        help="Worker step outcome ('success', 'failure', 'cancelled', etc.).",
+    )
+
+    # 10. watchdog-scan
+    p_wd = sub.add_parser(
+        "watchdog-scan",
+        help="Run W6 flag-only idempotent watchdog scan over open ai-pr PRs.",
+    )
+    p_wd.add_argument("--repo", default=None, help="Repository owner/name.")
+    p_wd.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Rehearse scan without posting labels, comments, or notifications.",
+    )
+
+    # 11. render-prompt
+    p_prompt = sub.add_parser(
+        "render-prompt",
+        help="Render a prompt template using strict allowlisted `${VAR}` substitution.",
+    )
+    p_prompt.add_argument("--template", required=True, help="Path to prompt template file.")
+    p_prompt.add_argument(
+        "--allow",
+        action="append",
+        default=[],
+        help="Allowed variable name (repeatable, or comma-separated).",
+    )
+    p_prompt.add_argument(
+        "--require",
+        action="append",
+        default=[],
+        help="Required non-empty variable name (repeatable, or comma-separated).",
+    )
+    p_prompt.add_argument(
+        "--var",
+        action="append",
+        default=[],
+        help="Variable assignment KEY=VALUE (repeatable; falls back to process env).",
+    )
+    p_prompt.add_argument(
+        "--output",
+        default=None,
+        help="Write rendered prompt to file instead of stdout.",
+    )
+
+    # 12. hitl-notify
+    p_notify = sub.add_parser("hitl-notify", help="Send a one-way HITL notification.")
+    p_notify.add_argument("message", help="Notification text.")
+    p_notify.add_argument("--backend", default=None, help="Override configured HITL backend.")
+    p_notify.add_argument(
+        "--repo", default=None, help="Repository owner/name (for github_comment)."
+    )
+    p_notify.add_argument("--issue", type=int, default=None, help="Issue or PR number.")
+    p_notify.add_argument("--target-url", default=None, help="Optional PR/Issue URL for context.")
+
+    # 13. hitl-ask
+    p_ask = sub.add_parser(
+        "hitl-ask",
+        help="Ask a human a blocking question via the configured HITL backend and print reply.",
+    )
+    p_ask.add_argument("question", help="Question text.")
+    p_ask.add_argument("--timeout", type=int, default=None, help="Timeout in seconds.")
+    p_ask.add_argument("--backend", default=None, help="Override configured HITL backend.")
+    p_ask.add_argument("--repo", default=None, help="Repository owner/name (for github_comment).")
+    p_ask.add_argument("--issue", type=int, default=None, help="Issue or PR number.")
+    p_ask.add_argument("--target-url", default=None, help="Optional PR/Issue URL for context.")
+
+    return parser
+
+
+def _split_csv_list(items: list[str]) -> list[str]:
+    result: list[str] = []
+    for item in items:
+        for part in item.split(","):
+            stripped = part.strip()
+            if stripped:
+                result.append(stripped)
+    return result
+
+
+def _parse_var_assignments(
+    items: list[str], allowed_vars: list[str] | None = None
+) -> dict[str, str]:
+    """Build render values from explicit `--var KEY=VALUE` assignments.
+
+    When `allowed_vars` is provided, only allowlisted variable names may be seeded
+    from `os.environ` — the process environment can carry secrets (`GH_TOKEN`,
+    `LLM_API_KEY`, HITL tokens), and seeding the full environment means one
+    mis-allowlisted `${NAME}` in a template would leak that secret into a prompt.
+    """
+    values: dict[str, str] = {}
+    if allowed_vars is not None:
+        for name in allowed_vars:
+            env_val = os.environ.get(name)
+            if env_val is not None:
+                values[name] = env_val
+    for item in items:
+        if "=" not in item:
+            raise ValueError(f"--var expects KEY=VALUE, got {item!r}")
+        key, val = item.split("=", 1)
+        values[key] = val
+    return values
+
+
+def run_cli(
+    argv: list[str] | None = None,
+    *,
+    client: GitHubClient | None = None,
+    stdout: TextIO | None = None,
+    stderr: TextIO | None = None,
+) -> int:
+    """Execute the `rf-ci` CLI and return a process exit code."""
+    out = stdout if stdout is not None else sys.stdout
+    err = stderr if stderr is not None else sys.stderr
+    parser = _build_parser()
+
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 1
+
+    def get_client() -> GitHubClient:
+        return client if client is not None else UrllibGitHubClient.from_env()
+
+    try:
+        if args.command == "render-prompt":
+            template_path = Path(args.template)
+            if not template_path.is_file():
+                raise PromptRenderError(f"Template file not found: {template_path}")
+            template_text = template_path.read_text(encoding="utf-8")
+            allowed = _split_csv_list(args.allow)
+            required = _split_csv_list(args.require)
+            values = _parse_var_assignments(args.var, allowed_vars=allowed)
+            rendered = render_prompt(
+                template_text,
+                values=values,
+                allowed_vars=allowed,
+                required_vars=required,
+            )
+            if args.output:
+                Path(args.output).write_text(rendered, encoding="utf-8")
+                _emit_json(
+                    {"ok": True, "output_path": args.output, "length": len(rendered)},
+                    stdout=out,
+                    github_output=args.github_output,
+                )
+            else:
+                out.write(rendered)
+            return 0
+
+        config = _load_or_default_config(args.config)
+
+        if args.command == "validate-config":
+            payload = {"valid": True, "config": config.to_dict()}
+            _emit_json(
+                payload,
+                stdout=out,
+                github_output=args.github_output,
+                output_fields={
+                    "valid": True,
+                    "default_branch": config.repo.default_branch,
+                    "branch_prefix": config.repo.branch_prefix,
+                    "worker_login": config.bots.worker_login,
+                    "reviewer_login": config.bots.reviewer_login,
+                    # Step-level label wiring: job-level `if:` expressions run
+                    # before checkout and cannot read this file, but every STEP
+                    # can consume the configured label names from these outputs
+                    # instead of hardcoding literals (config drift guard).
+                    # Only labels referenced by workflow steps are emitted;
+                    # `ready_for_work` and `workflow_changes` are consumed
+                    # engine-side (preflight/watchdog read the config directly)
+                    # and by W1's job-level `vars.LABEL_READY_FOR_WORK` fallback.
+                    "label_ai_pr": config.labels.ai_pr,
+                    "label_review_requested": config.labels.review_requested,
+                    "label_review_pending": config.labels.review_pending,
+                    "label_approved": config.labels.approved,
+                    "label_needs_human": config.labels.needs_human,
+                },
+            )
+            return 0
+
+        if args.command == "preflight-issue":
+            repo = _resolve_repo(args.repo)
+            result = check_issue_preflight(get_client(), repo, args.issue, config)
+            _emit_json(result.to_dict(), stdout=out, github_output=args.github_output)
+            return 0
+
+        if args.command == "preflight-pr":
+            repo = _resolve_repo(args.repo)
+            result = check_pr_preflight(
+                get_client(),
+                repo,
+                args.pr,
+                config,
+                require_ai_pr=args.require_ai_pr,
+            )
+            _emit_json(result.to_dict(), stdout=out, github_output=args.github_output)
+            return 0
+
+        if args.command == "scan-protected-paths":
+            repo = _resolve_repo(args.repo)
+            gh = get_client()
+            if args.pr is not None:
+                scan_res = scan_pr_protected_paths(
+                    gh, repo, args.pr, config.security.protected_paths
+                )
+            elif args.head:
+                base = args.base or config.repo.default_branch
+                scan_res = scan_compare_protected_paths(
+                    gh, repo, base, args.head, config.security.protected_paths
+                )
+            else:
+                raise ValueError("Provide either --pr <N> or --head <branch/sha>")
+            _emit_json(scan_res.to_dict(), stdout=out, github_output=args.github_output)
+            return 0 if scan_res.clean else 2
+
+        if args.command == "evaluate-checks":
+            repo = _resolve_repo(args.repo)
+            gh = get_client()
+            try:
+                if args.wait:
+                    eval_res = wait_for_checks(gh, repo, args.ref, config.checks)
+                else:
+                    eval_res = evaluate_checks_live(gh, repo, args.ref, config.checks)
+            except GitHubAPIError as exc:
+                # Exit 2 distinguishes an API/network outage from red CI (exit 1) so
+                # callers never mistake an outage for failing checks (or vice versa).
+                err.write(f"ERROR: {exc}\n")
+                return 2
+            _emit_json(eval_res.to_dict(), stdout=out, github_output=args.github_output)
+            return 0 if eval_res.all_green else 1
+        if args.command == "review-state":
+            repo = _resolve_repo(args.repo)
+            gh = get_client()
+            pr_obj = gh.get_pull_request(repo, args.pr)
+            live_head_sha = args.head_sha or str(
+                pr_obj.get("headRefOid") or (pr_obj.get("head") or {}).get("sha") or ""
+            )
+            reviews = gh.list_pr_reviews(repo, args.pr)
+            verdict = latest_substantive_verdict(reviews, config.bots.reviewer_login)
+            bot_rounds = count_changes_requested(reviews, config.bots.reviewer_login)
+            verdict_for_head = has_verdict_for_sha(
+                reviews, config.bots.reviewer_login, live_head_sha
+            )
+
+            approval_fresh: bool | None = None
+            if args.review_commit_id is not None:
+                approval_fresh = validate_approval_freshness(live_head_sha, args.review_commit_id)
+
+            approved_label_stale: bool | None = None
+            head_committed_at: str | None = None
+            if args.check_stale_approved:
+                commit_obj = gh.get_commit(repo, live_head_sha)
+                head_committed_at = extract_commit_timestamp(commit_obj)
+                approved_label_stale = is_approved_label_stale(
+                    reviews, config.bots.reviewer_login, head_committed_at, live_head_sha
+                )
+
+            payload: dict[str, Any] = {
+                "pr_number": args.pr,
+                "head_sha": live_head_sha,
+                "has_verdict_for_head": verdict_for_head,
+                "bot_changes_requested_rounds": bot_rounds,
+                "round_limit_reached": bot_rounds >= config.limits.review_round_limit,
+                "latest_substantive_verdict": verdict.to_dict() if verdict else None,
+                "approval_fresh": approval_fresh,
+                "approved_label_stale": approved_label_stale,
+                "head_committed_at": head_committed_at,
+            }
+            _emit_json(payload, stdout=out, github_output=args.github_output)
+            return 0
+
+        if args.command == "decide-pr-body":
+            repo = _resolve_repo(args.repo)
+            comments = get_client().list_issue_comments(repo, args.issue)
+            decision = decide_pr_body(
+                issue_number=args.issue,
+                worker_outcome=args.worker_outcome,
+                comments=comments,
+                worker_login=config.bots.worker_login,
+            )
+            _emit_json(decision.to_dict(), stdout=out, github_output=args.github_output)
+            return 0
+
+        if args.command == "decide-no-verdict":
+            repo = _resolve_repo(args.repo)
+            gh = get_client()
+            reviews = gh.list_pr_reviews(repo, args.pr)
+            comments = gh.list_issue_comments(repo, args.pr)
+            verdict_present = has_verdict_for_sha(
+                reviews, config.bots.reviewer_login, args.head_sha
+            )
+            decision = decide_no_verdict_recovery(
+                has_verdict=verdict_present,
+                primary_exit_code=args.primary_exit_code,
+                in_job_retry_attempted=args.in_job_retry_attempted,
+                comments=comments,
+                max_retries=config.limits.review_no_verdict_retries,
+                retry_token_available=args.retry_token_available,
+            )
+            _emit_json(decision.to_dict(), stdout=out, github_output=args.github_output)
+            return 0
+
+        if args.command == "decide-noop-round":
+            repo = _resolve_repo(args.repo)
+            gh = get_client()
+            pr_obj = gh.get_pull_request(repo, args.pr)
+            live_head_sha = str(
+                pr_obj.get("headRefOid") or (pr_obj.get("head") or {}).get("sha") or ""
+            )
+            live_labels = extract_label_names(pr_obj)
+            checks_eval = None
+            if (
+                args.reviewer == config.bots.reviewer_login
+                and live_head_sha == args.before_sha
+                and config.labels.needs_human not in live_labels
+                and config.labels.review_requested not in live_labels
+                and config.labels.review_pending not in live_labels
+            ):
+                checks_eval = evaluate_checks_live(gh, repo, live_head_sha, config.checks)
+
+            decision = decide_noop_round_recovery(
+                reviewer_login=args.reviewer,
+                expected_bot_reviewer=config.bots.reviewer_login,
+                before_sha=args.before_sha,
+                live_head_sha=live_head_sha,
+                live_labels=live_labels,
+                checks_evaluation=checks_eval,
+                config=config,
+            )
+            _emit_json(decision.to_dict(), stdout=out, github_output=args.github_output)
+            return 0
+
+        if args.command == "decide-ci-gate":
+            repo = _resolve_repo(args.repo)
+            raw_labels = json.loads(args.preflight_labels)
+            if not isinstance(raw_labels, list):
+                raise ValueError("--preflight-labels must be a JSON list of label names")
+            label_set = {str(lbl) for lbl in raw_labels}
+            run_sha = args.run_sha.strip()
+            preflight_head_sha = args.preflight_head_sha.strip()
+            stale_run = bool(run_sha) and run_sha != preflight_head_sha
+
+            has_approved = config.labels.approved in label_set
+            has_pending = config.labels.review_pending in label_set
+            has_requested = config.labels.review_requested in label_set
+
+            approved_stale = False
+            if has_approved:
+                gh = get_client()
+                pr_obj = gh.get_pull_request(repo, args.pr)
+                live_head_sha = str(
+                    pr_obj.get("headRefOid") or (pr_obj.get("head") or {}).get("sha") or ""
+                )
+                reviews = gh.list_pr_reviews(repo, args.pr)
+                commit_obj = gh.get_commit(repo, live_head_sha)
+                head_committed_at = extract_commit_timestamp(commit_obj)
+                approved_stale = is_approved_label_stale(
+                    reviews, config.bots.reviewer_login, head_committed_at, live_head_sha
+                )
+
+            preflight_proceed = args.preflight_proceed.strip().lower() == "true"
+            process_ci = not stale_run and (
+                preflight_proceed
+                or (
+                    args.preflight_reason == f"blocked_label:{config.labels.approved}"
+                    and approved_stale
+                )
+            )
+
+            payload = {
+                "stale_run": stale_run,
+                "has_approved": has_approved,
+                "approved_stale": approved_stale,
+                "has_pending": has_pending,
+                "has_requested": has_requested,
+                "process_ci": process_ci,
+            }
+            _emit_json(payload, stdout=out, github_output=args.github_output)
+            return 0
+
+        if args.command == "decide-ci-budget":
+            repo = _resolve_repo(args.repo)
+            comments = get_client().list_issue_comments(repo, args.pr)
+            decision = decide_ci_remediation_budget(comments, config.limits.ci_fix_retries)
+            _emit_json(decision.to_dict(), stdout=out, github_output=args.github_output)
+            return 0
+
+        if args.command == "decide-ci-post-run":
+            repo = _resolve_repo(args.repo)
+            gh = get_client()
+            pr_obj = gh.get_pull_request(repo, args.pr)
+            after_sha = str(pr_obj.get("headRefOid") or (pr_obj.get("head") or {}).get("sha") or "")
+            comments = gh.list_issue_comments(repo, args.pr)
+            decision = decide_ci_remediation_post_run(
+                worker_outcome=args.worker_outcome,
+                before_sha=args.before_sha,
+                after_sha=after_sha,
+                live_labels=extract_label_names(pr_obj),
+                comments=comments,
+                config=config,
+            )
+            _emit_json(decision.to_dict(), stdout=out, github_output=args.github_output)
+            return 0
+
+        if args.command == "watchdog-scan":
+            repo = _resolve_repo(args.repo)
+            gh = get_client()
+
+            def _notify(pr_num: int, message: str) -> None:
+                backend = create_hitl_backend(
+                    config,
+                    backend_override=_resolve_hitl_backend_override(None),
+                    github_client=gh,
+                    repo=repo,
+                    issue_number=pr_num,
+                )
+                ctx = HitlContext.from_env(repo=repo, issue_number=pr_num)
+                backend.notify(message, context=ctx)
+
+            # The watchdog already posts its evidence-rich flag comment on the PR
+            # itself; a github_comment HITL backend would duplicate that comment,
+            # so only non-comment backends (telegram/webhook) get the extra notify.
+            backend_name = _resolve_hitl_backend_override(None) or config.hitl.backend
+            report = run_watchdog_scan(
+                gh,
+                repo,
+                config,
+                dry_run=args.dry_run,
+                notify_callback=(
+                    None if (args.dry_run or backend_name == "github_comment") else _notify
+                ),
+            )
+            _emit_json(report.to_dict(), stdout=out, github_output=args.github_output)
+            return 0
+
+        if args.command == "hitl-notify":
+            backend = create_hitl_backend(
+                config,
+                backend_override=_resolve_hitl_backend_override(args.backend),
+                github_client=client,
+                repo=args.repo,
+                issue_number=args.issue,
+            )
+            ctx = HitlContext.from_env(
+                repo=args.repo,
+                issue_number=args.issue,
+                target_url=args.target_url,
+            )
+            res = backend.notify(args.message, context=ctx)
+            _emit_json(res, stdout=out, github_output=args.github_output)
+            return 0
+
+        if args.command == "hitl-ask":
+            backend = create_hitl_backend(
+                config,
+                backend_override=_resolve_hitl_backend_override(args.backend),
+                github_client=client,
+                repo=args.repo,
+                issue_number=args.issue,
+            )
+            ctx = HitlContext.from_env(
+                repo=args.repo,
+                issue_number=args.issue,
+                target_url=args.target_url,
+            )
+            timeout_s = (
+                args.timeout if args.timeout is not None else config.hitl.question_timeout_seconds
+            )
+            reply = backend.ask(args.question, timeout_s=timeout_s, context=ctx)
+            if args.github_output:
+                write_github_outputs(args.github_output, {"reply": reply})
+            out.write(reply + "\n")
+            return 0
+
+        raise ValueError(f"Unknown command: {args.command}")
+
+    except (
+        ConfigError,
+        GitHubAPIError,
+        PromptRenderError,
+        HitlError,
+        WatchdogAllFetchesFailedError,
+        ValueError,
+    ) as exc:
+        err.write(f"ERROR: {exc}\n")
+        return 1
+
+
+def main() -> None:
+    raise SystemExit(run_cli())
+
+
+if __name__ == "__main__":
+    main()

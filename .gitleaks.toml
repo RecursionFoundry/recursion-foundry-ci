@@ -1,0 +1,11 @@
+# Gitleaks configuration for recursion-foundry-ci.
+# Uses gitleaks' default built-in rules without disabling or weakening detectors.
+# For local-only overrides (never committed), pass a second config file:
+#   gitleaks detect -v --redact --config .gitleaks.toml --config .gitleaks.local.toml --source .
+
+title = "recursion-foundry-ci gitleaks config"
+description = "Default gitleaks detectors with minimal example-file allowlist."
+
+[[allowlists]]
+description = "Ignore example configuration templates containing placeholder values."
+paths = ['''^\.agentic-ci\.example\.toml$''']

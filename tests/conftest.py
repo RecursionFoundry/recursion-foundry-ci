@@ -1,0 +1,228 @@
+"""Deterministic in-memory FakeGitHubClient and shared test fixtures."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+import pytest
+
+from recursion_foundry_ci.config import (
+    AgentConfig,
+    BotsConfig,
+    ChecksConfig,
+    Config,
+    HitlConfig,
+    LabelsConfig,
+    LimitsConfig,
+    RepoConfig,
+    SecurityConfig,
+)
+from recursion_foundry_ci.github import GitHubAPIError
+
+
+@dataclass
+class FakeGitHubClient:
+    """In-memory fake implementing the full `GitHubClient` protocol for offline tests."""
+
+    issues: dict[int, dict[str, Any]] = field(default_factory=dict)
+    prs: dict[int, dict[str, Any]] = field(default_factory=dict)
+    comments: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
+    reviews: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
+    pr_files: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
+    compares: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
+    check_runs: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    check_runs_sequence: dict[str, list[list[dict[str, Any]]]] = field(default_factory=dict)
+    commits: dict[str, dict[str, Any]] = field(default_factory=dict)
+    workflow_runs_by_sha: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    workflow_runs_by_branch: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    issue_events: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
+    graphql_responses: list[dict[str, Any]] = field(default_factory=list)
+
+    # Error injection maps: method_name -> exception or callable returning exception
+    errors: dict[str, Exception] = field(default_factory=dict)
+    pr_errors: dict[int, Exception] = field(default_factory=dict)
+    issue_errors: dict[int, Exception] = field(default_factory=dict)
+    label_errors: dict[int, Exception] = field(default_factory=dict)
+
+    # Recorded mutations for assertions
+    posted_comments: list[tuple[str, int, str]] = field(default_factory=list)
+    added_labels: list[tuple[str, int, list[str]]] = field(default_factory=list)
+    removed_labels: list[tuple[str, int, str]] = field(default_factory=list)
+    workflow_run_queries: list[tuple[str | None, str | None]] = field(default_factory=list)
+
+    def _maybe_fail(self, method: str) -> None:
+        if method in self.errors:
+            raise self.errors[method]
+
+    def add_labels(self, repo: str, issue_number: int, labels: list[str]) -> list[dict[str, Any]]:
+        self._maybe_fail("add_labels")
+        if issue_number in self.label_errors:
+            raise self.label_errors[issue_number]
+        self.added_labels.append((repo, issue_number, list(labels)))
+        return [{"name": lbl} for lbl in labels]
+
+    def get_issue(self, repo: str, issue_number: int) -> dict[str, Any]:
+        self._maybe_fail("get_issue")
+        if issue_number in self.issue_errors:
+            raise self.issue_errors[issue_number]
+        if issue_number not in self.issues:
+            raise GitHubAPIError(f"Issue {repo}#{issue_number} not found", status_code=404)
+        return self.issues[issue_number]
+
+    def get_pull_request(self, repo: str, pr_number: int) -> dict[str, Any]:
+        self._maybe_fail("get_pull_request")
+        if pr_number in self.pr_errors:
+            raise self.pr_errors[pr_number]
+        if pr_number not in self.prs:
+            raise GitHubAPIError(f"PR {repo}#{pr_number} not found", status_code=404)
+        return self.prs[pr_number]
+
+    def list_open_pull_requests(
+        self,
+        repo: str,
+        *,
+        label: str | None = None,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        self._maybe_fail("list_open_pull_requests")
+        items: list[dict[str, Any]] = []
+        for num in sorted(self.prs.keys()):
+            pr = self.prs[num]
+            # Include even if caller wants to test live state re-check via a separate `prs` list;
+            # list_open_pull_requests filters on initial state unless marked `_list_as_open`.
+            is_open = str(pr.get("state", "open")).lower() == "open" or pr.get("_list_as_open")
+            if not is_open:
+                continue
+            if label is not None:
+                lbls = [
+                    lbl["name"] if isinstance(lbl, dict) else lbl
+                    for lbl in (pr.get("labels") or [])
+                ]
+                if label not in lbls:
+                    continue
+            items.append(pr)
+        return items[:limit] if limit is not None else items
+
+    def list_issue_comments(self, repo: str, issue_number: int) -> list[dict[str, Any]]:
+        self._maybe_fail("list_issue_comments")
+        return list(self.comments.get(issue_number, []))
+
+    def post_issue_comment(self, repo: str, issue_number: int, body: str) -> dict[str, Any]:
+        self._maybe_fail("post_issue_comment")
+        self.posted_comments.append((repo, issue_number, body))
+        comment = {"id": len(self.posted_comments), "body": body}
+        self.comments.setdefault(issue_number, []).append(comment)
+        return comment
+
+    def remove_label(self, repo: str, issue_number: int, label: str) -> None:
+        self._maybe_fail("remove_label")
+        self.removed_labels.append((repo, issue_number, label))
+
+    def list_pr_reviews(self, repo: str, pr_number: int) -> list[dict[str, Any]]:
+        self._maybe_fail("list_pr_reviews")
+        return list(self.reviews.get(pr_number, []))
+
+    def list_pr_files(self, repo: str, pr_number: int) -> list[dict[str, Any]]:
+        self._maybe_fail("list_pr_files")
+        if pr_number not in self.pr_files:
+            raise GitHubAPIError(f"PR files not found for {repo}#{pr_number}", status_code=404)
+        return list(self.pr_files[pr_number])
+
+    def compare_commits(self, repo: str, base: str, head: str) -> dict[str, Any]:
+        self._maybe_fail("compare_commits")
+        key = (base, head)
+        if key not in self.compares:
+            raise GitHubAPIError(f"Compare {base}...{head} not found", status_code=404)
+        return self.compares[key]
+
+    def list_check_runs(self, repo: str, ref: str) -> list[dict[str, Any]]:
+        self._maybe_fail("list_check_runs")
+        if ref in self.check_runs_sequence and self.check_runs_sequence[ref]:
+            seq = self.check_runs_sequence[ref]
+            return list(seq.pop(0) if len(seq) > 1 else seq[0])
+        return list(self.check_runs.get(ref, []))
+
+    def get_commit(self, repo: str, sha: str) -> dict[str, Any]:
+        self._maybe_fail("get_commit")
+        if sha not in self.commits:
+            raise GitHubAPIError(f"Commit {sha} not found", status_code=404)
+        return self.commits[sha]
+
+    def list_workflow_runs(
+        self,
+        repo: str,
+        *,
+        head_sha: str | None = None,
+        branch: str | None = None,
+        per_page: int = 30,
+    ) -> list[dict[str, Any]]:
+        self._maybe_fail("list_workflow_runs")
+        self.workflow_run_queries.append((head_sha, branch))
+        if head_sha is not None:
+            return list(self.workflow_runs_by_sha.get(head_sha, []))[:per_page]
+        if branch is not None:
+            return list(self.workflow_runs_by_branch.get(branch, []))[:per_page]
+        return []
+
+    def list_issue_events(
+        self,
+        repo: str,
+        issue_number: int,
+        *,
+        per_page: int = 50,
+    ) -> list[dict[str, Any]]:
+        self._maybe_fail("list_issue_events")
+        return list(self.issue_events.get(issue_number, []))[:per_page]
+
+    def graphql(self, query: str, variables: dict[str, Any] | None = None) -> dict[str, Any]:
+        self._maybe_fail("graphql")
+        if not self.graphql_responses:
+            raise GitHubAPIError("No fake GraphQL response configured")
+        return self.graphql_responses.pop(0)
+
+
+@pytest.fixture
+def sample_config() -> Config:
+    return Config(
+        repo=RepoConfig(default_branch="main", branch_prefix="agent/issue-", allow_fork_prs=False),
+        bots=BotsConfig(
+            worker_login="ci-worker[bot]",
+            reviewer_login="ci-reviewer[bot]",
+            commit_author_name="agent-worker[bot]",
+            commit_author_email="agent-worker[bot]@users.noreply.github.com",
+        ),
+        labels=LabelsConfig(
+            ready_for_work="Ready for work",
+            ai_pr="ai-pr",
+            review_requested="ai-review-requested",
+            review_pending="ai-review-pending",
+            approved="ai-approved",
+            needs_human="needs-human",
+            workflow_changes="workflow-changes",
+            container_labels=("epic", "initiative"),
+        ),
+        checks=ChecksConfig(
+            required=("Unit Tests", "Lint", "Secret Scan"),
+            green_conclusions=("success", "neutral", "skipped"),
+            poll_interval_seconds=10,
+            poll_timeout_seconds=60,
+        ),
+        limits=LimitsConfig(
+            review_no_verdict_retries=2,
+            ci_fix_retries=2,
+            review_round_limit=7,
+            watchdog_grace_minutes=180,
+            watchdog_max_prs=25,
+        ),
+        security=SecurityConfig(
+            protected_paths=(r"^.github/", r"^.opencode/", r"^.agentic-ci.toml$"),
+        ),
+        agent=AgentConfig(runtime="opencode", model="", timeout_minutes=120),
+        hitl=HitlConfig(backend="github_comment", question_timeout_seconds=5400),
+    )
+
+
+@pytest.fixture
+def fake_client() -> FakeGitHubClient:
+    return FakeGitHubClient()

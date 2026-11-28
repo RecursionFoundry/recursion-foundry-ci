@@ -1,0 +1,125 @@
+"""Tests for declarative `.agentic-ci.toml` config loading and validation."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from recursion_foundry_ci.config import ConfigError, load_config, parse_config
+
+
+def test_load_repo_example_and_dogfood_configs() -> None:
+    root = Path(__file__).resolve().parent.parent
+    example = load_config(root / ".agentic-ci.example.toml")
+    dogfood = load_config(root / ".agentic-ci.toml")
+
+    assert example.repo.default_branch == "main"
+    assert example.repo.branch_prefix == "agent/issue-"
+    assert example.repo.allow_fork_prs is False
+    assert example.limits.review_round_limit == 7
+    assert example.hitl.backend == "github_comment"
+    assert example.security.protected_paths == (
+        "^\\.github/",
+        "^\\.opencode/",
+        "^\\.gitleaks\\.toml$",
+        "^\\.agentic-ci\\.toml$",
+    )
+    assert dogfood.checks.required == ("Guardrails", "Secret Scan")
+    assert dogfood.to_dict()["repo"]["default_branch"] == "main"
+
+
+def test_parse_empty_config_uses_defaults() -> None:
+    # The empty config no longer parses: [checks].required is mandatory (fail-closed,
+    # an empty required set would make every CI gate vacuously green).
+    with pytest.raises(ConfigError, match=r"\[checks\]\.required"):
+        parse_config({})
+
+
+def test_missing_file_raises_config_error(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError, match="not found"):
+        load_config(tmp_path / "missing.toml")
+
+
+def test_invalid_toml_syntax_raises_config_error(tmp_path: Path) -> None:
+    bad = tmp_path / "bad.toml"
+    bad.write_text("[repo\ndefault_branch = 'main'\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="Invalid TOML"):
+        load_config(bad)
+
+
+def test_unknown_section_and_key_rejected() -> None:
+    with pytest.raises(ConfigError, match="Unknown top-level section"):
+        parse_config({"bogus": {}})
+    with pytest.raises(ConfigError, match="Unknown key"):
+        parse_config({"repo": {"nonexistent": "x"}})
+
+
+def test_type_and_range_validation() -> None:
+    # Every partial config must include a valid [checks] section: parse_config
+    # rejects a missing/empty required-checks list (fail-closed).
+    valid_checks = {"checks": {"required": ["Guardrails"]}}
+    with pytest.raises(ConfigError, match="must be a boolean"):
+        parse_config({"repo": {"allow_fork_prs": "yes"}, **valid_checks})
+    with pytest.raises(ConfigError, match="must be an integer"):
+        parse_config({"limits": {"review_round_limit": True}, **valid_checks})
+    with pytest.raises(ConfigError, match=">= 1"):
+        parse_config({"limits": {"review_round_limit": 0}, **valid_checks})
+    with pytest.raises(ConfigError, match="must be one of"):
+        parse_config({"hitl": {"backend": "carrier_pigeon"}, **valid_checks})
+    with pytest.raises(ConfigError, match="Invalid regex"):
+        parse_config({"security": {"protected_paths": ["[unclosed"]}, **valid_checks})
+    with pytest.raises(ConfigError, match="must not be empty"):
+        parse_config({"checks": {"required": ["Guardrails"], "green_conclusions": []}})
+    with pytest.raises(ConfigError, match=r"\[checks\]\.required"):
+        parse_config({"checks": {"required": []}})
+    with pytest.raises(ConfigError, match=r"\[checks\]\.required"):
+        parse_config({"checks": {}})
+
+
+def test_missing_security_section_gets_hardened_defaults() -> None:
+    """The parse-path fallback default must match the SecurityConfig dataclass
+    default (escaped dots + .gitleaks.toml), not the old unescaped triple."""
+    cfg = parse_config({"checks": {"required": ["Guardrails"]}})
+    assert cfg.security.protected_paths == (
+        "^\\.github/",
+        "^\\.opencode/",
+        "^\\.gitleaks\\.toml$",
+        "^\\.agentic-ci\\.toml$",
+    )
+
+
+def test_label_names_reject_commas() -> None:
+    """The issues-label API filter is comma-separated: a comma in a configured
+    label name would make the watchdog's server-side filter match nothing and
+    silently scan zero PRs (fail-open)."""
+    valid = {"checks": {"required": ["Guardrails"]}}
+    base = {
+        "labels": {
+            "ai_pr": "ai,pr",
+        },
+        **valid,
+    }
+    with pytest.raises(ConfigError, match="comma"):
+        parse_config(base)
+
+    for field in (
+        "ready_for_work",
+        "review_requested",
+        "review_pending",
+        "approved",
+        "needs_human",
+        "workflow_changes",
+    ):
+        bad = {"labels": {field: "x,y"}, **valid}
+        with pytest.raises(ConfigError, match="comma"):
+            parse_config(bad)
+
+    # Comma-free custom labels parse fine.
+    ok = parse_config(
+        {
+            "labels": {"ai_pr": "auto-pr", "needs_human": "escalate"},
+            **valid,
+        }
+    )
+    assert ok.labels.ai_pr == "auto-pr"

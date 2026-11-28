@@ -1,0 +1,179 @@
+# Architecture, Production Edge Cases & `rf-ci` CLI Reference
+
+`recursion-foundry-ci` separates **orchestration plumbing** (thin, SHA-pinned GitHub Actions workflows `W1`–`W6`) from **deterministic state-machine logic** (the zero-dependency Python 3.11+ engine `rf-ci`).
+
+Every complex condition — pagination, timestamp staleness, review-round counting, protected-path diff scanning, recovery budgets, and watchdog silence detection — lives in pure, unit-tested Python modules (`src/recursion_foundry_ci/`) rather than brittle inline `jq`/`bash` snippets.
+
+---
+
+## 1. The 6-Workflow State Machine (`W1`–`W6`)
+
+| Workflow | Trigger | Identity Used | Primary Responsibility |
+| --- | --- | --- | --- |
+| **W1 — Issue Worker** | Issue labeled `Ready for work` | Worker App (`bots.worker_login`) | Preflight guards (skip containers & `workflow-changes`), run coding agent on `<branch_prefix><N>`, scan protected paths, push branch, open PR with `ai-pr` (stripping any stray `ai-review-requested` so `CI` runs first and W5 gates W2) and smart `Part of #N` vs `Closes #N` body. |
+| **W2 — PR Reviewer** | PR labeled `ai-review-requested` | Reviewer App (`bots.reviewer_login`) + `GITHUB_TOKEN` | Preflight guards (fork-PR gate, terminal labels, `workflow-changes`), add `ai-review-pending`, wait for required CI checks (`evaluate-checks --wait`), run review agent, enforce 2-tier no-verdict recovery (`decide-no-verdict`), remove `ai-review-pending`. |
+| **W3 — Review Responder** | `pull_request_review` submitted (`changes_requested`) | Worker App + `GITHUB_TOKEN` | Preflight guards, enforce `review_round_limit`, run worker agent to address review feedback, scan protected paths, recover bookkeeping-only no-op rounds (`decide-noop-round`), push commits (triggers CI + W5). |
+| **W4 — Approval Gate** | `pull_request_review` submitted (`approved` by `bots.reviewer_login`) | Reviewer App + `GITHUB_TOKEN` | Verify `live_head_sha == review_commit_id` (`review-state --review-commit-id`). If fresh: remove `ai-review-requested`/`ai-review-pending`, re-verify live head + required checks at apply time, add `ai-approved`. If stale: auto-dismiss stale approval and do not label `ai-approved`. (Human merge remains the HITL boundary; W4 does not send separate HITL notifications.) |
+| **W5 — CI Bridge & Auto-Fix** | `workflow_run` completed on PR head (or CI checks green/red) | Worker App + `GITHUB_TOKEN` | Check `ai-approved` timestamp staleness (`review-state --check-stale-approved`); on green CI after W1 PR creation or W3 fix push, add `ai-review-requested` via Worker App token to trigger W2; on red CI, run bounded CI-fix agent up to `ci_fix_retries` and escalate on budget exhaustion or unchanged SHA. |
+| **W6 — Silent Dead-End Watchdog** | Scheduled cron (every 30 minutes) | `GITHUB_TOKEN` (flag-only) | Scan open `ai-pr` PRs (`watchdog-scan`). Flags two dead-end signatures with `needs-human` + evidence comment + HITL notification: (1) latest bot verdict `CHANGES_REQUESTED` with no loop activity past the grace window, and (2) no bot verdict at all with no loop labels (first-review strandings from W2 wait-timeout/`fail_no_token`/job timeout). **Never** re-adds trigger labels or attempts automated recovery. |
+
+---
+
+## 2. Deep Dive: The 10 Production Edge Cases ("Crown Jewels")
+
+Each invariant below corresponds to a real failure mode encountered in autonomous multi-workflow GitHub Actions loops, with deterministic unit tests in `tests/`.
+
+### Edge Case 1: Dual-App vs. `GITHUB_TOKEN` Non-Recursion
+- **Problem:** GitHub Actions blocks workflows triggered by events emitted with `GITHUB_TOKEN` to stop infinite loops. Using a single PAT or App for *all* actions breaks that safety net, causing label updates or error comments to recursively re-trigger workflows.
+- **Solution:** Separate actions strictly by intent:
+  - Cross-workflow transitions (`ai-review-requested`, `APPROVE`, `REQUEST_CHANGES`, remediation pushes) use the **Worker App** or **Reviewer App** installation token.
+  - Non-triggering housekeeping (`ai-review-pending`, `needs-human`, escalation comments, W6 watchdog flags) uses **`GITHUB_TOKEN`**.
+- **Result:** Recursion is structurally impossible without disabling legitimate handoffs across W1 -> CI -> W5 -> W2 -> W3 -> CI -> W5 -> W2 -> W4.
+
+### Edge Case 2: Two-Tier Stream-Drop No-Verdict Recovery (W2)
+- **Problem:** LLM streaming APIs occasionally drop connections cleanly or finish a turn without executing the final `gh pr review` call — leaving the agent process exiting with code `0` and **no substantive verdict** on `head_sha`.
+- **Solution (`decide_no_verdict_recovery` in `recovery.py`):**
+  - **Tier 1 (free in-job retry):** If `not has_verdict`, `primary_exit_code == 0`, and `not in_job_retry_attempted`, run one immediate in-job retry without consuming retry budget or posting markers.
+  - **Tier 2 (whole-run label re-trigger):** If still no verdict (or non-zero exit), count `<!-- ai-review-attempt -->` markers against `limits.review_no_verdict_retries`. If budget remains and an App retry token is available, post a marker and re-add `ai-review-requested`. If the retry token is unavailable (`fail_no_token`), fail without burning budget. Once exhausted, escalate idempotently (`<!-- ai-review-escalated -->` + `needs-human`).
+  - **Deliberate non-re-arm on CI wait timeout:** when required checks are not green at wait time, W2 defers to W5 without re-adding the review-requested trigger label. Re-arming would loop (re-trigger → 35-minute wait → timeout → re-add) with no new information; a head whose CI never completes is caught by the W6 no-verdict stuck signature after the grace window instead. Do not "fix" this into a re-arm.
+
+### Edge Case 3: Bookkeeping-Only ("No-Op") Bot Review Round Recovery (W3)
+- **Problem:** Occasionally the bot reviewer requests changes that turn out to require only thread replies, documentation clarification, or verification — the W3 worker resolves the threads and exits cleanly **without pushing a new commit**. Because no new commit is pushed, CI never re-runs and W5 never fires, leaving the PR stranded forever.
+- **Solution (`decide_noop_round_recovery` in `recovery.py`):**
+  - Runs only for `reviewer_login == config.bots.reviewer_login` (human reviews preserve the human contract to re-review when ready).
+  - If `live_head_sha == before_sha` and neither `needs-human`, `ai-review-requested`, nor `ai-review-pending` is set:
+    - Live-check required CI checks (`evaluate_checks_live`).
+    - If all required checks are green -> **`reclaim`**: post `<!-- ai-noop-round-recovery -->` and re-add `ai-review-requested`.
+    - If checks are red/incomplete/missing -> **`stall_escalate`**: post `<!-- ai-noop-round-stalled -->` and add `needs-human`.
+
+### Edge Case 4: W4 Stale-Approval Auto-Dismiss
+- **Problem:** A commit pushed while W2 is reviewing can land milliseconds before R1 submits `APPROVED` against the *older* `commit_id`. Blindly adding `ai-approved` on `pull_request_review: approved` would rubber-stamp unreviewed code.
+- **Solution (`validate_approval_freshness` in `reviews.py`):**
+  - W4 fetches the **live** PR head SHA and requires exact string equality `live_head_sha == review_commit_id` (fail-closed if either is empty).
+  - On mismatch, W4 refuses to apply `ai-approved` and dismisses the stale approval so the newer commit must pass review.
+
+### Edge Case 5: W5 Timestamp Staleness of `ai-approved`
+- **Problem:** A PR previously labeled `ai-approved` can receive new commits (human follow-up, rebase, or conflict resolution). Relying on label presence alone lets stale `ai-approved` labels persist across newer commits.
+- **Solution (`is_approved_label_stale` in `reviews.py`):**
+  - Fetches the latest `APPROVED` review from `bots.reviewer_login` and the head commit's UTC timestamp (`commit.committer.date`, fallback `commit.author.date`).
+  - Parses both as timezone-aware UTC ISO-8601 timestamps and returns **stale (fail-closed)** if the approval timestamp is missing, commit timestamp is unparseable, or `approval_dt < head_dt`.
+
+### Edge Case 6: W6 Flag-Only Watchdog Accounting for `workflow_run` Blind Spots & `COMMENTED` Thread Hygiene
+- **Problem:** Two classic false-positive / false-negative bugs plague PR watchdogs:
+  1. GitHub's `actions/runs?head_sha=<sha>` endpoint does not reliably surface `workflow_run` jobs (like W5) because `workflow_run` executes on the default branch context. Checking only workflow runs falsely flags active W5 remediation loops as stuck.
+  2. GitHub creates a `COMMENTED` review object whenever a reviewer replies in an inline thread *after* submitting `APPROVED` or `CHANGES_REQUESTED`. Treating the latest review of *any* state as the verdict hides an earlier `CHANGES_REQUESTED` verdict.
+- **Solution (`watchdog.py` + `reviews.py`):**
+  - `latest_substantive_verdict` strictly ignores `COMMENTED` and `PENDING` reviews across the full paginated review list.
+  - W6 checks **three** activity signals against `limits.watchdog_grace_minutes`: (a) workflow runs on `head_sha` (with branch fallback), (b) **check-runs on `head_sha`** as the proxy for W5 `workflow_run` activity, and (c) loop-label issue events (`labeled`/`unlabeled`).
+  - W6 is strictly **flag-only**: it ensures `needs-human`, posts an evidence comment (`<!-- ai-watchdog-flagged -->`), and re-notifies only if a newer `CHANGES_REQUESTED` verdict arrived after the last flag (`last_flag_dt < verdict_dt`). If *every* candidate PR fetch fails (`fetch_errors == scanned > 0`), it raises `WatchdogAllFetchesFailedError` so outages never fail silently.
+
+### Edge Case 7: Live-API TOCTOU Preflight Guards
+- **Problem:** GitHub Actions event payloads (`github.event.issue.labels`, `github.event.pull_request.labels`) are snapshots captured when the webhook was enqueued. By the time a queued runner starts, a human may have added `needs-human`, `workflow-changes`, or `epic`, or closed the PR.
+- **Solution (`preflight.py`):**
+  - Every workflow begins with `rf-ci preflight-issue` or `rf-ci preflight-pr`, querying the **live** GitHub API (never trusting stale webhook JSON).
+  - `preflight-issue` blocks `container_labels` (e.g., `epic`, `initiative`) and `workflow_changes`.
+  - `preflight-pr` enforces the same-repo fork gate (`head.repo.full_name == base.repo.full_name`), optional `ai_pr` membership, terminal labels (`needs_human`, `approved`), and `workflow_changes` on **both** the PR and its linked issue parsed from `<branch_prefix><N>`.
+
+### Edge Case 8: Partial-PR `Part of #N` vs. `Closes #N` with Spoofing Protection (W1)
+- **Problem:** If a W1 worker times out, crashes after pushing partial commits, or explicitly defers protected workflow changes (`<!-- ai-deferred-workflows -->`), opening the PR with `Closes #N` would prematurely close the tracking issue upon merge. Conversely, trusting an unauthenticated comment marker would let any external commenter spoof the PR body.
+- **Solution (`decide_pr_body` in `recovery.py`):**
+  - Switches the PR body to `Part of #N` when either (a) a comment **authored strictly by `bots.worker_login`** contains `<!-- ai-deferred-workflows -->` (appending the post-marker disclosure section), OR (b) `worker_outcome != "success"`.
+  - Only emits `Closes #N` when the worker succeeded completely with no deferred-work marker.
+
+### Edge Case 9: Composite-Action `vars`/`secrets` Load-Time Guard & Strict Prompt Rendering
+- **Problem:** GitHub Actions rejects workflows at YAML parse/load time if a composite action references `secrets.*` or `vars.*` directly inside its `action.yml` instead of receiving explicit inputs. Separately, naive `envsubst` over prompt templates corrupts shell variables (`$GITHUB_OUTPUT`), GraphQL queries (`$owner`), or recursively expands untrusted issue text containing `${SECRET}`.
+- **Solution:**
+  - Composite actions declare explicit `inputs:` and receive values from the caller workflow — never referencing `secrets.*`/`vars.*` directly.
+  - `rf-ci render-prompt` (`prompts.py`) performs single-pass substitution of **only** explicitly allowlisted `${VAR}` tokens (`--allow` / `--require`), failing closed on missing required variables and leaving all unbraced `$VAR` and non-allowlisted `${OTHER}` intact.
+
+### Edge Case 10: Process-Group `timeout -k 30s` & Trusted Control-Plane Checkout
+- **Problem:** Sending `SIGTERM` to only the immediate child process (or passing `--foreground` to `timeout`) allows orphaned agent subshells (language servers, test daemons, container wrappers) to stay alive and keep stdout pipes open until GitHub's 6-hour hard kill, preventing post-run recovery steps (`decide-pr-body`, `decide-no-verdict`, escalation) from ever executing. Simultaneously, checking out orchestration scripts from the PR head exposes the runner to pwn requests.
+- **Solution:**
+  - Agent invocations run with `timeout -k 30s <duration> ...` (deliberately omitting `--foreground` so `timeout` places the agent in its own process group and delivers `SIGTERM` — followed by `SIGKILL` after 30s — to the entire process tree, cleaning up orphaned children) with a budget strictly shorter than the workflow job timeout so cleanup, protected-path scans, and escalation steps always run deterministically.
+  - All orchestration code (`rf-ci`, `.agentic-ci.toml`, prompts, composite actions) is checked out from `repo.default_branch` into a separate trusted path, never executed from the untrusted PR checkout.
+
+---
+
+## 3. Declarative Configuration (`.agentic-ci.toml`)
+
+Copy `.agentic-ci.example.toml` to `.agentic-ci.toml` at your repository root and validate with `rf-ci validate-config`. Unknown sections or keys fail closed with `ConfigError`.
+
+| Section | Key | Default | Description |
+| --- | --- | --- | --- |
+| `[repo]` | `default_branch` | `"main"` | Trusted control-plane & PR base branch |
+| `[repo]` | `branch_prefix` | `"agent/issue-"` | Branch naming convention (`<prefix><issue_number>`) used to link PRs back to issues |
+| `[repo]` | `allow_fork_prs` | `false` | Fail-closed fork-PR gate (`head.repo.full_name == base.repo.full_name`) |
+| `[bots]` | `worker_login` | `"ci-worker[bot]"` | Exact GitHub login of the Worker App |
+| `[bots]` | `reviewer_login` | `"ci-reviewer[bot]"` | Exact GitHub login of the Reviewer App |
+| `[bots]` | `commit_author_name` | `"agent-worker[bot]"` | Git commit author name for worker commits |
+| `[bots]` | `commit_author_email` | `"agent-worker[bot]@users.noreply.github.com"` | Git commit author email |
+| `[labels]` | `ready_for_work` | `"Ready for work"` | Issue label triggering W1 |
+| `[labels]` | `ai_pr` | `"ai-pr"` | Membership label identifying autonomous PRs |
+| `[labels]` | `review_requested` | `"ai-review-requested"` | PR label triggering W2 review |
+| `[labels]` | `review_pending` | `"ai-review-pending"` | In-flight lock label during W2 |
+| `[labels]` | `approved` | `"ai-approved"` | Terminal approval label set by W4 |
+| `[labels]` | `needs_human` | `"needs-human"` | Terminal human-escalation label |
+| `[labels]` | `workflow_changes` | `"workflow-changes"` | Control-plane change block label (checked on issues and PRs) |
+| `[labels]` | `container_labels` | `["epic", "initiative"]` | Parent/container issue labels skipped by W1 |
+
+> **Label renames — what is wired and what is constrained.** `rf-ci validate-config --github-output` emits every configured label name (`label_ai_pr`, `label_needs_human`, …), and all step-level label mutations in W1–W5 consume those outputs, so renaming a label in `[labels]` propagates. Two documented platform constraints remain: (1) job-level `if:` expressions run **before checkout** and cannot read this file, so the five job-level label filters keep the default literals — if you rename a loop label, update those job `if:` expressions too; (2) labels interpolated into REST URL paths (`DELETE …/labels/<name>`) must stay URL-safe (no spaces).
+| `[checks]` | `required` | `[]` | Exact check-run names required to pass before review / recovery |
+| `[checks]` | `green_conclusions` | `["success", "neutral", "skipped"]` | Completed check conclusions treated as green |
+| `[checks]` | `poll_interval_seconds` | `15` | Polling interval for `evaluate-checks --wait` |
+| `[checks]` | `poll_timeout_seconds` | `1800` | Maximum wait before `evaluate-checks --wait` returns `timed_out: true` |
+| `[limits]` | `review_no_verdict_retries` | `2` | Max W2 Tier 2 whole-run re-triggers per PR |
+| `[limits]` | `ci_fix_retries` | `2` | Max W5 automated CI-fix attempts per PR |
+| `[limits]` | `review_round_limit` | `7` | Max bot `CHANGES_REQUESTED` rounds before human escalation |
+| `[limits]` | `watchdog_grace_minutes` | `180` | Silence threshold before W6 flags a stuck loop |
+| `[limits]` | `watchdog_max_prs` | `25` | Max open `ai-pr` PRs inspected per W6 tick |
+| `[security]` | `protected_paths` | `["^.github/", "^.opencode/", "^.agentic-ci.toml$"]` | Regexes blocked from autonomous modification (checked on `filename` and `previous_filename`) |
+| `[agent]` | `runtime` | `"opencode"` | Agent runtime identifier |
+| `[agent]` | `model` | `""` | Optional model override string |
+| `[agent]` | `timeout_minutes` | `120` | Agent execution timeout budget |
+| `[hitl]` | `backend` | `"github_comment"` | One of `github_comment`, `telegram`, `webhook`, `noop` |
+| `[hitl]` | `question_timeout_seconds` | `5400` | Blocking reply timeout for `hitl-ask` (supported by `telegram`) |
+
+> **Note on custom `[labels]`:** If you rename any state label in `[labels]`, keep the static `if:` trigger expressions and label mutations in `.github/workflows/*.yml` (or matching repository variables such as `vars.LABEL_*`) synchronized with `.agentic-ci.toml`.
+
+---
+
+## 4. `rf-ci` CLI Reference
+
+Global flags accepted before every subcommand:
+- `--config <path>` — path to `.agentic-ci.toml` (default: `.agentic-ci.toml`)
+- `--github-output <path>` — optional path to `$GITHUB_OUTPUT` for safe step output writing
+
+Authentication for GitHub API commands reads `GH_TOKEN` (fallback: `GITHUB_TOKEN`) and optional `GITHUB_API_URL` (default: `https://api.github.com`). Every list call automatically follows `Link: rel="next"` pagination headers.
+
+| Subcommand | Required / Key Flags | Exit Codes & Behavior |
+| --- | --- | --- |
+| `validate-config` | *(none)* | Validates `.agentic-ci.toml` and prints parsed JSON (`0` valid, `1` error). |
+| `preflight-issue` | `--issue <N>` `[--repo owner/name]` | Live-API W1 issue guard: blocks `container_labels` and `workflow_changes`. Emits `{proceed, skip, reason, ...}`. |
+| `preflight-pr` | `--pr <N>` `[--require-ai-pr]` `[--repo owner/name]` | Live-API PR guard: fork-PR check, optional `ai_pr` label check, `needs_human`/`approved` skip, PR & linked-issue `workflow_changes` escalation. |
+| `scan-protected-paths` | `--pr <N>` **or** `--head <ref> [--base <ref>]` `[--repo owner/name]` | Scans paginated PR files or `base...head` compare diff (including renames). Exit `0` if clean, `2` if violations found, `1` on API error (fail-closed). |
+| `evaluate-checks` | `--ref <sha>` `[--wait]` `[--repo owner/name]` | Evaluates latest check-run per required check ordered by `(started_at or created_at)`. `--wait` fast-fails on first failure. Exit `0` if `all_green`, `1` otherwise. |
+| `review-state` | `--pr <N>` `[--head-sha <sha>]` `[--review-commit-id <sha>]` `[--check-stale-approved]` `[--repo owner/name]` | Returns paginated bot verdict state, `has_verdict_for_head`, `bot_changes_requested_rounds`, `round_limit_reached`, W4 `approval_fresh`, and W5 `approved_label_stale`. |
+| `decide-pr-body` | `--issue <N>` `[--worker-outcome <str>]` `[--repo owner/name]` | Computes W1 PR body (`Part of #N` vs `Closes #N`), authenticating `<!-- ai-deferred-workflows -->` strictly against `bots.worker_login`. |
+| `decide-no-verdict` | `--pr <N> --head-sha <sha>` `[--primary-exit-code <int>]` `[--in-job-retry-attempted]` `[--retry-token-available]` `[--repo owner/name]` | Computes W2 two-tier recovery action (`none`, `in_job_retry`, `retrigger`, `escalate`, `fail_no_token`). |
+| `decide-noop-round` | `--pr <N> --before-sha <sha> --reviewer <login>` `[--repo owner/name]` | Computes W3 no-op bot round recovery (`none`, `reclaim`, `stall_escalate`) using live PR head, labels, and check-runs. |
+| `watchdog-scan` | `[--dry-run]` `[--repo owner/name]` | Runs W6 flag-only scan over open `ai-pr` PRs; posts `needs-human`, evidence comment, and HITL notification unless `--dry-run`. Fails loudly (`exit 1`) if every PR fetch errors. |
+| `render-prompt` | `--template <path>` `[--allow VAR]...` `[--require VAR]...` `[--var KEY=VAL]...` `[--output <path>]` | Strict single-pass allowlisted `${VAR}` prompt rendering (falls back to process env for `--var`). |
+| `hitl-notify` | `<message>` `[--backend <name>]` `[--repo owner/name]` `[--issue <N>]` `[--target-url <url>]` | Sends a one-way notification via `github_comment`, `telegram`, `webhook`, or `noop`. |
+| `hitl-ask` | `<question>` `[--timeout <sec>]` `[--backend <name>]` `[--repo owner/name]` `[--issue <N>]` `[--target-url <url>]` | Asks a human a blocking question (supported synchronously via concurrent-safe unconfirmed Telegram polling using `reply_to_message` or a 4-char confirmation code). |
+
+---
+
+## 5. Hidden HTML State Markers
+
+State transitions that need idempotent cross-run memory store machine-readable HTML comment markers on the issue/PR timeline (`src/recursion_foundry_ci/markers.py`):
+
+| Marker | Owner | Purpose |
+| --- | --- | --- |
+| `<!-- ai-deferred-workflows -->` | W1 (`bots.worker_login` only) | Forces `Part of #N` and appends deferred-work disclosure to PR body |
+| `<!-- ai-review-attempt -->` | W2 | Tracks Tier 2 no-verdict whole-run re-trigger budget |
+| `<!-- ai-review-escalated -->` | W2 | Prevents duplicate escalation comments after no-verdict budget exhaustion |
+| `<!-- ai-test-fix-attempt -->` | W5 | Tracks automated CI-fix remediation attempts |
+| `<!-- ai-test-fix-escalated -->` | W5 | Prevents duplicate CI-fix escalation comments |
+| `<!-- ai-noop-round-recovery -->` | W3 | Records bookkeeping-only round reclaim |
+| `<!-- ai-noop-round-stalled -->` | W3 | Records bookkeeping-only round escalation when CI is not green |
+| `<!-- ai-watchdog-flagged -->` | W6 | Records flag-only watchdog escalation and timestamp for re-flag gating |

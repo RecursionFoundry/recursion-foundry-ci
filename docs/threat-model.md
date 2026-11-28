@@ -1,0 +1,164 @@
+# Threat Model
+
+This document defines the threat model, trust boundaries, identity model, and honest security limitations for `recursion-foundry-ci`.
+
+It is written for security engineers, infrastructure reviewers, and platform maintainers evaluating autonomous AI coding/review workflows in GitHub Actions.
+
+---
+
+## 1. System Overview & Assets
+
+`recursion-foundry-ci` runs a 6-workflow (`W1`–`W6`) autonomous issue-to-PR-to-review loop backed by a zero-dependency Python 3.11+ state-machine engine (`rf-ci`).
+
+### Protected Assets
+
+| Asset | Confidentiality | Integrity | Availability | Blast Radius if Compromised |
+| --- | --- | --- | --- | --- |
+| **Default branch (`main`)** | Medium (public or private repo) | **Critical** | High | Arbitrary code execution in production/CI |
+| **Control plane (`.github/**`, `.opencode/**`, `.agentic-ci.toml`)** | Low | **Critical** | High | Persistent backdoor / secret exfiltration across future runs |
+| **Worker App & Reviewer App private keys** | **Critical** | **Critical** | Medium | Spoofed code pushes or spoofed `APPROVED` verdicts |
+| **ARC Runner App private key (self-hosted only)** | **Critical** | High | High | Rogue runner registration capable of intercepting repository secrets |
+| **LLM API / Gateway keys** | **High** | Medium | Medium | Unbounded inference spend or upstream data exfiltration |
+| **HITL credentials (`TELEGRAM_BOT_TOKEN`, `HITL_WEBHOOK_URL`)** | High | Medium | Low | Spoofed human approvals or alert suppression |
+| **Self-hosted Kubernetes node & internal services (ARC only)** | **Critical** | **Critical** | **Critical** | Lateral movement to cluster secrets, databases, or host kernel |
+
+---
+
+## 2. Trust Zones & Boundaries
+
+```text
++-------------------------------------------------------------------------+
+| Zone A: Untrusted / Attacker-Influenced Input                           |
+|   - GitHub issue bodies & comments, PR diffs, review comments           |
+|   - Third-party packages, build scripts, test fixtures                  |
+|   - Indirect prompt injections embedded in source files or web fetches  |
++------------------------------------+------------------------------------+
+                                     |
+                         [Boundary 1: Trusted Control-Plane Checkout
+                          & Same-Repo Fork-PR Gate (`allow_fork_prs=false`)]
+                                     v
++-------------------------------------------------------------------------+
+| Zone B: Ephemeral Runner Execution Environment                          |
+|   - GitHub-hosted VM (`ubuntu-latest`) OR self-hosted ARC pod           |
+|   - Runs `rf-ci` CLI from trusted default branch                        |
+|   - Executes agent runtime (e.g., opencode) on PR checkout              |
+|   - Holds short-lived App installation token & LLM virtual gateway key  |
++------------------------------------+------------------------------------+
+                                     |
+                         [Boundary 2: Tri-Identity GitHub App Scoping
+                          & Protected-Path Diff Enforcement]
+                                     v
++-------------------------------------------------------------------------+
+| Zone C: Repository State & GitHub Control Plane                         |
+|   - Branch protection / rulesets on `main`                              |
+|   - Labels (`Ready for work`, `ai-pr`, `ai-review-requested`,           |
+|     `ai-review-pending`, `ai-approved`, `needs-human`,                  |
+|     `workflow-changes`)                                                 |
+|   - Immutable workflow definitions on default branch                    |
++-------------------------------------------------------------------------+
+```
+
+---
+
+## 3. Tri-Identity GitHub App Permission Matrix
+
+GitHub Actions intentionally suppresses workflow triggers caused by `GITHUB_TOKEN` to prevent infinite recursion. `recursion-foundry-ci` turns this platform rule into a **cryptographic trust boundary** by splitting automation across three single-purpose GitHub Apps plus `GITHUB_TOKEN`:
+
+| Identity | Config Key / Secret | Repository Permissions (Least Privilege) | Explicit Denials | Allowed State Transitions |
+| --- | --- | --- | --- | --- |
+| **Worker App** | `bots.worker_login` (e.g. `ci-worker[bot]`) | `contents: write`, `pull_requests: write`, `issues: write`, `checks: read` | **NO `workflows: write`**, no repo admin, cannot approve own PRs. `actions: read` may be granted at App level but is minted only on demand (`permission-actions` composite input, used by the W5 CI-fix agent). | W1: push branch, open PR with `ai-pr` (stripping any stray `ai-review-requested`, triggering CI); W5: add `ai-review-requested` on green CI to trigger W2, or push CI-fix commits; W3: push review-fix commits or reclaim no-op rounds with `ai-review-requested` |
+| **Reviewer App** | `bots.reviewer_login` (e.g. `ci-reviewer[bot]`) | `pull_requests: write`, `issues: read`, `contents: read`, `checks: read` | **NO `contents: write`**, **NO `workflows: write`** | W2: submit `APPROVE` / `REQUEST_CHANGES` verdicts (triggers W3/W4); W4: dismiss stale approvals |
+| **ARC Runner App** *(self-hosted only)* | K8s Secret `arc-github-app` (mounted only in controller/listener, never runner pods) | Repo `administration: write` OR Org `self_hosted_runners: write` | **NO `contents`**, **NO `pull_requests`**, **NO `workflows`** | Ephemeral runner registration & autoscaling |
+| **`GITHUB_TOKEN`** | Ephemeral per-job workflow token | Minimal per-job `permissions:` block (`issues: write`, `pull-requests: write`, `checks: read`, `actions: read` as needed) | Never triggers downstream workflows | Non-recursive housekeeping: add/remove `ai-review-pending`, add `needs-human`, post escalation/watchdog comments (`W6`) |
+
+**Why this matters:**
+1. Even if a compromised Worker agent attempts to approve its own PR, GitHub rejects self-approval and W4 only trusts `bots.reviewer_login`.
+2. Even if a compromised Worker agent attempts to push a modified `.github/workflows/*.yml`, GitHub's Git push gate rejects workflow modifications because the Worker App lacks `workflows: write` — **and** `rf-ci scan-protected-paths` scans both compare diffs and PR files (including renames) as a second defense-in-depth layer.
+3. Because `W6` (Watchdog) and escalation steps act via `GITHUB_TOKEN` and never re-add `ai-review-requested`, they cannot accidentally trigger runaway loops.
+
+---
+
+## 4. Public-OSS Pwn-Request Prevention
+
+"Pwn requests" occur when a workflow triggered by an untrusted PR (often via `pull_request_target`, `workflow_run`, or `issue_comment`) checks out attacker-controlled code or workflow helpers while holding secrets or write tokens.
+
+`recursion-foundry-ci` defends against pwn requests with six layered controls:
+
+| Control | Mechanism | Enforcement Point |
+| --- | --- | --- |
+| **1. Same-repo fork-PR gate** | `[repo].allow_fork_prs = false` (default) verifies `head.repo.full_name == base.repo.full_name` via live GitHub API. Deleted/null `head.repo` fails closed as a fork. | `rf-ci preflight-pr` (`src/recursion_foundry_ci/preflight.py`) |
+| **2. Trusted control-plane checkout** | Workflows check out `rf-ci`, `.agentic-ci.toml`, prompt templates, and helper actions from `repo.default_branch` (`main`), never from the PR head commit. | Workflow design (`W1`–`W6`) |
+| **3. Protected-path diff enforcement** | Rejects any change matching `[security].protected_paths` (`^.github/`, `^.opencode/`, `^.agentic-ci.toml$`) across both `filename` and `previous_filename` (catching rename bypasses). Fails closed on missing API fields or HTTP errors. | `rf-ci scan-protected-paths` (`src/recursion_foundry_ci/protected_paths.py`) |
+| **4. Linked-issue & PR `workflow-changes` guard** | Checks live labels on both the PR and its linked issue (`<branch_prefix><N>`) so an issue marked `workflow-changes` cannot be smuggled through W3/W5 by dropping a label on one side. | `rf-ci preflight-issue`, `rf-ci preflight-pr` |
+| **5. Safe `$GITHUB_OUTPUT` & prompt rendering** | Multi-line outputs use randomized `RF_CI_EOF_<16-hex>` heredoc delimiters (`write_github_outputs`). Prompt rendering substitutes ONLY allowlisted `${VAR}` tokens in a single pass (`rf-ci render-prompt`), preventing recursive expansion or shell injection. | `cli.py`, `prompts.py` |
+| **6. Static workflow supply-chain hygiene** | Workflows are linted with `actionlint`, audited for Actions security antipatterns with `zizmor`, scanned for leaked credentials with `gitleaks --redact`, and pin every third-party action to a 40-char commit SHA. | Repository CI + release checklist |
+
+---
+
+## 5. STRIDE Threat Matrix
+
+| Category | Concrete Threat | Mitigation in `recursion-foundry-ci` | Residual Risk / Operational Requirement |
+| --- | --- | --- | --- |
+| **Spoofing** | External user posts `<!-- ai-deferred-workflows -->` on an issue to prevent auto-close or inject text into the PR body | `decide_pr_body` strictly filters marker comments by `author_login == config.bots.worker_login` (`markers.py`, `recovery.py`) | Maintainer must keep `bots.worker_login` accurate in `.agentic-ci.toml` |
+| **Spoofing** | Non-reviewer or human comment tries to satisfy bot verdict or count toward review rounds | `reviews.py` filters exclusively by `author_login == config.bots.reviewer_login` and ignores `COMMENTED` and `PENDING` reviews | Branch protection should still enforce human/required-reviewer merge gates |
+| **Tampering** | Agent modifies `.github/workflows/`, `.opencode/`, or `.agentic-ci.toml` (or renames a file out of a protected path) | Worker App has no `workflows: write`; `scan-protected-paths` inspects both `filename` and `previous_filename` and escalates to `needs-human` | Repository admins should protect `.agentic-ci.toml` and `.github/` via `CODEOWNERS` / rulesets |
+| **Tampering** | Race condition: commits pushed while W2 review is in flight, leaving a stale `APPROVED` verdict or stale `ai-approved` label | W4 validates `live_head_sha == review_commit_id` (`validate_approval_freshness`) and auto-dismisses stale approvals; W5 compares UTC ISO-8601 `latest_approval.submitted_at < head_committed_at` (`is_approved_label_stale`, fail-closed on missing timestamps) | Enable GitHub's native "Dismiss stale pull request approvals when new commits are pushed" as defense in depth |
+| **Repudiation** | Silent dead-end or untraceable automated retries | Deterministic hidden HTML markers (`<!-- ai-review-attempt -->`, `<!-- ai-test-fix-attempt -->`, `<!-- ai-watchdog-flagged -->`) record every retry and escalation on the PR timeline; W6 posts evidence-rich flag-only comments | Retain GitHub Actions logs and optional LLM tracing |
+| **Information Disclosure** | Prompt-injected agent runs `env` or `cat /proc/self/environ` to exfiltrate LLM keys or tokens | Documented honestly in Section 7: use spend-capped virtual gateway keys, short-lived installation tokens (1h), `gitleaks --redact`, and egress NetworkPolicies | **High-priority operational control:** never place root/admin provider keys or long-lived PATs in runner env |
+| **Denial of Service** | Infinite CI/review loops burning runner minutes and LLM budget | Hard caps in `[limits]`: `review_round_limit` (7), `review_no_verdict_retries` (2), `ci_fix_retries` (2), `watchdog_max_prs` (25); process-group `timeout -k 30s`; W6 is strictly flag-only | Pair with per-key daily/monthly spend caps at your LLM gateway |
+| **Elevation of Privilege** | Fork PR executes on self-hosted `runc` + privileged `dind` runner and escapes container to compromise cluster node | `allow_fork_prs = false` default; NetworkPolicy blocks RFC1918 + `169.254.0.0/16` metadata; `automountServiceAccountToken: false`; PSA `baseline` on controller namespace | **Hard rule:** never allow untrusted fork PRs on `runc` + privileged `dind` runners |
+
+---
+
+## 6. Runner Isolation Analysis
+
+Choosing a runner substrate is the single largest infrastructure security decision when deploying autonomous agents.
+
+| Runner Architecture | Kernel Isolation | Docker / Build Support | Safe for Untrusted Fork PRs? | Operational Complexity | Notes |
+| --- | --- | --- | --- | --- | --- |
+| **GitHub-hosted `ubuntu-latest`** *(recommended default)* | Ephemeral cloud VM per job (strong hypervisor boundary) | Native Docker | **Yes** (with GitHub's approval gate + `allow_fork_prs = false` for write workflows) | Zero | Best default for almost all repositories |
+| **Self-hosted ARC (`runc`, No-DinD mode)** | Shared host Linux kernel (namespaces + cgroups + `RuntimeDefault` seccomp + PSA `baseline`) | None (or remote builder) | **No** (shared kernel + internal network proximity) | Low–Medium | Strongest `runc` posture when jobs don't need Docker |
+| **Self-hosted ARC (`runc` + privileged `dind`)** | **Weak** — `privileged: true` disables container isolation for the `dind` sidecar | Full Docker | **NEVER** — untrusted fork PRs MUST be banned | Medium | Acceptable ONLY for private/trusted internal repos with strict compensating controls (fork-PR ban + default-deny egress NetPol + ephemeral `emptyDir`) |
+| **Self-hosted ARC + Hardware Micro-VM (Kata Containers / Firecracker)** | Dedicated guest Linux kernel per pod via KVM | Requires validated DinD or decoupled rootless BuildKit | **Potentially** (only after stability + egress + secret-isolation gates pass) | High | See [`docs/sandboxing-and-networking-lessons.md`](sandboxing-and-networking-lessons.md) for real-world Kata + DinD stability findings and rollback gates |
+| **Self-hosted ARC + Rootless BuildKit / Kaniko** | Shared host kernel, **no `privileged: true`** | OCI image builds (no arbitrary `docker run` integration services) | **No** without micro-VM, but eliminates privileged DinD host-escape path | Medium | Strong middle ground for image-building pipelines |
+
+**Bottom line:** If you self-host ARC on `runc` with privileged `dind`, treat **fork-PR prohibition + default-deny egress NetworkPolicy + private/trusted-contributor scope** as mandatory compensating controls. Do not claim multi-tenant isolation without verified hardware virtualization.
+
+> **Scope of the DinD escape path (important):** the fork-PR ban is NOT the boundary that protects this substrate. When the DinD sidecar's `docker.sock` is mounted into the runner container (`DOCKER_HOST=unix:///var/run/docker.sock`), **any prompt-injected tool call inside any agent run — including runs on fully trusted repos, where Zone A inputs (issue bodies, dependency code, fetched web content) reach the agent — can execute `docker run --privileged --pid=host` against the privileged daemon and compromise the node kernel.** NetworkPolicy cannot restrict a local unix socket, and `automountServiceAccountToken: false` does not help. This is why the ARC example defaults to **No-DinD**; enable DinD only for trusted-contributor repositories with an accepted, documented residual risk (and prefer rootless BuildKit for image builds).
+
+---
+
+## 7. Prompt Injection & Secret Exposure Posture (Honest Assessment)
+
+Autonomous coding agents read repository files, issue text, dependency READMEs, compiler errors, and review comments — all of which can carry **indirect prompt injections** — and then execute shell commands inside the runner job.
+
+### What Is Exposed Inside an Agent Step
+
+Any secret injected into the agent process environment (for example, `LITELLM_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or a GitHub App installation token exported to `GH_TOKEN`) **is readable by any shell tool call the agent executes**. Prompt instructions ("do not print secrets") are not a security boundary.
+
+### Concrete Mitigations
+
+1. **Virtual, spend-capped, model-scoped LLM gateway keys (strongly recommended):**
+   Route agent inference through an LLM proxy (such as LiteLLM) and issue a dedicated virtual key scoped exclusively to the allowed model list with hard daily/monthly dollar budgets and rate limits. Even if exfiltrated, the blast radius is bounded to a single revocable key and small spend cap — never an organization admin key.
+2. **Proxy-side credential injection (highest assurance):**
+   On self-hosted ARC runners with egress allowlisting, configure an authenticating reverse proxy or gateway that injects upstream provider headers based on pod identity / NetworkPolicy-restricted source, removing raw provider keys from the runner pod environment altogether.
+3. **Minimal token lifetime & scope separation:**
+   Mint short-lived GitHub App installation tokens inside the workflow step that needs them and revoke or drop them from the environment before running untrusted build/test commands whenever feasible. Never export `WORKER_APP_PRIVATE_KEY` or `REVIEWER_APP_PRIVATE_KEY` into the agent's shell environment — only the derived installation token (scoped to least-privilege repo permissions) should exist during git/API operations.
+4. **L3/L4 and L7 egress controls:**
+   Block RFC1918 private networks and cloud metadata (`169.254.0.0/16`) at the CNI layer (`deploy/arc/networkpolicy-runners.yaml`). For higher-sensitivity repositories, place an L7 egress proxy (e.g., Squid / Envoy / Cilium L7 policy) in front of public internet access to restrict outbound domains to `api.github.com`, `github.com`, and required package registries, blocking arbitrary webhook exfiltration endpoints.
+5. **Human-in-the-loop merge boundary:**
+   `recursion-foundry-ci` stops at `ai-approved` by default. Keeping a human (or separate release policy) in control of merging to `main` ensures prompt injection cannot silently ship unreviewed code to production.
+
+### Same-UID Runner Boundary (Honest Limitation)
+
+All guard execution after the agent step — `scan-protected-paths`, `decide-*`, config reload — runs on the same runner job and, by default, under the **same OS user (UID) as the agent process**. A fully compromised agent process can therefore, in principle, tamper with anything that same UID can write: installed `rf-ci` modules in site-packages, the worktree, or (without mitigations) the runner's `GITHUB_ENV`/`GITHUB_PATH` state files. `chmod`-based read-only markers or hash manifests are **not** real boundaries under a single UID.
+
+What the shipped implementation actually does (defense-in-depth, not isolation):
+
+1. `GITHUB_ENV`, `GITHUB_OUTPUT`, `GITHUB_PATH`, `GITHUB_STEP_SUMMARY`, and `GITHUB_STATE` are **scrubbed from the agent's environment** before the runtime starts, so trivially redirecting post-agent verification requires actively locating runner state files instead of echoing into `$GITHUB_PATH`.
+2. Untrusted PR-supplied agent configuration (`.opencode/`, `opencode.json*`) is **deleted from the worktree and replaced with the trusted control-plane copy** before the agent starts — closing the pre-agent code-execution channel (PR-shipped plugins/agent definitions) rather than defending after the fact.
+3. Workflows **re-checkout the control plane from the server (fresh `actions/checkout` of the default branch) and force-reinstall `rf-ci` after the agent step** and before any post-agent guard. Because the re-checkout happens *after* the agent exited, it cannot have been influenced by the agent **through the workspace** — unlike a pre-agent snapshot (also same-UID writable) or the live `_control_plane` directory. This restores both the binary and the config that post-agent guards read. `$HOME`-scoped residue is scrubbed in the same sweep (global `~/.gitconfig` with a hostile `core.hooksPath` would otherwise execute inside the re-checkout's git operations) and `PYTHONNOUSERSITE=1` is set at job level so user-site Python packages cannot shadow the freshly reinstalled engine. A same-UID process could still theoretically tamper with runner-internal state outside the workspace; see the boundary statement below.
+4. The worker App token's git credential (`http.extraheader`) is written **after** the caller setup hook and removed in an `if: always()` cleanup step, minimizing the window in which it sits in `.git/config`.
+5. `scan-protected-paths` remains the detection layer for what actually lands on the branch; branch protection and the human merge gate remain the enforcement layers.
+
+**If you need stronger assurance**, move post-agent verification into a **separate workflow job** (fresh runner, `needs:` on the agent job) or run agents in micro-VMs — the workflow structure supports adding a verification job without engine changes. What does NOT work is pretending file-permission hardening inside the same UID is a security boundary.

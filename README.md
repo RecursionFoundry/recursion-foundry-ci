@@ -1,0 +1,348 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg" />
+    <img alt="recursion-foundry-ci — fail-closed autonomous PR loops for GitHub Actions" src="docs/assets/banner-light.svg" width="880">
+  </picture>
+</p>
+
+<p align="center">
+  <strong>Label an issue. Get a reviewed, CI-green pull request.<br>
+  Humans stay at the merge and escalation decisions — nowhere else.</strong>
+</p>
+
+<p align="center">
+  <a href="https://github.com/RecursionFoundry/recursion-foundry-ci/actions/workflows/ci.yml">
+    <img alt="CI" src="https://img.shields.io/github/actions/workflow/status/RecursionFoundry/recursion-foundry-ci/ci.yml?branch=main&style=flat-square&label=CI">
+  </a>
+  <a href="LICENSE">
+    <img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-blue?style=flat-square">
+  </a>
+  <a href="pyproject.toml">
+    <img alt="Python 3.11+" src="https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square">
+  </a>
+  <a href="pyproject.toml">
+    <img alt="Zero runtime dependencies" src="https://img.shields.io/badge/dependencies-zero-brightgreen?style=flat-square">
+  </a>
+</p>
+
+<p align="center">
+  <a href="#why-recursion-foundry-ci">Why</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#the-state-machine-w1w6">State machine</a> ·
+  <a href="#production-edge-cases">Edge cases</a> ·
+  <a href="#configuration">Configuration</a> ·
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="#security-posture">Security</a> ·
+  <a href="#documentation-map">Docs</a>
+</p>
+
+---
+
+## Why `recursion-foundry-ci`?
+
+Autonomous coding-agent pipelines tend to work in screenshots and fall over in production. The failure modes are well known and unglamorous: `GITHUB_TOKEN` non-recursion deadlocks, silent LLM stream drops that exit `0` without a verdict, stale `APPROVED` reviews landing after new commits, `workflow_run` blind spots in watchdogs, TOCTOU webhook races, and "pwn request" supply-chain exposure.
+
+`recursion-foundry-ci` is engineered against exactly those failure modes — fail-closed by construction, not patched on after the fact — in two clean layers:
+
+1. **A zero-dependency Python 3.11+ state-machine engine (`rf-ci`)** built strictly on the standard library (`tomllib`, `urllib`, `json`, `re`, `argparse`, `dataclasses`, `datetime`) with automatic `Link: rel="next"` pagination, fail-closed error handling, and 100% offline-testable pure decision functions.
+2. **A 6-workflow (`W1`–`W6`) dual-App GitHub Actions architecture** that runs out of the box on GitHub-hosted `ubuntu-latest` VMs — plus a battle-tested self-hosted Kubernetes ARC reference (`deploy/arc/`) hardened with default-deny NetworkPolicies and Pod Security Admission.
+
+---
+
+## How it works
+
+**The 30-second version:** someone applies `Ready for work` to an issue, and the loop takes over:
+
+1. **Implement (W1)** — a worker agent implements the issue on `agent/issue-N` and opens an `ai-pr` pull request.
+2. **Verify (W5)** — required CI checks must be green; red CI gets an automated fix within a bounded retry budget before review is requested.
+3. **Review (W2 → W3 → W4)** — an independent reviewer agent reviews the diff, the worker addresses `CHANGES_REQUESTED` feedback, and an approval is only accepted if the reviewed SHA still equals the live PR head.
+4. **Merge or escalate** — the PR lands on `ai-approved` for a human to merge, or fails closed to `needs-human` the moment any guard cannot prove the next step is safe.
+
+> [!TIP]
+> Runs entirely on GitHub-hosted `ubuntu-latest` VMs — no Kubernetes or self-hosted runners required. The self-hosted ARC reference is strictly optional (see [Optional: Self-Hosted Kubernetes ARC Runners](#optional-self-hosted-kubernetes-arc-runners)).
+
+---
+
+## The State Machine (`W1`–`W6`)
+
+Workflow transitions deliberately split identities: **Worker App** and **Reviewer App** emit cross-workflow triggers, while **`GITHUB_TOKEN`** handles non-triggering housekeeping and escalations so infinite recursion is structurally impossible.
+
+```mermaid
+flowchart TD
+    %% ── Identity & Outcome Palette (light + dark mode legible) ─────────
+    classDef worker   fill:#1d4ed8,stroke:#1e40af,color:#ffffff,stroke-width:2px
+    classDef reviewer fill:#6d28d9,stroke:#5b21b6,color:#ffffff,stroke-width:2px
+    classDef token    fill:#475569,stroke:#334155,color:#ffffff,stroke-width:2px
+    classDef gate     fill:#0f766e,stroke:#115e59,color:#ffffff,stroke-width:1.5px
+    classDef approved fill:#15803d,stroke:#166534,color:#ffffff,stroke-width:2px
+    classDef escalate fill:#b91c1c,stroke:#991b1b,color:#ffffff,stroke-width:2px
+    classDef human    fill:#334155,stroke:#1e293b,color:#ffffff,stroke-width:1.5px
+
+    %% ── Entry ──────────────────────────────────────────────────────────
+    Start(["Human adds<br/><b>Ready for work</b>"]):::human
+    Start -->|"preflight-issue passes"| W1
+    Start -.->|"container /<br/>workflow-changes"| NeedsHuman
+
+    %% ── Autonomous PR Loop ─────────────────────────────────────────────
+    subgraph Loop ["Autonomous PR Loop"]
+        direction TB
+        W1["<b>W1 · Issue Worker</b><br/><i>Worker App</i>"]:::worker
+        W5["<b>W5 · CI Bridge & Fixer</b><br/><i>Worker App</i>"]:::worker
+        RevReq(["<b>ai-review-requested</b>"]):::gate
+        W2["<b>W2 · PR Reviewer</b><br/><i>Reviewer App</i><br/><i>Tier 1: 1 free in-job retry</i>"]:::reviewer
+        W3["<b>W3 · Review Responder</b><br/><i>Worker App</i>"]:::worker
+        W4["<b>W4 · Approval Gate</b><br/><i>Reviewer App</i>"]:::reviewer
+
+        W1 -->|"opens PR [ai-pr]<br/>triggers CI"| W5
+
+        W5 -->|"CI green"| RevReq
+        W5 -->|"CI red · auto-fix<br/>≤ ci_fix_retries"| W5
+
+        RevReq --> W2
+        W2 -->|"no verdict · Tier 2<br/>≤ review_no_verdict_retries"| RevReq
+        W2 -->|"CHANGES_REQUESTED"| W3
+        W2 -->|"APPROVED"| W4
+
+        W3 -->|"pushes fix<br/>triggers CI"| W5
+        W3 -->|"no-op + CI green"| RevReq
+
+        W4 -->|"stale SHA<br/>auto-dismissed"| RevReq
+    end
+
+    %% ── Approval & Merge Path ──────────────────────────────────────────
+    Approved(["<b>ai-approved</b><br/><i>live_head_sha == review_commit_id</i>"]):::approved
+    Merged(["Human merges PR"]):::human
+
+    W4 -->|"SHA matches"| Approved
+    Approved --> Merged
+    Approved -.->|"new commit<br/>(UTC timestamp check)"| W5
+
+    %% ── Fail-Closed Escalation & Watchdog ──────────────────────────────
+    subgraph Safety ["Fail-Closed Escalation (GITHUB_TOKEN)"]
+        direction TB
+        W6["<b>W6 · Flag-Only Watchdog</b><br/><i>never re-triggers</i>"]:::token
+        NeedsHuman(["<b>needs-human</b>"]):::escalate
+        Takeover(["Human takeover"]):::human
+
+        W6 -.->|"dead-end &gt; grace"| NeedsHuman
+        NeedsHuman --> Takeover
+    end
+
+    W1 -.->|"protected-path /<br/>escalation"| NeedsHuman
+    W5 -.->|"retries exhausted /<br/>unchanged SHA"| NeedsHuman
+    W2 -.->|"budget exhausted /<br/>workflow-changes"| NeedsHuman
+    W3 -.->|"round limit /<br/>protected-path / no-op red"| NeedsHuman
+
+    style Loop   fill:transparent,stroke:#64748b,stroke-width:1.5px,stroke-dasharray: 5 4
+    style Safety fill:transparent,stroke:#b91c1c,stroke-width:1.5px,stroke-dasharray: 5 4
+```
+
+**Identity key:** **Blue** = Worker App (PRs, pushes, CI bridge) · **Purple** = Reviewer App (reviews, approval gate) · **Slate** = `GITHUB_TOKEN` (non-recursive housekeeping/watchdog) · **Teal/Green/Red** = state labels (`ai-review-requested`, `ai-approved`, `needs-human`) · **Dotted arrows** = fail-closed escalation or invalidation.
+
+**Core state labels** (all configurable in `.agentic-ci.toml`):
+`Ready for work` · `ai-pr` · `ai-review-requested` · `ai-review-pending` · `ai-approved` · `needs-human` · `workflow-changes`
+
+### Workflow Reference
+
+Each node in the diagram maps to a concrete, self-contained GitHub Actions workflow:
+
+| Stage | Workflow File | Trigger | Identity | Responsibility |
+| --- | --- | --- | --- | --- |
+| **W1** | [`issue-to-pr.yml`](.github/workflows/issue-to-pr.yml) | Issue labeled `Ready for work` | Worker App | Preflight, implement issue, push `agent/issue-N`, open `ai-pr` PR |
+| **W5** | [`ci-review-gate.yml`](.github/workflows/ci-review-gate.yml) | `workflow_run` (CI completed) | Worker App | Auto-fix red CI within budget; clear stale `ai-approved`; request review when green |
+| **W2** | [`pr-auto-review.yml`](.github/workflows/pr-auto-review.yml) | PR labeled `ai-review-requested` | Reviewer App | Wait for required checks, review diff; 1 free in-job retry, then marker-budgeted re-triggers |
+| **W3** | [`address-feedback.yml`](.github/workflows/address-feedback.yml) | Review submitted `CHANGES_REQUESTED` | Worker App | Push fix or reclaim bookkeeping-only no-op rounds |
+| **W4** | [`pr-approved.yml`](.github/workflows/pr-approved.yml) | Review submitted `APPROVED` | Reviewer App | Verify approval SHA against live head; apply `ai-approved` or dismiss |
+| **W6** | [`ai-review-watchdog.yml`](.github/workflows/ai-review-watchdog.yml) | Cron `*/30 * * * *` | `GITHUB_TOKEN` | Flag-only stall detection; escalate dead-ended loops to `needs-human` |
+
+---
+
+## Production Edge Cases
+
+Every guard below is implemented in `src/recursion_foundry_ci/`, verified offline by `pytest`, and documented in depth in [`docs/architecture.md`](docs/architecture.md). The five pillars:
+
+- **Structural non-recursion** — Worker App and Reviewer App emit cross-workflow triggers; `GITHUB_TOKEN` performs only non-recursive housekeeping, so the loop cannot self-trigger by design.
+- **Recovery, not blind retries** — two-tier no-verdict stream-drop recovery (W2), bookkeeping-only no-op round reclamation (W3), and budget-bounded CI auto-fix (W5) — each with explicit escalation when the budget is spent.
+- **Staleness-proof approvals** — exact SHA equality against the live PR head, auto-dismissal of stale approvals, and a UTC timestamp check so post-approval commits invalidate `ai-approved`.
+- **Fail-closed preflight** — `rf-ci preflight-issue` / `preflight-pr` re-read live labels and PR metadata at run time instead of trusting stale webhook payloads; fork PRs, container labels, terminal labels, and `workflow-changes` are gated.
+- **Pwn-request hardening** — trusted default-branch control-plane checkout, explicit composite-action inputs (never raw `secrets.*`/`vars.*` interpolation), single-pass allowlisted `${VAR}` prompt substitution, post-agent tamper sweeps, and process-group `timeout -k` bounds on every agent run.
+
+<details>
+<summary><strong>All 10 edge cases — the full table</strong></summary>
+
+| # | Production Edge Case | How `recursion-foundry-ci` Solves It |
+| --- | --- | --- |
+| **1** | **Dual-App vs. `GITHUB_TOKEN` non-recursion** | Worker App and Reviewer App perform cross-workflow transitions (`ai-review-requested`, reviews, pushes); `GITHUB_TOKEN` performs non-recursive housekeeping (`ai-review-pending`, `needs-human`, W6 flags) so workflows can never self-trigger. |
+| **2** | **Two-tier stream-drop no-verdict recovery (W2)** | `rf-ci decide-no-verdict` runs one free in-job retry when the reviewer exits `0` without submitting a verdict (Tier 1), then falls back to marker-budgeted whole-run label re-triggers without burning budget if no retry token is available (Tier 2). |
+| **3** | **Bookkeeping-only no-op bot round recovery (W3)** | When the worker resolves bot review threads without pushing a new commit (`live_head_sha == before_sha`), `rf-ci decide-noop-round` reclaims the loop if required checks are green or escalates to `needs-human` if checks are not green. |
+| **4** | **W4 stale-approval auto-dismiss** | `rf-ci review-state --review-commit-id` validates exact SHA equality against the **live** PR head (`live_head_sha == review_commit_id`). Stale approvals from an older commit are dismissed instead of applying `ai-approved`. |
+| **5** | **W5 `ai-approved` UTC timestamp staleness** | `rf-ci review-state --check-stale-approved` compares the latest bot `APPROVED` `submitted_at` against the head commit timestamp in UTC ISO-8601, failing closed if either timestamp is missing or the commit is newer. |
+| **6** | **W6 flag-only watchdog (`workflow_run` blind spots + `COMMENTED` hygiene)** | `rf-ci watchdog-scan` ignores `COMMENTED` inline thread-hygiene reviews, uses check-run recency as the proxy for `workflow_run` (W5) activity, never re-triggers loops, re-notifies only on newer `CHANGES_REQUESTED` verdicts, and fails loudly if every PR fetch errors. |
+| **7** | **Live-API TOCTOU label & fork-PR guards** | `rf-ci preflight-issue` and `rf-ci preflight-pr` re-read live labels and PR metadata instead of trusting stale webhook payloads — enforcing `allow_fork_prs = false`, container-label skips, terminal label skips, and PR + linked-issue `workflow-changes` checks. |
+| **8** | **Partial-PR `Part of #N` with spoofing protection (W1)** | `rf-ci decide-pr-body` prevents premature issue closure on crashes or deferred protected-path work by switching to `Part of #N` — trusting `<!-- ai-deferred-workflows -->` strictly when authored by `bots.worker_login`. |
+| **9** | **Composite-action `vars`/`secrets` load-time guard & safe prompt rendering** | Composite actions receive explicit inputs (never referencing `secrets.*`/`vars.*` directly), and `rf-ci render-prompt` performs single-pass allowlisted `${VAR}` substitution so shell `$VAR`, GraphQL `$owner`, and untrusted text cannot expand arbitrary variables. |
+| **10** | **Process-group `timeout -k 30s` & trusted control-plane checkout** | Bounded process-group timeouts prevent orphaned agent subshells from skipping post-run recovery, while orchestration scripts, `.agentic-ci.toml`, and prompts always execute from `repo.default_branch` — never an untrusted PR checkout. |
+
+</details>
+
+---
+
+## Configuration
+
+Everything behavioral lives in one declarative file, `.agentic-ci.toml` (see [`.agentic-ci.example.toml`](.agentic-ci.example.toml)). The knobs you will actually touch:
+
+```toml
+[agent]
+runtime = "opencode"         # pluggable agent runtime (invoked per workflow)
+model   = ""                 # optional model override
+
+[hitl]
+backend = "github_comment"   # github_comment | telegram | webhook | noop
+
+[checks]
+required = ["Tests", "Lint"] # names of the check-runs that must be green
+
+[limits]
+ci_fix_retries = 2           # W5 CI auto-fix budget
+review_round_limit = 7       # W2→W3 review round cap
+watchdog_grace_minutes = 180 # W6 escalation grace window
+
+[security]
+protected_paths = [            # regexes: agent may never touch these paths
+  "^\\.github/",               # workflows, prompts, composite action
+  "^\\.opencode/",
+  "^\\.gitleaks\\.toml$",
+  "^\\.agentic-ci\\.toml$",    # the config itself
+]
+```
+
+The full schema — including `[labels]`, `[bots]`, and HITL timeouts — is documented in [`docs/architecture.md`](docs/architecture.md).
+
+---
+
+## Quickstart
+
+### 1. Install the Engine
+
+```bash
+pip install -e .
+rf-ci --help
+```
+
+*(Zero third-party runtime dependencies — Python 3.11+ standard library only.)*
+
+### 2. Wire Into Your Repository
+
+The workflows execute the engine, composite action, prompts, and config **from your repository's default branch** (the trusted control plane), so copy the platform files into the repo you want automated:
+
+```text
+.github/
+├── workflows/
+│   ├── issue-to-pr.yml          # W1
+│   ├── ci-review-gate.yml       # W5
+│   ├── pr-auto-review.yml       # W2
+│   ├── address-feedback.yml     # W3
+│   ├── pr-approved.yml          # W4
+│   └── ai-review-watchdog.yml   # W6
+├── actions/run-agent/           # hardened composite action (agent runtime)
+└── prompts/                     # w1-implement.md … w5-ci-fix.md
+.agentic-ci.example.toml         # → copy to .agentic-ci.toml
+```
+
+> [!IMPORTANT]
+> Each workflow installs `rf-ci` from the target repo itself (`pip install ./_control_plane`), so the repo you wire this into must contain an installable package. Either **fork/vendor this repository** as the base, or replace that install step with a pinned install of `recursion-foundry-ci` (e.g. `pip install --no-deps git+https://github.com/RecursionFoundry/recursion-foundry-ci.git@<tag>`).
+
+### 3. Configure and Validate
+
+Edit `.agentic-ci.toml` to match your repository's default branch, required check-run names (`[checks].required` — these are *your* CI job names, e.g. `Tests` / `Lint`), bot logins (`[bots]`), and HITL backend, then validate:
+
+```bash
+rf-ci validate-config
+```
+
+### 4. Provision Two Least-Privilege GitHub Apps
+
+Create and install two dedicated GitHub Apps on your repository (exact permission matrix in [`docs/threat-model.md`](docs/threat-model.md#3-tri-identity-github-app-permission-matrix)):
+
+- **Worker App (`bots.worker_login`):** `contents: write`, `pull_requests: write`, `issues: write`, `checks: read` (**no `workflows: write`**). The installation may also grant `actions: read`, minted only when explicitly requested (`permission-actions: read`, used by the W5 CI-fix agent to fetch failing run logs).
+- **Reviewer App (`bots.reviewer_login`):** `pull_requests: write`, `issues: read`, `contents: read`, `checks: read` (**no `contents: write`, no `workflows: write`**).
+
+### 5. Set Secrets and Variables
+
+| Name | Type | Required | Purpose |
+| --- | --- | :---: | --- |
+| `WORKER_APP_CLIENT_ID` | Variable | ✅ | Worker GitHub App client ID |
+| `WORKER_APP_PRIVATE_KEY` | Secret | ✅ | Worker App private key (PEM) |
+| `REVIEWER_APP_CLIENT_ID` | Variable | ✅ | Reviewer GitHub App client ID |
+| `REVIEWER_APP_PRIVATE_KEY` | Secret | ✅ | Reviewer App private key (PEM) |
+| `LLM_API_KEY` | Secret | ✅ | Spend-capped, model-scoped LLM API key (see [`SECURITY.md`](SECURITY.md)) |
+| `HITL_BACKEND` | Variable | — | Override HITL backend: `github_comment` / `telegram` / `webhook` / `noop` |
+| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | Secrets | — | Telegram HITL notifications |
+| `HITL_WEBHOOK_URL` | Secret | — | Webhook HITL notifications |
+| `LLM_BASE_URL` | Variable | — | OpenAI-compatible LLM gateway |
+| `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_BASE_URL` | Vars/Secrets | — | LLM tracing (Langfuse) |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | Variable | — | OTel tracing export |
+| `AGENT_RUNTIME`, `AGENT_MODEL`, `REVIEWER_MODEL` | Variables | — | Runtime/model selection |
+| `RUNNER_LABEL`, `*_TIMEOUT_MINUTES`, `*_SETUP_COMMAND` | Variables | — | Runner and per-workflow tuning |
+
+### 6. Create the State Labels
+
+Create the labels configured under `[labels]` in `.agentic-ci.toml`:
+`Ready for work`, `ai-pr`, `ai-review-requested`, `ai-review-pending`, `ai-approved`, `needs-human`, `workflow-changes`.
+
+<details>
+<summary><strong>One-liner: create all labels with <code>gh</code></strong></summary>
+
+```bash
+gh label create "Ready for work"             --force --color 0E8A16 --description "Issue is queued for the autonomous loop"
+gh label create "ai-pr"                      --force --color 1D76DB --description "PR opened by the worker agent"
+gh label create "ai-review-requested"        --force --color 0F766E --description "Automated review requested (triggers W2)"
+gh label create "ai-review-pending"          --force --color 5B616A --description "Automated review in progress"
+gh label create "ai-approved"                --force --color 15803D --description "Bot approval verified against live head SHA"
+gh label create "needs-human"                --force --color B91C1C --description "Fail-closed escalation: human takeover required"
+gh label create "workflow-changes"           --force --color D93F0B --description "Requires workflow/protected-path changes"
+```
+
+*(Adjust names to match `[labels]` in your `.agentic-ci.toml`.)*
+
+</details>
+
+### 7. Run the Offline Verification Suite
+
+```bash
+pip install -e ".[dev]"
+pytest -v
+ruff check src tests
+```
+
+Then label an issue `Ready for work` and watch the loop take over.
+
+### Optional: Self-Hosted Kubernetes ARC Runners
+
+If you need self-hosted runners (for an internal LLM gateway, private registry, or high-RAM test jobs), see the hardened reference deployment in [`deploy/arc/README.md`](deploy/arc/README.md) — including `values-runner-scale-set.example.yaml`, default-deny `networkpolicy-runners.yaml`, and `psa-labels.sh`.
+
+---
+
+## Security Posture
+
+The design goal is that every autonomous action fails **closed**: when a guard cannot prove the action is safe, the workflow escalates to `needs-human` instead of proceeding. The threat model is honest about what remains — prompt injection is treated as a *when*, not an *if*, and the architecture is built so a compromised agent still cannot escalate itself.
+
+Full analysis — STRIDE, App permission matrix, runner-isolation trade-offs, and honest residual risk — lives in [`docs/threat-model.md`](docs/threat-model.md), with the non-negotiable invariants and hardening checklist in [`SECURITY.md`](SECURITY.md).
+
+---
+
+## Documentation Map
+
+| Document | Audience & Scope |
+| --- | --- |
+| [`SECURITY.md`](SECURITY.md) | Vulnerability reporting, non-negotiable security invariants, and production hardening checklist. |
+| [`docs/threat-model.md`](docs/threat-model.md) | Full STRIDE analysis, trust-boundary diagram, tri-identity App permission matrix, pwn-request prevention, runner isolation trade-offs, and honest prompt-injection / secret-exposure posture. |
+| [`docs/architecture.md`](docs/architecture.md) | Deep dive on the 10 production edge cases, `.agentic-ci.toml` schema, HTML state markers, and full `rf-ci` CLI reference. |
+| [`docs/sandboxing-and-networking-lessons.md`](docs/sandboxing-and-networking-lessons.md) | Field engineering notes on Kata Containers (`kata-qemu-runtime-rs`) + privileged DinD rollback/re-adoption gates and `kube-router` post-DNAT `ECONNREFUSED` egress debugging. |
+| [`deploy/arc/README.md`](deploy/arc/README.md) | Hardened self-hosted Kubernetes Actions Runner Controller (ARC) reference manifests. |
+
+---
+
+## License
+
+MIT License — see [`LICENSE`](LICENSE).

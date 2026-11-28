@@ -1,0 +1,440 @@
+"""Declarative `.agentic-ci.toml` configuration loader and validator."""
+
+from __future__ import annotations
+
+import re
+import tomllib
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+DEFAULT_CONFIG_FILENAME = ".agentic-ci.toml"
+VALID_HITL_BACKENDS = frozenset({"github_comment", "telegram", "webhook", "noop"})
+
+
+class ConfigError(ValueError):
+    """Raised when configuration cannot be loaded or fails validation."""
+
+
+@dataclass(frozen=True)
+class RepoConfig:
+    default_branch: str = "main"
+    branch_prefix: str = "agent/issue-"
+    allow_fork_prs: bool = False
+
+
+@dataclass(frozen=True)
+class BotsConfig:
+    worker_login: str = "ci-worker[bot]"
+    reviewer_login: str = "ci-reviewer[bot]"
+    commit_author_name: str = "agent-worker[bot]"
+    commit_author_email: str = "agent-worker[bot]@users.noreply.github.com"
+
+
+@dataclass(frozen=True)
+class LabelsConfig:
+    ready_for_work: str = "Ready for work"
+    ai_pr: str = "ai-pr"
+    review_requested: str = "ai-review-requested"
+    review_pending: str = "ai-review-pending"
+    approved: str = "ai-approved"
+    needs_human: str = "needs-human"
+    workflow_changes: str = "workflow-changes"
+    container_labels: tuple[str, ...] = ("epic", "initiative")
+
+    @property
+    def loop_labels(self) -> tuple[str, ...]:
+        """All loop-state labels tracked by the watchdog and state guards."""
+        return (
+            self.ai_pr,
+            self.review_requested,
+            self.review_pending,
+            self.needs_human,
+            self.approved,
+        )
+
+    @property
+    def active_or_terminal_loop_labels(self) -> tuple[str, ...]:
+        """Labels whose presence means a PR is NOT in the silent-stuck signature."""
+        return (
+            self.review_requested,
+            self.review_pending,
+            self.needs_human,
+            self.approved,
+        )
+
+
+@dataclass(frozen=True)
+class ChecksConfig:
+    required: tuple[str, ...] = ()
+    green_conclusions: tuple[str, ...] = ("success", "neutral", "skipped")
+    poll_interval_seconds: int = 15
+    poll_timeout_seconds: int = 1800
+
+
+@dataclass(frozen=True)
+class LimitsConfig:
+    review_no_verdict_retries: int = 2
+    ci_fix_retries: int = 2
+    review_round_limit: int = 7
+    watchdog_grace_minutes: int = 180
+    watchdog_max_prs: int = 25
+
+
+@dataclass(frozen=True)
+class SecurityConfig:
+    protected_paths: tuple[str, ...] = (
+        r"^\.github/",
+        r"^\.opencode/",
+        r"^\.gitleaks\.toml$",
+        r"^\.agentic-ci\.toml$",
+    )
+
+
+@dataclass(frozen=True)
+class AgentConfig:
+    runtime: str = "opencode"
+    model: str = ""
+    timeout_minutes: int = 120
+
+
+@dataclass(frozen=True)
+class HitlConfig:
+    backend: str = "github_comment"
+    question_timeout_seconds: int = 5400
+    telegram_allowed_user_ids: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class Config:
+    repo: RepoConfig = field(default_factory=RepoConfig)
+    bots: BotsConfig = field(default_factory=BotsConfig)
+    labels: LabelsConfig = field(default_factory=LabelsConfig)
+    checks: ChecksConfig = field(default_factory=ChecksConfig)
+    limits: LimitsConfig = field(default_factory=LimitsConfig)
+    security: SecurityConfig = field(default_factory=SecurityConfig)
+    agent: AgentConfig = field(default_factory=AgentConfig)
+    hitl: HitlConfig = field(default_factory=HitlConfig)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize configuration to plain JSON-compatible Python types."""
+        raw = asdict(self)
+        # Convert tuples to lists for clean JSON output.
+        raw["labels"]["container_labels"] = list(self.labels.container_labels)
+        raw["checks"]["required"] = list(self.checks.required)
+        raw["checks"]["green_conclusions"] = list(self.checks.green_conclusions)
+        raw["security"]["protected_paths"] = list(self.security.protected_paths)
+        return raw
+
+
+def _expect_section(data: dict[str, Any], name: str) -> dict[str, Any]:
+    raw = data.get(name)
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ConfigError(f"Section [{name}] must be a TOML table, got {type(raw).__name__}")
+    return raw
+
+
+def _check_unknown_keys(section: dict[str, Any], allowed: set[str], section_name: str) -> None:
+    unknown = sorted(set(section.keys()) - allowed)
+    if unknown:
+        raise ConfigError(f"Unknown key(s) in [{section_name}]: {', '.join(unknown)}")
+
+
+def _expect_str(
+    section: dict[str, Any],
+    key: str,
+    default: str,
+    section_name: str,
+    *,
+    allow_empty: bool = False,
+) -> str:
+    if key not in section:
+        return default
+    val = section[key]
+    if not isinstance(val, str):
+        raise ConfigError(f"[{section_name}].{key} must be a string, got {type(val).__name__}")
+    stripped = val.strip()
+    if not allow_empty and not stripped:
+        raise ConfigError(f"[{section_name}].{key} must be a non-empty string")
+    return stripped
+
+
+def _expect_bool(section: dict[str, Any], key: str, default: bool, section_name: str) -> bool:
+    if key not in section:
+        return default
+    val = section[key]
+    if not isinstance(val, bool):
+        raise ConfigError(f"[{section_name}].{key} must be a boolean, got {type(val).__name__}")
+    return val
+
+
+def _expect_int(
+    section: dict[str, Any],
+    key: str,
+    default: int,
+    section_name: str,
+    *,
+    minimum: int = 0,
+) -> int:
+    if key not in section:
+        return default
+    val = section[key]
+    # bool is a subclass of int in Python; reject booleans explicitly.
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ConfigError(f"[{section_name}].{key} must be an integer, got {type(val).__name__}")
+    if val < minimum:
+        raise ConfigError(f"[{section_name}].{key} must be >= {minimum}, got {val}")
+    return val
+
+
+def _expect_str_list(
+    section: dict[str, Any],
+    key: str,
+    default: tuple[str, ...],
+    section_name: str,
+    *,
+    allow_empty_list: bool = True,
+) -> tuple[str, ...]:
+    if key not in section:
+        return default
+    val = section[key]
+    if not isinstance(val, list):
+        raise ConfigError(
+            f"[{section_name}].{key} must be a list of strings, got {type(val).__name__}"
+        )
+    out: list[str] = []
+    for idx, item in enumerate(val):
+        if not isinstance(item, str) or not item.strip():
+            raise ConfigError(f"[{section_name}].{key}[{idx}] must be a non-empty string")
+        out.append(item.strip())
+    if not allow_empty_list and not out:
+        raise ConfigError(f"[{section_name}].{key} must not be empty")
+    return tuple(out)
+
+
+def parse_config(data: dict[str, Any]) -> Config:
+    """Validate and construct a `Config` object from a parsed TOML dict."""
+    if not isinstance(data, dict):
+        raise ConfigError("Top-level configuration must be a TOML table")
+
+    allowed_sections = {
+        "repo",
+        "bots",
+        "labels",
+        "checks",
+        "limits",
+        "security",
+        "agent",
+        "hitl",
+    }
+    unknown_sections = sorted(set(data.keys()) - allowed_sections)
+    if unknown_sections:
+        raise ConfigError(f"Unknown top-level section(s): {', '.join(unknown_sections)}")
+
+    repo_raw = _expect_section(data, "repo")
+    _check_unknown_keys(repo_raw, {"default_branch", "branch_prefix", "allow_fork_prs"}, "repo")
+    repo = RepoConfig(
+        default_branch=_expect_str(repo_raw, "default_branch", "main", "repo"),
+        branch_prefix=_expect_str(repo_raw, "branch_prefix", "agent/issue-", "repo"),
+        allow_fork_prs=_expect_bool(repo_raw, "allow_fork_prs", False, "repo"),
+    )
+
+    bots_raw = _expect_section(data, "bots")
+    _check_unknown_keys(
+        bots_raw,
+        {"worker_login", "reviewer_login", "commit_author_name", "commit_author_email"},
+        "bots",
+    )
+    bots = BotsConfig(
+        worker_login=_expect_str(bots_raw, "worker_login", "ci-worker[bot]", "bots"),
+        reviewer_login=_expect_str(bots_raw, "reviewer_login", "ci-reviewer[bot]", "bots"),
+        commit_author_name=_expect_str(bots_raw, "commit_author_name", "agent-worker[bot]", "bots"),
+        commit_author_email=_expect_str(
+            bots_raw,
+            "commit_author_email",
+            "agent-worker[bot]@users.noreply.github.com",
+            "bots",
+        ),
+    )
+
+    labels_raw = _expect_section(data, "labels")
+    _check_unknown_keys(
+        labels_raw,
+        {
+            "ready_for_work",
+            "ai_pr",
+            "review_requested",
+            "review_pending",
+            "approved",
+            "needs_human",
+            "workflow_changes",
+            "container_labels",
+        },
+        "labels",
+    )
+    labels = LabelsConfig(
+        ready_for_work=_expect_str(labels_raw, "ready_for_work", "Ready for work", "labels"),
+        ai_pr=_expect_str(labels_raw, "ai_pr", "ai-pr", "labels"),
+        review_requested=_expect_str(
+            labels_raw, "review_requested", "ai-review-requested", "labels"
+        ),
+        review_pending=_expect_str(labels_raw, "review_pending", "ai-review-pending", "labels"),
+        approved=_expect_str(labels_raw, "approved", "ai-approved", "labels"),
+        needs_human=_expect_str(labels_raw, "needs_human", "needs-human", "labels"),
+        workflow_changes=_expect_str(labels_raw, "workflow_changes", "workflow-changes", "labels"),
+        container_labels=_expect_str_list(
+            labels_raw, "container_labels", ("epic", "initiative"), "labels"
+        ),
+    )
+    # The Issues API label filter is comma-separated: a comma inside a configured
+    # label name silently splits it into two filter terms, and the watchdog's
+    # server-side filter would then match nothing and scan zero PRs while
+    # exiting 0. Reject commas at parse time instead of failing open at scan time.
+    for label_field, label_value in (
+        ("ready_for_work", labels.ready_for_work),
+        ("ai_pr", labels.ai_pr),
+        ("review_requested", labels.review_requested),
+        ("review_pending", labels.review_pending),
+        ("approved", labels.approved),
+        ("needs_human", labels.needs_human),
+        ("workflow_changes", labels.workflow_changes),
+    ):
+        if "," in label_value:
+            raise ConfigError(
+                f"[labels].{label_field} must not contain a comma (the GitHub "
+                f"issues-label API filter is comma-separated), got {label_value!r}"
+            )
+
+    checks_raw = _expect_section(data, "checks")
+    _check_unknown_keys(
+        checks_raw,
+        {"required", "green_conclusions", "poll_interval_seconds", "poll_timeout_seconds"},
+        "checks",
+    )
+    checks = ChecksConfig(
+        required=_expect_str_list(checks_raw, "required", (), "checks"),
+        green_conclusions=_expect_str_list(
+            checks_raw,
+            "green_conclusions",
+            ("success", "neutral", "skipped"),
+            "checks",
+            allow_empty_list=False,
+        ),
+        poll_interval_seconds=_expect_int(
+            checks_raw, "poll_interval_seconds", 15, "checks", minimum=1
+        ),
+        poll_timeout_seconds=_expect_int(
+            checks_raw, "poll_timeout_seconds", 1800, "checks", minimum=1
+        ),
+    )
+    if not checks.required:
+        # Fail closed: with no required checks, every gate would evaluate vacuously green.
+        raise ConfigError(
+            "[checks].required must list at least one required check-run name "
+            "(an empty set would make every CI gate vacuously green)"
+        )
+
+    limits_raw = _expect_section(data, "limits")
+    _check_unknown_keys(
+        limits_raw,
+        {
+            "review_no_verdict_retries",
+            "ci_fix_retries",
+            "review_round_limit",
+            "watchdog_grace_minutes",
+            "watchdog_max_prs",
+        },
+        "limits",
+    )
+    limits = LimitsConfig(
+        review_no_verdict_retries=_expect_int(
+            limits_raw, "review_no_verdict_retries", 2, "limits", minimum=0
+        ),
+        ci_fix_retries=_expect_int(limits_raw, "ci_fix_retries", 2, "limits", minimum=0),
+        review_round_limit=_expect_int(limits_raw, "review_round_limit", 7, "limits", minimum=1),
+        watchdog_grace_minutes=_expect_int(
+            limits_raw, "watchdog_grace_minutes", 180, "limits", minimum=1
+        ),
+        watchdog_max_prs=_expect_int(limits_raw, "watchdog_max_prs", 25, "limits", minimum=1),
+    )
+
+    security_raw = _expect_section(data, "security")
+    _check_unknown_keys(security_raw, {"protected_paths"}, "security")
+    # IMPORTANT: this fallback default must stay identical to the
+    # SecurityConfig dataclass default (escaped dots + .gitleaks.toml) — it is
+    # what applies when [security] is omitted entirely.
+    protected_paths = _expect_str_list(
+        security_raw,
+        "protected_paths",
+        SecurityConfig.protected_paths,
+        "security",
+    )
+    for pattern in protected_paths:
+        try:
+            re.compile(pattern)
+        except re.error as exc:
+            raise ConfigError(
+                f"Invalid regex in [security].protected_paths ({pattern!r}): {exc}"
+            ) from exc
+    security = SecurityConfig(protected_paths=protected_paths)
+
+    agent_raw = _expect_section(data, "agent")
+    _check_unknown_keys(agent_raw, {"runtime", "model", "timeout_minutes"}, "agent")
+    agent = AgentConfig(
+        runtime=_expect_str(agent_raw, "runtime", "opencode", "agent"),
+        model=_expect_str(agent_raw, "model", "", "agent", allow_empty=True),
+        timeout_minutes=_expect_int(agent_raw, "timeout_minutes", 120, "agent", minimum=1),
+    )
+
+    hitl_raw = _expect_section(data, "hitl")
+    _check_unknown_keys(
+        hitl_raw,
+        {"backend", "question_timeout_seconds", "telegram_allowed_user_ids"},
+        "hitl",
+    )
+    backend = _expect_str(hitl_raw, "backend", "github_comment", "hitl")
+    if backend not in VALID_HITL_BACKENDS:
+        valid = ", ".join(sorted(VALID_HITL_BACKENDS))
+        raise ConfigError(f"[hitl].backend must be one of ({valid}), got {backend!r}")
+    allowed_ids_raw = hitl_raw.get("telegram_allowed_user_ids", [])
+    if not isinstance(allowed_ids_raw, list) or not all(
+        isinstance(item, int) and not isinstance(item, bool) for item in allowed_ids_raw
+    ):
+        raise ConfigError(
+            "[hitl].telegram_allowed_user_ids must be a list of integer Telegram user IDs"
+        )
+    hitl = HitlConfig(
+        backend=backend,
+        question_timeout_seconds=_expect_int(
+            hitl_raw, "question_timeout_seconds", 5400, "hitl", minimum=1
+        ),
+        telegram_allowed_user_ids=tuple(allowed_ids_raw),
+    )
+
+    return Config(
+        repo=repo,
+        bots=bots,
+        labels=labels,
+        checks=checks,
+        limits=limits,
+        security=security,
+        agent=agent,
+        hitl=hitl,
+    )
+
+
+def load_config(path: str | Path = DEFAULT_CONFIG_FILENAME) -> Config:
+    """Load and validate a `.agentic-ci.toml` file."""
+    cfg_path = Path(path)
+    if not cfg_path.is_file():
+        raise ConfigError(f"Configuration file not found: {cfg_path}")
+    try:
+        with cfg_path.open("rb") as fh:
+            raw = tomllib.load(fh)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"Invalid TOML syntax in {cfg_path}: {exc}") from exc
+    except OSError as exc:
+        raise ConfigError(f"Could not read configuration file {cfg_path}: {exc}") from exc
+    return parse_config(raw)

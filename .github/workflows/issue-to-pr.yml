@@ -1,0 +1,368 @@
+name: Issue to PR (W1)
+
+on:
+  issues:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+env:
+  GH_REPO: ${{ github.repository }}
+  # Ignore user-site Python packages: a prompt-injected agent could drop a
+  # shadowing module into ~/.local/lib/pythonX/site-packages, which takes
+  # precedence over the freshly reinstalled engine in every post-agent step.
+  PYTHONNOUSERSITE: "1"
+
+jobs:
+  implement-issue:
+    name: Implement issue (W1)
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
+    timeout-minutes: 180
+    if: github.event.label.name == (vars.LABEL_READY_FOR_WORK || 'Ready for work')
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    concurrency:
+      group: issue-to-pr-${{ github.event.issue.number }}
+      cancel-in-progress: true
+    steps:
+      # Trusted control-plane checkout (config, prompts, composite action, rf-ci).
+      - name: Checkout trusted control plane (default branch)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: _control_plane
+          persist-credentials: false
+
+      # Isolated agent worktree (also the default branch, but a separate directory
+      # so the agent can never read/rewrite the control plane in place).
+      - name: Checkout agent worktree (default branch)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: _worktree
+          persist-credentials: false
+
+      - name: Set up Python 3.11 and rf-ci
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.11'
+
+      - name: Install rf-ci control-plane CLI
+        run: |
+          set -euo pipefail
+          python3 -m pip install --no-cache-dir --no-deps ./_control_plane
+
+      - name: Validate config and load repository defaults
+        id: cfg
+        run: |
+          set -euo pipefail
+          rf-ci --config _control_plane/.agentic-ci.toml --github-output "$GITHUB_OUTPUT" validate-config >/dev/null
+
+      - name: Live-API issue preflight guard
+        id: preflight
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          set -euo pipefail
+          rf-ci --config _control_plane/.agentic-ci.toml --github-output "$GITHUB_OUTPUT" \
+            preflight-issue --repo "$GH_REPO" --issue "$ISSUE_NUMBER"
+
+      - name: Post container-issue guidance when blocked
+        if: steps.preflight.outputs.needs_container_guidance == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          REASON: ${{ steps.preflight.outputs.reason }}
+        run: |
+          set -euo pipefail
+          gh issue comment "$ISSUE_NUMBER" --body "W1 skipped (${REASON}): container issues (epics/initiatives) are not implemented in a single PR. Decompose into child issues and apply the ready-for-work label to one child at a time."
+
+      - name: Idempotency guard — skip if open or merged PR exists for branch
+        id: idempotency
+        if: steps.preflight.outputs.proceed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          BRANCH_PREFIX: ${{ steps.cfg.outputs.branch_prefix }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO_NAME: ${{ github.event.repository.name }}
+        run: |
+          set -euo pipefail
+          TARGET_BRANCH="${BRANCH_PREFIX}${ISSUE_NUMBER}"
+          echo "branch=${TARGET_BRANCH}" >> "$GITHUB_OUTPUT"
+
+          # shellcheck disable=SC2016
+          COUNTS=$(gh api graphql \
+            -f owner="$REPO_OWNER" \
+            -f name="$REPO_NAME" \
+            -f headRefName="$TARGET_BRANCH" \
+            -f query='query($owner:String!, $name:String!, $headRefName:String!) { repository(owner:$owner, name:$name) { openPrs: pullRequests(headRefName:$headRefName, states:[OPEN], first:1) { totalCount } mergedPrs: pullRequests(headRefName:$headRefName, states:[MERGED], first:1) { totalCount } } }' \
+            --jq '[.data.repository.openPrs.totalCount, .data.repository.mergedPrs.totalCount] | @tsv')
+
+          IFS=$'\t' read -r OPEN_COUNT MERGED_COUNT <<< "$COUNTS"
+          if [ "$OPEN_COUNT" -gt 0 ] || [ "$MERGED_COUNT" -gt 0 ]; then
+            echo "PR already exists (open=${OPEN_COUNT}, merged=${MERGED_COUNT}) for ${TARGET_BRANCH} — skipping."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run worker agent
+        id: worker
+        if: steps.preflight.outputs.proceed == 'true' && steps.idempotency.outputs.skip != 'true'
+        timeout-minutes: 150
+        uses: ./_control_plane/.github/actions/run-agent
+        with:
+          agent: worker
+          workflow-id: w1
+          prompt-file: .github/prompts/w1-implement.md
+          prompt-allow-vars: ISSUE_NUMBER,BRANCH,REPO
+          prompt-require-vars: ISSUE_NUMBER,BRANCH,REPO
+          control-plane-dir: _control_plane
+          working-directory: _worktree
+          runtime: ${{ vars.AGENT_RUNTIME || 'opencode' }}
+          model: ${{ vars.AGENT_MODEL || '' }}
+          timeout-minutes: ${{ vars.WORKER_TIMEOUT_MINUTES || '120' }}
+          app-client-id: ${{ vars.WORKER_APP_CLIENT_ID }}
+          app-private-key: ${{ secrets.WORKER_APP_PRIVATE_KEY }}
+          token-repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+          permission-checks: read
+          setup-command: ${{ vars.WORKER_SETUP_COMMAND || '' }}
+          llm-base-url: ${{ vars.LLM_BASE_URL || '' }}
+          llm-api-key: ${{ secrets.LLM_API_KEY }}
+          langfuse-public-key: ${{ vars.LANGFUSE_PUBLIC_KEY || '' }}
+          langfuse-secret-key: ${{ secrets.LANGFUSE_SECRET_KEY }}
+          langfuse-base-url: ${{ vars.LANGFUSE_BASE_URL || '' }}
+          langfuse-environment: ${{ vars.LANGFUSE_ENVIRONMENT || 'w1-issue-to-pr' }}
+          otel-exporter-otlp-endpoint: ${{ vars.OTEL_EXPORTER_OTLP_ENDPOINT || '' }}
+          hitl-backend: ${{ vars.HITL_BACKEND || '' }}
+          telegram-bot-token: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          telegram-chat-id: ${{ secrets.TELEGRAM_CHAT_ID }}
+          hitl-webhook-url: ${{ secrets.HITL_WEBHOOK_URL }}
+          pr-url: ${{ github.event.issue.html_url }}
+        env:
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          BRANCH: ${{ steps.idempotency.outputs.branch }}
+          REPO: ${{ github.repository }}
+
+      - name: Reset control plane to origin state (post-agent tamper sweep)
+        if: >-
+          always() &&
+          steps.preflight.outputs.proceed == 'true' &&
+          steps.idempotency.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          # The agent shares a UID with everything in the job, including the
+          # _control_plane directory and the installed rf-ci modules, so either
+          # could have been tampered with during the agent run. Drop the live
+          # directory and re-checkout from the server below: a checkout that
+          # happens AFTER the agent exited cannot be influenced by it through
+          # the workspace (unlike a pre-agent snapshot, which the agent could
+          # also reach, or the live agent-writable _control_plane).
+          # $HOME-scoped residue is scrubbed too: a global gitconfig
+          # (core.hooksPath) would otherwise execute inside the re-checkout's
+          # git operations, and user-site Python packages would shadow the
+          # freshly reinstalled engine (PYTHONNOUSERSITE=1 is set at job level).
+          rm -rf _control_plane
+          rm -f "$HOME/.gitconfig"
+          rm -rf "$HOME/.config/git"
+
+      - name: Re-checkout trusted control plane (default branch)
+        if: >-
+          always() &&
+          steps.preflight.outputs.proceed == 'true' &&
+          steps.idempotency.outputs.skip != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: _control_plane
+          persist-credentials: false
+
+      - name: Reinstall rf-ci from freshly verified control plane
+        if: >-
+          always() &&
+          steps.preflight.outputs.proceed == 'true' &&
+          steps.idempotency.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          python3 -m pip install --no-cache-dir --no-deps --force-reinstall ./_control_plane
+
+      - name: Safety net — scan pushed branch for protected-path violations
+        id: safety-net
+        if: >-
+          !cancelled() &&
+          steps.preflight.outputs.proceed == 'true' &&
+          steps.idempotency.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          TARGET_BRANCH: ${{ steps.idempotency.outputs.branch }}
+          DEFAULT_BRANCH: ${{ steps.cfg.outputs.default_branch }}
+          RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          HITL_WEBHOOK_URL: ${{ secrets.HITL_WEBHOOK_URL }}
+          PR_URL: ${{ github.event.issue.html_url }}
+        run: |
+          set -euo pipefail
+          if ! gh api "repos/${GH_REPO}/git/ref/heads/${TARGET_BRANCH}" >/dev/null 2>&1; then
+            echo "Branch ${TARGET_BRANCH} not pushed — deferring to PR-ensure step."
+            exit 0
+          fi
+
+          set +e
+          SCAN_OUT="$(rf-ci --config _control_plane/.agentic-ci.toml scan-protected-paths \
+            --repo "$GH_REPO" --base "$DEFAULT_BRANCH" --head "$TARGET_BRANCH")"
+          SCAN_EXIT=$?
+          set -e
+
+          if [ "$SCAN_EXIT" -eq 2 ]; then
+            VIOLATIONS="$(python3 -c 'import json,sys; print("\n".join(json.load(sys.stdin)["violations"]))' <<< "$SCAN_OUT")"
+            gh issue comment "$ISSUE_NUMBER" --body-file - <<EOF
+          Protected-path changes were detected on \`${TARGET_BRANCH}\`:
+          \`\`\`
+          ${VIOLATIONS}
+          \`\`\`
+          Run aborted before PR creation. Marked \`needs-human\`.
+          EOF
+            gh issue edit "$ISSUE_NUMBER" --add-label "${{ steps.cfg.outputs.label_needs_human }}"
+            rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
+              "W1 blocked on issue #${ISSUE_NUMBER}: protected-path diff detected on ${TARGET_BRANCH}. Human attention required." \
+              --repo "$GH_REPO" --issue "$ISSUE_NUMBER" || true
+            exit 1
+          elif [ "$SCAN_EXIT" -ne 0 ]; then
+            echo "::error::Protected-path scan failed unexpectedly (exit ${SCAN_EXIT}) — failing closed." >&2
+            exit 1
+          fi
+
+      - name: Mint scoped orchestration token for PR creation
+        id: orchestration-token
+        if: >-
+          !cancelled() &&
+          steps.preflight.outputs.proceed == 'true' &&
+          steps.idempotency.outputs.skip != 'true' &&
+          steps.safety-net.outcome == 'success'
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ vars.WORKER_APP_CLIENT_ID }}
+          private-key: ${{ secrets.WORKER_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: read
+          permission-pull-requests: write
+          permission-issues: write
+
+      - name: Decide PR body and ensure PR exists with base labels
+        id: pr-ensure
+        if: >-
+          !cancelled() &&
+          steps.preflight.outputs.proceed == 'true' &&
+          steps.idempotency.outputs.skip != 'true' &&
+          steps.safety-net.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ steps.orchestration-token.outputs.token }}
+          WORKFLOW_GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          TARGET_BRANCH: ${{ steps.idempotency.outputs.branch }}
+          DEFAULT_BRANCH: ${{ steps.cfg.outputs.default_branch }}
+          WORKER_OUTCOME: ${{ steps.worker.outcome }}
+          RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          HITL_WEBHOOK_URL: ${{ secrets.HITL_WEBHOOK_URL }}
+          PR_URL: ${{ github.event.issue.html_url }}
+        run: |
+          set -euo pipefail
+
+          PR_NUMBER="$(gh pr list --head "$TARGET_BRANCH" --base "$DEFAULT_BRANCH" --state open --json number --jq '.[0].number // empty' || true)"
+
+          if [ -z "$PR_NUMBER" ]; then
+            if ! gh api "repos/${GH_REPO}/git/ref/heads/${TARGET_BRANCH}" >/dev/null 2>&1; then
+              if [ "$WORKER_OUTCOME" = "success" ]; then
+                # Worker succeeded but pushed no branch: this step owns the
+                # escalation. When the worker itself failed, the dedicated
+                # "Notify human on worker failure" step owns it — escalating
+                # here too would double-post comment + HITL for the same event.
+                GH_TOKEN="$WORKFLOW_GH_TOKEN" gh issue comment "$ISSUE_NUMBER" \
+                  --body "W1 could not find branch \`${TARGET_BRANCH}\` after worker execution. Marked \`needs-human\`."
+                GH_TOKEN="$WORKFLOW_GH_TOKEN" gh issue edit "$ISSUE_NUMBER" --add-label "${{ steps.cfg.outputs.label_needs_human }}"
+                GH_TOKEN="$WORKFLOW_GH_TOKEN" rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
+                  "W1 failed on issue #${ISSUE_NUMBER}: expected branch ${TARGET_BRANCH} was not pushed." \
+                  --repo "$GH_REPO" --issue "$ISSUE_NUMBER" || true
+              fi
+              exit 1
+            fi
+
+            TITLE="$(gh api "repos/${GH_REPO}/commits/${TARGET_BRANCH}" --jq '.commit.message | split("\n")[0]')"
+
+            BODY_JSON="$(rf-ci --config _control_plane/.agentic-ci.toml decide-pr-body \
+              --repo "$GH_REPO" --issue "$ISSUE_NUMBER" --worker-outcome "$WORKER_OUTCOME")"
+            PR_BODY="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["body"])' <<< "$BODY_JSON")"
+
+            gh pr create --head "$TARGET_BRANCH" --base "$DEFAULT_BRANCH" --title "$TITLE" --body "$PR_BODY" || true
+
+            for _ in $(seq 1 20); do
+              PR_NUMBER="$(gh pr list --head "$TARGET_BRANCH" --base "$DEFAULT_BRANCH" --state open --json number --jq '.[0].number // empty' || true)"
+              if [ -n "$PR_NUMBER" ]; then
+                break
+              fi
+              sleep 2
+            done
+          fi
+
+          if [ -z "$PR_NUMBER" ]; then
+            echo "::error::Unable to locate or create PR for ${TARGET_BRANCH}" >&2
+            exit 1
+          fi
+
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_ai_pr }}" \
+            || GH_TOKEN="$WORKFLOW_GH_TOKEN" gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_ai_pr }}"
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_requested }}" --method DELETE 2>/dev/null || true
+
+      - name: Notify human on worker failure
+        if: >-
+          failure() &&
+          steps.worker.outcome == 'failure' &&
+          steps.preflight.outputs.proceed == 'true' &&
+          steps.idempotency.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          TARGET_BRANCH: ${{ steps.idempotency.outputs.branch }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          HITL_WEBHOOK_URL: ${{ secrets.HITL_WEBHOOK_URL }}
+          PR_URL: ${{ github.event.issue.html_url }}
+        run: |
+          set -euo pipefail
+          gh issue comment "$ISSUE_NUMBER" \
+            --body "W1 implementation worker failed on branch \`${TARGET_BRANCH}\` (run: ${RUN_URL}). Marked \`needs-human\`."
+          gh issue edit "$ISSUE_NUMBER" --add-label "${{ steps.cfg.outputs.label_needs_human }}"
+          rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
+            "W1 worker failed on issue #${ISSUE_NUMBER}. Human triage required." \
+            --repo "$GH_REPO" --issue "$ISSUE_NUMBER" || true
+
+      - name: Note cancellation (no takeover of a newer run)
+        if: >-
+          cancelled() &&
+          steps.preflight.outputs.proceed == 'true' &&
+          steps.idempotency.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          # Cancellation is usually concurrency-eviction by a newer W1 run for this
+          # same issue, so do NOT add needs-human (that would park a PR that the
+          # newer run is about to continue). Leave a visible breadcrumb instead.
+          gh issue comment "$ISSUE_NUMBER" \
+            --body "W1 run was cancelled (run: ${RUN_URL}). If no newer W1 run is in progress for this issue, re-apply \`Ready for work\` to retry." || true

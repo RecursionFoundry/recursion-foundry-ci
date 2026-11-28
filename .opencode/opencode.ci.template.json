@@ -1,0 +1,18 @@
+{
+  "default_agent": "${DEFAULT_AGENT}",
+  "providers": {
+    "openai-compatible": {
+      "name": "Configured LLM Gateway",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "{env:LLM_BASE_URL}",
+        "apiKey": "{env:LLM_API_KEY}"
+      }
+    }
+  },
+  "plugins": [],
+  "_comment_observability": "Optionally add an observability plugin such as @langfuse/opencode-observability-plugin when LANGFUSE_* env vars are supplied.",
+  "mcp": {
+    "servers": {}
+  }
+}
