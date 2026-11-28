@@ -76,8 +76,12 @@ RFC1918_IP_RE = re.compile(
 )
 # Documented RFC1918 network prefixes (not host addresses), e.g., 10.0.0.0/8.
 DOCUMENTED_CIDR_BASES = frozenset({"10.0.0.0", "172.16.0.0", "192.168.0.0"})
-SECRET_TOKEN_RE = re.compile(r"\b(?:ghp_[A-Za-z0-9]{20,}|ghs_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{20,})\b")
-LITERAL_BACKSLASH_N_IN_BODY_RE = re.compile(r'gh\s+(?:pr|issue)\s+comment\b[^\n]*--body\s+"[^"\n]*\\n')
+SECRET_TOKEN_RE = re.compile(
+    r"\b(?:ghp_[A-Za-z0-9]{20,}|ghs_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{20,})\b"
+)
+LITERAL_BACKSLASH_N_IN_BODY_RE = re.compile(
+    r'gh\s+(?:pr|issue)\s+comment\b[^\n]*--body\s+"[^"\n]*\\n'
+)
 
 
 def _load_yaml_if_available(path: Path) -> Any | None:
@@ -163,7 +167,9 @@ def test_workflows_and_actions_parse_cleanly_and_have_no_id_token_write() -> Non
         assert text.strip(), f"Empty YAML file: {path}"
         assert "\t" not in text, f"Tab indentation found in YAML file: {path}"
         assert "id-token: write" not in text, f"Forbidden id-token: write in {path}"
-        assert re.search(r"id-token\s*:\s*write", text) is None, f"Forbidden id-token write in {path}"
+        assert re.search(r"id-token\s*:\s*write", text) is None, (
+            f"Forbidden id-token write in {path}"
+        )
 
         parsed = _load_yaml_if_available(path)
         if parsed is not None:
@@ -219,7 +225,9 @@ def _join_expressions(text: str) -> str:
 
 
 def test_composite_actions_contain_no_vars_or_secrets_contexts() -> None:
-    action_files = sorted(ACTIONS_DIR.rglob("action.yml")) + sorted(ACTIONS_DIR.rglob("action.yaml"))
+    action_files = sorted(ACTIONS_DIR.rglob("action.yml")) + sorted(
+        ACTIONS_DIR.rglob("action.yaml")
+    )
     assert action_files, "Expected at least one composite action under .github/actions/"
 
     for path in action_files:
@@ -239,7 +247,12 @@ def test_pr_workflows_enforce_same_repo_fork_gate_and_trusted_control_plane() ->
     # Every workflow that invokes the run-agent composite action must reference it
     # from the trusted control-plane checkout — including W1 (whose root was split
     # into _control_plane/_worktree; a root-relative `uses:` would not resolve).
-    for wf_name in ("issue-to-pr.yml", "pr-auto-review.yml", "address-feedback.yml", "ci-review-gate.yml"):
+    for wf_name in (
+        "issue-to-pr.yml",
+        "pr-auto-review.yml",
+        "address-feedback.yml",
+        "ci-review-gate.yml",
+    ):
         text = (WORKFLOWS_DIR / wf_name).read_text(encoding="utf-8")
         assert "path: _control_plane" in text, f"{wf_name} must checkout trusted _control_plane"
         assert "uses: ./_control_plane/.github/actions/run-agent" in text, (
@@ -313,7 +326,9 @@ def test_prompts_render_cleanly_and_preserve_shell_and_graphql_vars(filename: st
     )
 
     for var in allowed:
-        assert f"${{{var}}}" not in rendered, f"Unexpanded allowed placeholder ${{{var}}} in {filename}"
+        assert f"${{{var}}}" not in rendered, (
+            f"Unexpanded allowed placeholder ${{{var}}} in {filename}"
+        )
     assert "$shell_var" in rendered
     assert "$owner" in rendered
     assert "${UNRELATED_TOKEN}" in rendered

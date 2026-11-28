@@ -144,9 +144,7 @@ def decide_no_verdict_recovery(
     identity (`GITHUB_TOKEN` -> `github-actions[bot]`); markers in comments from any
     other account are spoofing attempts and are ignored.
     """
-    prior_attempts = count_marker(
-        comments, MARKER_REVIEW_ATTEMPT, author_login=ORCHESTRATION_LOGIN
-    )
+    prior_attempts = count_marker(comments, MARKER_REVIEW_ATTEMPT, author_login=ORCHESTRATION_LOGIN)
     already_escalated = (
         count_marker(comments, MARKER_REVIEW_ESCALATED, author_login=ORCHESTRATION_LOGIN) > 0
     )
@@ -273,10 +271,7 @@ def decide_noop_round_recovery(
             head_sha=live_head_sha,
         )
 
-    if (
-        config.labels.review_requested in label_set
-        or config.labels.review_pending in label_set
-    ):
+    if config.labels.review_requested in label_set or config.labels.review_pending in label_set:
         return NoopRoundDecision(
             action="none",
             reason="review_already_active",

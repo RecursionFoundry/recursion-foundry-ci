@@ -60,12 +60,32 @@ def test_wait_for_checks_polls_to_green_fast_fails_and_times_out(
     # 1. Polls from in_progress -> green
     fake_client.check_runs_sequence["sha-green"] = [
         [
-            {"name": "Unit Tests", "status": "in_progress", "conclusion": None, "started_at": "2026-10-01T00:00:00Z"},
-            {"name": "Lint", "status": "completed", "conclusion": "success", "started_at": "2026-10-01T00:00:00Z"},
+            {
+                "name": "Unit Tests",
+                "status": "in_progress",
+                "conclusion": None,
+                "started_at": "2026-10-01T00:00:00Z",
+            },
+            {
+                "name": "Lint",
+                "status": "completed",
+                "conclusion": "success",
+                "started_at": "2026-10-01T00:00:00Z",
+            },
         ],
         [
-            {"name": "Unit Tests", "status": "completed", "conclusion": "success", "started_at": "2026-10-01T00:01:00Z"},
-            {"name": "Lint", "status": "completed", "conclusion": "success", "started_at": "2026-10-01T00:00:00Z"},
+            {
+                "name": "Unit Tests",
+                "status": "completed",
+                "conclusion": "success",
+                "started_at": "2026-10-01T00:01:00Z",
+            },
+            {
+                "name": "Lint",
+                "status": "completed",
+                "conclusion": "success",
+                "started_at": "2026-10-01T00:00:00Z",
+            },
         ],
     ]
     now = [0.0]
@@ -78,27 +98,43 @@ def test_wait_for_checks_polls_to_green_fast_fails_and_times_out(
         sleeps.append(dt)
         now[0] += dt
 
-    res_green = wait_for_checks(fake_client, "org/repo", "sha-green", cfg, monotonic=clock, sleep=sleep)
+    res_green = wait_for_checks(
+        fake_client, "org/repo", "sha-green", cfg, monotonic=clock, sleep=sleep
+    )
     assert res_green.all_green is True
     assert res_green.timed_out is False
     assert sleeps == [5.0]
 
     # 2. Fast-fail as soon as one check fails even if another is missing
     fake_client.check_runs["sha-fail"] = [
-        {"name": "Unit Tests", "status": "completed", "conclusion": "failure", "started_at": "2026-10-01T00:00:00Z"}
+        {
+            "name": "Unit Tests",
+            "status": "completed",
+            "conclusion": "failure",
+            "started_at": "2026-10-01T00:00:00Z",
+        }
     ]
     sleeps.clear()
-    res_fail = wait_for_checks(fake_client, "org/repo", "sha-fail", cfg, monotonic=clock, sleep=sleep)
+    res_fail = wait_for_checks(
+        fake_client, "org/repo", "sha-fail", cfg, monotonic=clock, sleep=sleep
+    )
     assert res_fail.any_failed is True
     assert res_fail.all_green is False
     assert sleeps == []
 
     # 3. Timeout when checks stay pending
     fake_client.check_runs["sha-slow"] = [
-        {"name": "Unit Tests", "status": "queued", "conclusion": None, "created_at": "2026-10-01T00:00:00Z"}
+        {
+            "name": "Unit Tests",
+            "status": "queued",
+            "conclusion": None,
+            "created_at": "2026-10-01T00:00:00Z",
+        }
     ]
     now[0] = 0.0
-    res_timeout = wait_for_checks(fake_client, "org/repo", "sha-slow", cfg, monotonic=clock, sleep=sleep)
+    res_timeout = wait_for_checks(
+        fake_client, "org/repo", "sha-slow", cfg, monotonic=clock, sleep=sleep
+    )
     assert res_timeout.timed_out is True
     assert res_timeout.all_green is False
 

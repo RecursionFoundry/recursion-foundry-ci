@@ -77,9 +77,7 @@ def test_compare_truncation_fails_closed(
 ) -> None:
     """The compare API caps at 300 files with no truncation flag — refuse to scan."""
     fake_client.compares[("main", "feature")] = {
-        "files": [
-            {"filename": f"src/file_{i}.py", "status": "modified"} for i in range(300)
-        ],
+        "files": [{"filename": f"src/file_{i}.py", "status": "modified"} for i in range(300)],
     }
     with pytest.raises(GitHubAPIError, match="truncated|fail-closed"):
         scan_compare_protected_paths(

@@ -100,7 +100,14 @@ def _has_active_workflow_runs(runs: Sequence[dict[str, Any]], cutoff: datetime) 
     # `waiting`/`requested`/`pending`/`action_required` are live runner states
     # (queued jobs waiting on runners or approvals) — treat them as active so the
     # watchdog never flags a PR whose CI simply has not been picked up yet.
-    active_statuses = {"queued", "in_progress", "waiting", "requested", "pending", "action_required"}
+    active_statuses = {
+        "queued",
+        "in_progress",
+        "waiting",
+        "requested",
+        "pending",
+        "action_required",
+    }
     for run in runs:
         status = str(run.get("status") or "").lower()
         if status in active_statuses:
@@ -281,13 +288,9 @@ def evaluate_watchdog_candidate(
 
     # Watchdog flag markers are posted by the workflow's `GITHUB_TOKEN`; count only
     # markers authored by that identity so a spoofed comment can never silence W6.
-    flag_count = count_marker(
-        comments, MARKER_WATCHDOG_FLAGGED, author_login=ORCHESTRATION_LOGIN
-    )
+    flag_count = count_marker(comments, MARKER_WATCHDOG_FLAGGED, author_login=ORCHESTRATION_LOGIN)
     last_flag_ts = (
-        latest_marker_timestamp(
-            comments, MARKER_WATCHDOG_FLAGGED, author_login=ORCHESTRATION_LOGIN
-        )
+        latest_marker_timestamp(comments, MARKER_WATCHDOG_FLAGGED, author_login=ORCHESTRATION_LOGIN)
         or ""
     )
 
@@ -318,7 +321,11 @@ def evaluate_watchdog_candidate(
         reason=(
             "stuck_no_verdict"
             if verdict is None
-            else ("stuck_reflag" if reflag else ("stuck_new" if flag_count == 0 else "stuck_already_flagged"))
+            else (
+                "stuck_reflag"
+                if reflag
+                else ("stuck_new" if flag_count == 0 else "stuck_already_flagged")
+            )
         ),
         head_sha=head_sha,
         labels=labels,

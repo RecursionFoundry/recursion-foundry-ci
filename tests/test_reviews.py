@@ -82,10 +82,7 @@ def test_w5_approved_label_staleness_utc_timestamps_and_fail_stale() -> None:
     assert is_approved_label_stale(reviews, "ci-reviewer[bot]", "2026-10-01T12:00:00Z") is False
     # Stale: new commit pushed after approval (handles explicit timezone offsets too)
     assert is_approved_label_stale(reviews, "ci-reviewer[bot]", "2026-10-01T12:01:00Z") is True
-    assert (
-        is_approved_label_stale(reviews, "ci-reviewer[bot]", "2026-10-01T14:01:00+02:00")
-        is True
-    )
+    assert is_approved_label_stale(reviews, "ci-reviewer[bot]", "2026-10-01T14:01:00+02:00") is True
     # Fail-stale when timestamps or approvals are missing
     assert is_approved_label_stale(reviews, "ci-reviewer[bot]", None) is True
     assert is_approved_label_stale(reviews, "ci-reviewer[bot]", "not-a-timestamp") is True

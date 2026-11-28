@@ -30,7 +30,11 @@ def test_hitl_module_has_zero_import_time_side_effects(monkeypatch: pytest.Monke
 
     # Import in a fresh subprocess with no HITL env vars to prove zero import-time side effects.
     proc = subprocess.run(
-        [sys.executable, "-c", "import recursion_foundry_ci.hitl as h; assert hasattr(h, 'TelegramBackend')"],
+        [
+            sys.executable,
+            "-c",
+            "import recursion_foundry_ci.hitl as h; assert hasattr(h, 'TelegramBackend')",
+        ],
         capture_output=True,
         text=True,
         check=False,
@@ -103,7 +107,12 @@ def test_telegram_match_reply_and_concurrent_unconfirmed_polling() -> None:
             if poll_count[0] == 1:
                 raise RuntimeError("HTTP 409 Conflict")
             if poll_count[0] == 2:
-                return {"ok": True, "result": [{"update_id": 1, "message": {"chat": {"id": 999}, "text": "unrelated"}}]}
+                return {
+                    "ok": True,
+                    "result": [
+                        {"update_id": 1, "message": {"chat": {"id": 999}, "text": "unrelated"}}
+                    ],
+                }
             return {
                 "ok": True,
                 "result": [

@@ -145,9 +145,7 @@ def check_issue_preflight(
             labels=labels,
         )
 
-    matched_containers = tuple(
-        lbl for lbl in config.labels.container_labels if lbl in label_set
-    )
+    matched_containers = tuple(lbl for lbl in config.labels.container_labels if lbl in label_set)
     if matched_containers:
         joined = ", ".join(matched_containers)
         return IssuePreflightResult(

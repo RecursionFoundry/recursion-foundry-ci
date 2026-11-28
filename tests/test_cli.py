@@ -66,8 +66,18 @@ def test_cli_preflight_scan_checks_reviews_recovery_watchdog_prompt_and_hitl(
     }
     fake_client.pr_files[7] = [{"filename": "src/ok.py"}]
     fake_client.check_runs["sha-7"] = [
-        {"name": "Guardrails", "status": "completed", "conclusion": "success", "started_at": "2026-10-01T00:00:00Z"},
-        {"name": "Secret Scan", "status": "completed", "conclusion": "success", "started_at": "2026-10-01T00:00:00Z"},
+        {
+            "name": "Guardrails",
+            "status": "completed",
+            "conclusion": "success",
+            "started_at": "2026-10-01T00:00:00Z",
+        },
+        {
+            "name": "Secret Scan",
+            "status": "completed",
+            "conclusion": "success",
+            "started_at": "2026-10-01T00:00:00Z",
+        },
     ]
     fake_client.reviews[7] = [
         {
@@ -91,7 +101,16 @@ def test_cli_preflight_scan_checks_reviews_recovery_watchdog_prompt_and_hitl(
 
     # preflight-pr
     code, out, err = _invoke(
-        ["--config", DOGFOOD_CFG, "preflight-pr", "--repo", "org/repo", "--pr", "7", "--require-ai-pr"],
+        [
+            "--config",
+            DOGFOOD_CFG,
+            "preflight-pr",
+            "--repo",
+            "org/repo",
+            "--pr",
+            "7",
+            "--require-ai-pr",
+        ],
         client=fake_client,
     )
     assert code == 0, err
@@ -124,11 +143,15 @@ def test_cli_preflight_scan_checks_reviews_recovery_watchdog_prompt_and_hitl(
     # review-state
     code, out, err = _invoke(
         [
-            "--config", DOGFOOD_CFG,
+            "--config",
+            DOGFOOD_CFG,
             "review-state",
-            "--repo", "org/repo",
-            "--pr", "7",
-            "--review-commit-id", "sha-7",
+            "--repo",
+            "org/repo",
+            "--pr",
+            "7",
+            "--review-commit-id",
+            "sha-7",
             "--check-stale-approved",
         ],
         client=fake_client,
@@ -149,7 +172,17 @@ def test_cli_preflight_scan_checks_reviews_recovery_watchdog_prompt_and_hitl(
 
     # decide-no-verdict
     code, out, err = _invoke(
-        ["--config", DOGFOOD_CFG, "decide-no-verdict", "--repo", "org/repo", "--pr", "7", "--head-sha", "sha-7"],
+        [
+            "--config",
+            DOGFOOD_CFG,
+            "decide-no-verdict",
+            "--repo",
+            "org/repo",
+            "--pr",
+            "7",
+            "--head-sha",
+            "sha-7",
+        ],
         client=fake_client,
     )
     assert code == 0, err
@@ -158,12 +191,17 @@ def test_cli_preflight_scan_checks_reviews_recovery_watchdog_prompt_and_hitl(
     # decide-noop-round
     code, out, err = _invoke(
         [
-            "--config", DOGFOOD_CFG,
+            "--config",
+            DOGFOOD_CFG,
             "decide-noop-round",
-            "--repo", "org/repo",
-            "--pr", "7",
-            "--before-sha", "sha-7",
-            "--reviewer", "rf-ci-reviewer[bot]",
+            "--repo",
+            "org/repo",
+            "--pr",
+            "7",
+            "--before-sha",
+            "sha-7",
+            "--reviewer",
+            "rf-ci-reviewer[bot]",
         ],
         client=fake_client,
     )
@@ -184,10 +222,14 @@ def test_cli_preflight_scan_checks_reviews_recovery_watchdog_prompt_and_hitl(
     code, out, err = _invoke(
         [
             "render-prompt",
-            "--template", str(tpl),
-            "--allow", "ISSUE",
-            "--require", "ISSUE",
-            "--var", "ISSUE=7",
+            "--template",
+            str(tpl),
+            "--allow",
+            "ISSUE",
+            "--require",
+            "ISSUE",
+            "--var",
+            "ISSUE=7",
         ]
     )
     assert code == 0, err
@@ -264,10 +306,13 @@ def test_cli_hitl_backend_env_override_empty_fallback_and_flag_precedence(
     monkeypatch.setenv("RF_CI_HITL_BACKEND", "")
     code, out, err = _invoke(
         [
-            "--config", str(cfg_path),
+            "--config",
+            str(cfg_path),
             "hitl-notify",
-            "--repo", "org/repo",
-            "--issue", "12",
+            "--repo",
+            "org/repo",
+            "--issue",
+            "12",
             "Fallback to config",
         ],
         client=fake_client,

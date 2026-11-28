@@ -61,23 +61,28 @@ def test_marker_utilities() -> None:
     # Mid-body markers are NOT a splice source (R-26): the contract requires the
     # marker on the first line of the comment, so echoed/embedded markers extract
     # nothing.
-    assert (
-        extract_post_marker_section(comments[1]["body"], MARKER_DEFERRED_WORKFLOWS)
-        == ""
-    )
+    assert extract_post_marker_section(comments[1]["body"], MARKER_DEFERRED_WORKFLOWS) == ""
 
 
 def test_issue_preflight_blocks_containers_and_workflow_changes_and_fails_closed(
     fake_client: FakeGitHubClient,
     sample_config: Config,
 ) -> None:
-    fake_client.issues[10] = {"number": 10, "state": "open", "labels": [{"name": "Ready for work"}, {"name": "epic"}]}
+    fake_client.issues[10] = {
+        "number": 10,
+        "state": "open",
+        "labels": [{"name": "Ready for work"}, {"name": "epic"}],
+    }
     res_epic = check_issue_preflight(fake_client, "org/repo", 10, sample_config)
     assert res_epic.proceed is False
     assert res_epic.needs_container_guidance is True
     assert res_epic.matched_container_labels == ("epic",)
 
-    fake_client.issues[11] = {"number": 11, "state": "open", "labels": [{"name": "Ready for work"}, {"name": "workflow-changes"}]}
+    fake_client.issues[11] = {
+        "number": 11,
+        "state": "open",
+        "labels": [{"name": "Ready for work"}, {"name": "workflow-changes"}],
+    }
     res_wf = check_issue_preflight(fake_client, "org/repo", 11, sample_config)
     assert res_wf.proceed is False
     assert res_wf.needs_container_guidance is False
@@ -141,7 +146,11 @@ def test_pr_preflight_fork_gate_and_linked_issue_workflow_changes(
     assert res_deleted_fork.is_fork is True
 
     # Linked issue carries `workflow-changes` -> hard block + escalate
-    fake_client.issues[99] = {"number": 99, "state": "open", "labels": [{"name": "workflow-changes"}]}
+    fake_client.issues[99] = {
+        "number": 99,
+        "state": "open",
+        "labels": [{"name": "workflow-changes"}],
+    }
     fake_client.prs[3] = {
         "number": 3,
         "state": "open",

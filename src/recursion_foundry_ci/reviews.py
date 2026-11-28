@@ -92,8 +92,7 @@ def count_changes_requested(
     return sum(
         1
         for review in reviews
-        if _review_author(review) == reviewer_login
-        and _review_state(review) == "CHANGES_REQUESTED"
+        if _review_author(review) == reviewer_login and _review_state(review) == "CHANGES_REQUESTED"
     )
 
 

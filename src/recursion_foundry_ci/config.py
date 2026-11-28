@@ -139,9 +139,7 @@ def _expect_section(data: dict[str, Any], name: str) -> dict[str, Any]:
 def _check_unknown_keys(section: dict[str, Any], allowed: set[str], section_name: str) -> None:
     unknown = sorted(set(section.keys()) - allowed)
     if unknown:
-        raise ConfigError(
-            f"Unknown key(s) in [{section_name}]: {', '.join(unknown)}"
-        )
+        raise ConfigError(f"Unknown key(s) in [{section_name}]: {', '.join(unknown)}")
 
 
 def _expect_str(
@@ -209,9 +207,7 @@ def _expect_str_list(
     out: list[str] = []
     for idx, item in enumerate(val):
         if not isinstance(item, str) or not item.strip():
-            raise ConfigError(
-                f"[{section_name}].{key}[{idx}] must be a non-empty string"
-            )
+            raise ConfigError(f"[{section_name}].{key}[{idx}] must be a non-empty string")
         out.append(item.strip())
     if not allow_empty_list and not out:
         raise ConfigError(f"[{section_name}].{key} must not be empty")
@@ -238,9 +234,7 @@ def parse_config(data: dict[str, Any]) -> Config:
         raise ConfigError(f"Unknown top-level section(s): {', '.join(unknown_sections)}")
 
     repo_raw = _expect_section(data, "repo")
-    _check_unknown_keys(
-        repo_raw, {"default_branch", "branch_prefix", "allow_fork_prs"}, "repo"
-    )
+    _check_unknown_keys(repo_raw, {"default_branch", "branch_prefix", "allow_fork_prs"}, "repo")
     repo = RepoConfig(
         default_branch=_expect_str(repo_raw, "default_branch", "main", "repo"),
         branch_prefix=_expect_str(repo_raw, "branch_prefix", "agent/issue-", "repo"),
@@ -256,9 +250,7 @@ def parse_config(data: dict[str, Any]) -> Config:
     bots = BotsConfig(
         worker_login=_expect_str(bots_raw, "worker_login", "ci-worker[bot]", "bots"),
         reviewer_login=_expect_str(bots_raw, "reviewer_login", "ci-reviewer[bot]", "bots"),
-        commit_author_name=_expect_str(
-            bots_raw, "commit_author_name", "agent-worker[bot]", "bots"
-        ),
+        commit_author_name=_expect_str(bots_raw, "commit_author_name", "agent-worker[bot]", "bots"),
         commit_author_email=_expect_str(
             bots_raw,
             "commit_author_email",
@@ -291,9 +283,7 @@ def parse_config(data: dict[str, Any]) -> Config:
         review_pending=_expect_str(labels_raw, "review_pending", "ai-review-pending", "labels"),
         approved=_expect_str(labels_raw, "approved", "ai-approved", "labels"),
         needs_human=_expect_str(labels_raw, "needs_human", "needs-human", "labels"),
-        workflow_changes=_expect_str(
-            labels_raw, "workflow_changes", "workflow-changes", "labels"
-        ),
+        workflow_changes=_expect_str(labels_raw, "workflow_changes", "workflow-changes", "labels"),
         container_labels=_expect_str_list(
             labels_raw, "container_labels", ("epic", "initiative"), "labels"
         ),

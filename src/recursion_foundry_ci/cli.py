@@ -66,7 +66,9 @@ def write_github_outputs(path: str | Path, values: dict[str, Any]) -> None:
 
 
 def _resolve_repo(repo_arg: str | None) -> str:
-    repo = (repo_arg or os.environ.get("GITHUB_REPOSITORY", "") or os.environ.get("GH_REPO", "")).strip()
+    repo = (
+        repo_arg or os.environ.get("GITHUB_REPOSITORY", "") or os.environ.get("GH_REPO", "")
+    ).strip()
     if not repo:
         raise ValueError("Repository is required (--repo owner/name or GITHUB_REPOSITORY env var)")
     return repo
@@ -85,7 +87,11 @@ def _emit_json(
 
 
 def _load_or_default_config(config_path: str | None) -> Config:
-    resolved = (config_path or "").strip() or os.environ.get("RF_CI_CONFIG", "").strip() or DEFAULT_CONFIG_FILENAME
+    resolved = (
+        (config_path or "").strip()
+        or os.environ.get("RF_CI_CONFIG", "").strip()
+        or DEFAULT_CONFIG_FILENAME
+    )
     return load_config(resolved)
 
 
@@ -164,7 +170,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_rev.add_argument("--repo", default=None, help="Repository owner/name.")
     p_rev.add_argument("--pr", type=int, required=True, help="Pull request number.")
-    p_rev.add_argument("--head-sha", default=None, help="Expected head SHA (fetches live if omitted).")
+    p_rev.add_argument(
+        "--head-sha", default=None, help="Expected head SHA (fetches live if omitted)."
+    )
     p_rev.add_argument(
         "--review-commit-id",
         default=None,
@@ -274,7 +282,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_notify = sub.add_parser("hitl-notify", help="Send a one-way HITL notification.")
     p_notify.add_argument("message", help="Notification text.")
     p_notify.add_argument("--backend", default=None, help="Override configured HITL backend.")
-    p_notify.add_argument("--repo", default=None, help="Repository owner/name (for github_comment).")
+    p_notify.add_argument(
+        "--repo", default=None, help="Repository owner/name (for github_comment)."
+    )
     p_notify.add_argument("--issue", type=int, default=None, help="Issue or PR number.")
     p_notify.add_argument("--target-url", default=None, help="Optional PR/Issue URL for context.")
 
@@ -459,9 +469,7 @@ def run_cli(
             gh = get_client()
             pr_obj = gh.get_pull_request(repo, args.pr)
             live_head_sha = args.head_sha or str(
-                pr_obj.get("headRefOid")
-                or (pr_obj.get("head") or {}).get("sha")
-                or ""
+                pr_obj.get("headRefOid") or (pr_obj.get("head") or {}).get("sha") or ""
             )
             reviews = gh.list_pr_reviews(repo, args.pr)
             verdict = latest_substantive_verdict(reviews, config.bots.reviewer_login)
@@ -472,9 +480,7 @@ def run_cli(
 
             approval_fresh: bool | None = None
             if args.review_commit_id is not None:
-                approval_fresh = validate_approval_freshness(
-                    live_head_sha, args.review_commit_id
-                )
+                approval_fresh = validate_approval_freshness(live_head_sha, args.review_commit_id)
 
             approved_label_stale: bool | None = None
             head_committed_at: str | None = None
@@ -535,9 +541,7 @@ def run_cli(
             gh = get_client()
             pr_obj = gh.get_pull_request(repo, args.pr)
             live_head_sha = str(
-                pr_obj.get("headRefOid")
-                or (pr_obj.get("head") or {}).get("sha")
-                or ""
+                pr_obj.get("headRefOid") or (pr_obj.get("head") or {}).get("sha") or ""
             )
             live_labels = extract_label_names(pr_obj)
             checks_eval = None
@@ -580,18 +584,14 @@ def run_cli(
             # The watchdog already posts its evidence-rich flag comment on the PR
             # itself; a github_comment HITL backend would duplicate that comment,
             # so only non-comment backends (telegram/webhook) get the extra notify.
-            backend_name = (
-                _resolve_hitl_backend_override(None) or config.hitl.backend
-            )
+            backend_name = _resolve_hitl_backend_override(None) or config.hitl.backend
             report = run_watchdog_scan(
                 gh,
                 repo,
                 config,
                 dry_run=args.dry_run,
                 notify_callback=(
-                    None
-                    if (args.dry_run or backend_name == "github_comment")
-                    else _notify
+                    None if (args.dry_run or backend_name == "github_comment") else _notify
                 ),
             )
             _emit_json(report.to_dict(), stdout=out, github_output=args.github_output)

@@ -61,7 +61,9 @@ def test_watchdog_detects_stuck_signature_ignoring_commented_hygiene_and_upperca
         branch="agent/issue-10",
         pr_data=_stuck_pr(10, state="OPEN"),
         reviews=_cr_reviews(OLD_TS, include_commented_after=True),
-        workflow_runs=[{"name": "CI", "status": "completed", "conclusion": "success", "updated_at": OLD_TS}],
+        workflow_runs=[
+            {"name": "CI", "status": "completed", "conclusion": "success", "updated_at": OLD_TS}
+        ],
         check_runs=[{"name": "Unit Tests", "status": "completed", "completed_at": OLD_TS}],
         issue_events=[{"event": "labeled", "label": {"name": "ai-pr"}, "created_at": OLD_TS}],
         comments=[],
@@ -101,7 +103,9 @@ def test_watchdog_blocks_on_recent_check_runs_w5_proxy_and_label_events(
         reviews=_cr_reviews(OLD_TS),
         workflow_runs=[],
         check_runs=[],
-        issue_events=[{"event": "unlabeled", "label": {"name": "ai-review-pending"}, "created_at": RECENT_TS}],
+        issue_events=[
+            {"event": "unlabeled", "label": {"name": "ai-review-pending"}, "created_at": RECENT_TS}
+        ],
         comments=[],
         config=sample_config,
         now=NOW,
@@ -120,7 +124,13 @@ def test_watchdog_idempotency_and_reflag_after_new_bot_review(sample_config: Con
         workflow_runs=[],
         check_runs=[],
         issue_events=[],
-        comments=[{"body": f"{MARKER_WATCHDOG_FLAGGED}\nprior", "created_at": "2026-10-10T07:00:00Z", "user": {"login": "github-actions[bot]"}}],
+        comments=[
+            {
+                "body": f"{MARKER_WATCHDOG_FLAGGED}\nprior",
+                "created_at": "2026-10-10T07:00:00Z",
+                "user": {"login": "github-actions[bot]"},
+            }
+        ],
         config=sample_config,
         now=NOW,
     )
@@ -138,7 +148,13 @@ def test_watchdog_idempotency_and_reflag_after_new_bot_review(sample_config: Con
         workflow_runs=[],
         check_runs=[],
         issue_events=[],
-        comments=[{"body": f"{MARKER_WATCHDOG_FLAGGED}\nprior", "created_at": "2026-10-10T07:00:00Z", "user": {"login": "github-actions[bot]"}}],
+        comments=[
+            {
+                "body": f"{MARKER_WATCHDOG_FLAGGED}\nprior",
+                "created_at": "2026-10-10T07:00:00Z",
+                "user": {"login": "github-actions[bot]"},
+            }
+        ],
         config=sample_config,
         now=NOW,
     )
@@ -156,7 +172,13 @@ def test_watchdog_scan_branch_fallback_flag_only_and_all_fetches_failed(
     # Empty workflow runs for SHA -> triggers defensive branch fallback query
     fake_client.workflow_runs_by_sha["sha-10"] = []
     fake_client.workflow_runs_by_branch["agent/issue-10"] = [
-        {"name": "CI", "status": "completed", "conclusion": "success", "updated_at": OLD_TS, "html_url": "https://example/run/1"}
+        {
+            "name": "CI",
+            "status": "completed",
+            "conclusion": "success",
+            "updated_at": OLD_TS,
+            "html_url": "https://example/run/1",
+        }
     ]
     fake_client.check_runs["sha-10"] = []
     fake_client.issue_events[10] = []

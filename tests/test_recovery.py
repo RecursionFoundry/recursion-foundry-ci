@@ -162,7 +162,12 @@ def test_w2_two_tier_no_verdict_recovery() -> None:
         has_verdict=False,
         primary_exit_code=1,
         in_job_retry_attempted=False,
-        comments=[{"body": f"{MARKER_REVIEW_ATTEMPT}\nAttempt 1", "user": {"login": "github-actions[bot]"}}],
+        comments=[
+            {
+                "body": f"{MARKER_REVIEW_ATTEMPT}\nAttempt 1",
+                "user": {"login": "github-actions[bot]"},
+            }
+        ],
         max_retries=2,
         retry_token_available=True,
     )
@@ -190,17 +195,47 @@ def test_w2_two_tier_no_verdict_recovery() -> None:
 def test_w3_noop_round_recovery_bot_vs_human_and_green_vs_red(sample_config: Config) -> None:
     green_ci = evaluate_checks(
         [
-            {"name": "Unit Tests", "status": "completed", "conclusion": "success", "started_at": "2026-10-01T00:00:00Z"},
-            {"name": "Lint", "status": "completed", "conclusion": "success", "started_at": "2026-10-01T00:00:00Z"},
-            {"name": "Secret Scan", "status": "completed", "conclusion": "success", "started_at": "2026-10-01T00:00:00Z"},
+            {
+                "name": "Unit Tests",
+                "status": "completed",
+                "conclusion": "success",
+                "started_at": "2026-10-01T00:00:00Z",
+            },
+            {
+                "name": "Lint",
+                "status": "completed",
+                "conclusion": "success",
+                "started_at": "2026-10-01T00:00:00Z",
+            },
+            {
+                "name": "Secret Scan",
+                "status": "completed",
+                "conclusion": "success",
+                "started_at": "2026-10-01T00:00:00Z",
+            },
         ],
         sample_config.checks.required,
     )
     red_ci = evaluate_checks(
         [
-            {"name": "Unit Tests", "status": "completed", "conclusion": "failure", "started_at": "2026-10-01T00:00:00Z"},
-            {"name": "Lint", "status": "completed", "conclusion": "success", "started_at": "2026-10-01T00:00:00Z"},
-            {"name": "Secret Scan", "status": "completed", "conclusion": "success", "started_at": "2026-10-01T00:00:00Z"},
+            {
+                "name": "Unit Tests",
+                "status": "completed",
+                "conclusion": "failure",
+                "started_at": "2026-10-01T00:00:00Z",
+            },
+            {
+                "name": "Lint",
+                "status": "completed",
+                "conclusion": "success",
+                "started_at": "2026-10-01T00:00:00Z",
+            },
+            {
+                "name": "Secret Scan",
+                "status": "completed",
+                "conclusion": "success",
+                "started_at": "2026-10-01T00:00:00Z",
+            },
         ],
         sample_config.checks.required,
     )
@@ -276,7 +311,10 @@ def test_w5_ci_remediation_budget_and_unchanged_sha_escalation(sample_config: Co
         [
             {"body": f"{MARKER_TEST_FIX_ATTEMPT}\n1", "user": {"login": "github-actions[bot]"}},
             {"body": f"{MARKER_TEST_FIX_ATTEMPT}\n2", "user": {"login": "github-actions[bot]"}},
-            {"body": f"{MARKER_TEST_FIX_ESCALATED}\nprior", "user": {"login": "github-actions[bot]"}},
+            {
+                "body": f"{MARKER_TEST_FIX_ESCALATED}\nprior",
+                "user": {"login": "github-actions[bot]"},
+            },
         ],
         max_retries=2,
     )

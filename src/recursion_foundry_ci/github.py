@@ -53,7 +53,9 @@ class GitHubClient(Protocol):
 
     def post_issue_comment(self, repo: str, issue_number: int, body: str) -> dict[str, Any]: ...
 
-    def add_labels(self, repo: str, issue_number: int, labels: list[str]) -> list[dict[str, Any]]: ...
+    def add_labels(
+        self, repo: str, issue_number: int, labels: list[str]
+    ) -> list[dict[str, Any]]: ...
 
     def remove_label(self, repo: str, issue_number: int, label: str) -> None: ...
 
@@ -168,9 +170,7 @@ class UrllibGitHubClient:
         self._token = token.strip()
         if not api_url.lower().startswith("https://"):
             # The bearer token must never be sent over plaintext transport.
-            raise GitHubAPIError(
-                f"GitHub API URL must use https:// (got {api_url!r})"
-            )
+            raise GitHubAPIError(f"GitHub API URL must use https:// (got {api_url!r})")
         self._api_url = api_url.rstrip("/")
         self._timeout_s = timeout_s
         self._user_agent = user_agent

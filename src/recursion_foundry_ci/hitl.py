@@ -137,12 +137,16 @@ class GitHubCommentBackend:
         self._repo = repo
         self._issue_number = issue_number
 
-    def _resolve_target(
-        self, context: HitlContext | None
-    ) -> tuple[GitHubClient, str, int]:
-        repo = (self._repo or (context.repo if context else "") or os.environ.get("GITHUB_REPOSITORY", "")).strip()
-        issue_num = self._issue_number if self._issue_number is not None else (
-            context.issue_number if context else None
+    def _resolve_target(self, context: HitlContext | None) -> tuple[GitHubClient, str, int]:
+        repo = (
+            self._repo
+            or (context.repo if context else "")
+            or os.environ.get("GITHUB_REPOSITORY", "")
+        ).strip()
+        issue_num = (
+            self._issue_number
+            if self._issue_number is not None
+            else (context.issue_number if context else None)
         )
         if not repo:
             raise HitlError("GitHubCommentBackend requires a repository (owner/name)")
@@ -234,10 +238,7 @@ def match_telegram_reply(
         return rest.strip()
     # Newline/tab-separated code prefix (`<CODE>\n<reply>`).
     first_line, _, remainder = text.partition("\n")
-    if (
-        remainder.strip()
-        and first_line.strip().upper().rstrip(".,:;!") == code.upper()
-    ):
+    if remainder.strip() and first_line.strip().upper().rstrip(".,:;!") == code.upper():
         return remainder.strip()
     return None
 
@@ -432,8 +433,7 @@ class TelegramBackend:
                 self._sleep(self._skip_sleep_s)
 
         timeout_text = (
-            "Agent timed out waiting for input\n\n"
-            "No response received. Escalating to needs-human."
+            "Agent timed out waiting for input\n\nNo response received. Escalating to needs-human."
         )
         if ctx_text:
             timeout_text += f"\n\n{ctx_text}"

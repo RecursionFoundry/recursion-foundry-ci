@@ -69,9 +69,7 @@ def test_automatic_pagination_across_reviews_and_enveloped_check_runs(
                 },
             )
         if "check-runs" in req.full_url and "page=2" in req.full_url:
-            return _FakeResponse(
-                {"total_count": 2, "check_runs": [{"id": 11, "name": "Lint"}]}
-            )
+            return _FakeResponse({"total_count": 2, "check_runs": [{"id": 11, "name": "Lint"}]})
         raise AssertionError(f"Unexpected URL: {req.full_url}")
 
     client = UrllibGitHubClient(token="test-token")

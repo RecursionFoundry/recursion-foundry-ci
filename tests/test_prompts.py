@@ -11,7 +11,7 @@ def test_render_prompt_replaces_only_allowlisted_vars_and_preserves_shell_and_gr
     template = (
         "Fix PR #${PR_NUMBER} on branch ${BRANCH}.\n"
         "GraphQL: query($owner:String!, $name:String!) { repository(owner:$owner) { id } }\n"
-        "Shell: echo \"$HOME\" \"${UNRELATED_ENV}\" >> $GITHUB_OUTPUT\n"
+        'Shell: echo "$HOME" "${UNRELATED_ENV}" >> $GITHUB_OUTPUT\n'
         "Optional note: ${OPTIONAL_NOTE}\n"
     )
     rendered = render_prompt(
