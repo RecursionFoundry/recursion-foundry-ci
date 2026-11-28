@@ -36,31 +36,31 @@ stateDiagram-v2
     IssueReady --> W1 : preflight-issue passes
     IssueReady --> NeedsHuman : container label / workflow-changes
 
-    W1 --> W5 : pushes branch + opens PR\n[ai-pr] -> triggers CI\n(Worker App)
-    W1 --> NeedsHuman : protected-path violation\nor worker escalation\n(GITHUB_TOKEN)
+    W1 --> W5 : pushes branch + opens PR<br>[ai-pr] -> triggers CI<br>(Worker App)
+    W1 --> NeedsHuman : protected-path violation<br>or worker escalation<br>(GITHUB_TOKEN)
 
     ReviewRequested --> W2 : PR labeled ai-review-requested
-    W2 --> W2 : Tier 1 free in-job retry\n(exit 0 + no verdict)
-    W2 --> ReviewRequested : Tier 2 re-trigger\n(<= review_no_verdict_retries)\n(App token)
-    W2 --> W4 : submits APPROVED\n(Reviewer App)
-    W2 --> W3 : submits CHANGES_REQUESTED\n(Reviewer App)
-    W2 --> NeedsHuman : retry budget exhausted /\nworkflow-changes\n(GITHUB_TOKEN)
+    W2 --> W2 : Tier 1 free in-job retry<br>(exit 0 + no verdict)
+    W2 --> ReviewRequested : Tier 2 re-trigger<br>(<= review_no_verdict_retries)<br>(App token)
+    W2 --> W4 : submits APPROVED<br>(Reviewer App)
+    W2 --> W3 : submits CHANGES_REQUESTED<br>(Reviewer App)
+    W2 --> NeedsHuman : retry budget exhausted /<br>workflow-changes<br>(GITHUB_TOKEN)
 
-    W3 --> W5 : pushes fix commits\n-> CI runs\n(Worker App)
-    W3 --> ReviewRequested : no-op bot round + CI green\nreclaim (Worker App)
-    W3 --> NeedsHuman : round_limit_reached /\nprotected-path violation /\nno-op CI red (GITHUB_TOKEN)
+    W3 --> W5 : pushes fix commits<br>-> CI runs<br>(Worker App)
+    W3 --> ReviewRequested : no-op bot round + CI green<br>reclaim (Worker App)
+    W3 --> NeedsHuman : round_limit_reached /<br>protected-path violation /<br>no-op CI red (GITHUB_TOKEN)
 
-    W5 --> ReviewRequested : CI green\n(adds ai-review-requested)\n(Worker App)
-    W5 --> W5 : CI red -> auto-fix push\n(<= ci_fix_retries)\n(Worker App)
-    W5 --> NeedsHuman : ci_fix_retries exhausted /\nunchanged SHA\n(GITHUB_TOKEN)
+    W5 --> ReviewRequested : CI green<br>(adds ai-review-requested)<br>(Worker App)
+    W5 --> W5 : CI red -> auto-fix push<br>(<= ci_fix_retries)<br>(Worker App)
+    W5 --> NeedsHuman : ci_fix_retries exhausted /<br>unchanged SHA<br>(GITHUB_TOKEN)
 
-    W4 --> Approved : live_head_sha == review_commit_id\nadds [ai-approved]
-    W4 --> ReviewRequested : stale approval auto-dismissed\n(newer commit pushed)
+    W4 --> Approved : live_head_sha == review_commit_id<br>adds [ai-approved]
+    W4 --> ReviewRequested : stale approval auto-dismissed<br>(newer commit pushed)
 
-    Approved --> W5 : new commit invalidates\nai-approved (timestamp check)
+    Approved --> W5 : new commit invalidates<br>ai-approved (timestamp check)
     Approved --> [*] : Human merges PR
 
-    W6 --> NeedsHuman : silent dead-end > grace window\n(flag-only, never re-triggers)\n(GITHUB_TOKEN)
+    W6 --> NeedsHuman : silent dead-end > grace window<br>(flag-only, never re-triggers)<br>(GITHUB_TOKEN)
     NeedsHuman --> [*] : Human takeover
 ```
 
