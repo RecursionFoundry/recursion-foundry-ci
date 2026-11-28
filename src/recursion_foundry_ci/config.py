@@ -298,6 +298,24 @@ def parse_config(data: dict[str, Any]) -> Config:
             labels_raw, "container_labels", ("epic", "initiative"), "labels"
         ),
     )
+    # The Issues API label filter is comma-separated: a comma inside a configured
+    # label name silently splits it into two filter terms, and the watchdog's
+    # server-side filter would then match nothing and scan zero PRs while
+    # exiting 0. Reject commas at parse time instead of failing open at scan time.
+    for label_field, label_value in (
+        ("ready_for_work", labels.ready_for_work),
+        ("ai_pr", labels.ai_pr),
+        ("review_requested", labels.review_requested),
+        ("review_pending", labels.review_pending),
+        ("approved", labels.approved),
+        ("needs_human", labels.needs_human),
+        ("workflow_changes", labels.workflow_changes),
+    ):
+        if "," in label_value:
+            raise ConfigError(
+                f"[labels].{label_field} must not contain a comma (the GitHub "
+                f"issues-label API filter is comma-separated), got {label_value!r}"
+            )
 
     checks_raw = _expect_section(data, "checks")
     _check_unknown_keys(

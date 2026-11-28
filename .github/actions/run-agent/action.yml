@@ -126,6 +126,13 @@ inputs:
   otel-exporter-otlp-endpoint:
     description: Optional OpenTelemetry OTLP exporter endpoint.
     default: ''
+  npm-registry-url:
+    description: >-
+      Registry used by the npx fallback when opencode is not preinstalled.
+      Defaults to the official npm registry; override only with a mirror you
+      control. Project-level npm config from the untrusted worktree is deleted
+      pre-agent, and this env value outranks any project config as a backstop.
+    default: 'https://registry.npmjs.org/'
   hitl-backend:
     description: >-
       Optional HITL backend override ('github_comment', 'telegram', 'webhook',
@@ -358,6 +365,7 @@ runs:
         RF_CI_PROMPT_FILE: ${{ steps.prompt.outputs.file }}
         RF_CI_CUSTOM_COMMAND: ${{ inputs.custom-command }}
         OPENCODE_VERSION: ${{ steps.opencode-cfg.outputs.version }}
+        NPM_REGISTRY_URL: ${{ inputs.npm-registry-url }}
         LLM_BASE_URL: ${{ inputs.llm-base-url }}
         LLM_API_KEY: ${{ inputs.llm-api-key }}
         LANGFUSE_PUBLIC_KEY: ${{ inputs.langfuse-public-key }}
@@ -407,7 +415,7 @@ runs:
               # might reappear above the worktree.
               timeout -k 30s "${RF_CI_TIMEOUT_MINUTES}m" env \
                 NPM_CONFIG_USERCONFIG=/dev/null \
-                NPM_CONFIG_REGISTRY=https://registry.npmjs.org/ \
+                NPM_CONFIG_REGISTRY="${NPM_REGISTRY_URL}" \
                 npx --yes "@opencode/cli@${OPENCODE_VERSION}" "${ARGS[@]}"
             fi
             ;;

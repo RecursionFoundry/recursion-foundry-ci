@@ -87,3 +87,39 @@ def test_missing_security_section_gets_hardened_defaults() -> None:
         "^\\.gitleaks\\.toml$",
         "^\\.agentic-ci\\.toml$",
     )
+
+
+def test_label_names_reject_commas() -> None:
+    """The issues-label API filter is comma-separated: a comma in a configured
+    label name would make the watchdog's server-side filter match nothing and
+    silently scan zero PRs (fail-open)."""
+    valid = {"checks": {"required": ["Guardrails"]}}
+    base = {
+        "labels": {
+            "ai_pr": "ai,pr",
+        },
+        **valid,
+    }
+    with pytest.raises(ConfigError, match="comma"):
+        parse_config(base)
+
+    for field in (
+        "ready_for_work",
+        "review_requested",
+        "review_pending",
+        "approved",
+        "needs_human",
+        "workflow_changes",
+    ):
+        bad = {"labels": {field: "x,y"}, **valid}
+        with pytest.raises(ConfigError, match="comma"):
+            parse_config(bad)
+
+    # Comma-free custom labels parse fine.
+    ok = parse_config(
+        {
+            "labels": {"ai_pr": "auto-pr", "needs_human": "escalate"},
+            **valid,
+        }
+    )
+    assert ok.labels.ai_pr == "auto-pr"

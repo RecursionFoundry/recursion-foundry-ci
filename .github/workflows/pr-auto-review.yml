@@ -9,6 +9,10 @@ permissions:
 
 env:
   GH_REPO: ${{ github.repository }}
+  # Ignore user-site Python packages: a prompt-injected agent could drop a
+  # shadowing module into ~/.local/lib/pythonX/site-packages, which takes
+  # precedence over the freshly reinstalled engine in every post-agent step.
+  PYTHONNOUSERSITE: "1"
 
 jobs:
   review:
@@ -128,6 +132,13 @@ jobs:
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_pending }}" --method DELETE 2>/dev/null || true
           gh pr comment "$PR_NUMBER" \
             --body "Required CI checks are not green, so automated review is deferred. The CI review gate (W5) will attempt remediation and re-request review once checks pass."
+          # Deliberately NOT re-arming the review-requested label here: re-adding
+          # the trigger label while checks are not green would re-run W2, wait
+          # 35 minutes, time out again, and loop — burning runner minutes with
+          # no new information. If CI never completes for this head
+          # (workflow_run blind spot), the W6 watchdog's no-verdict stuck
+          # signature flags the PR for a human after the grace window instead
+          # of looping.
 
       - name: Mark review in progress
         if: steps.preflight.outputs.proceed == 'true' && steps.wait-ci.outcome == 'success'
@@ -188,10 +199,16 @@ jobs:
           # _control_plane directory and the installed rf-ci modules, so either
           # could have been tampered with during the agent run. Drop the live
           # directory and re-checkout from the server below: a checkout that
-          # happens AFTER the agent exited cannot be influenced by it (unlike a
-          # pre-agent snapshot, which the agent could also reach, or the live
-          # agent-writable _control_plane).
+          # happens AFTER the agent exited cannot be influenced by it through
+          # the workspace (unlike a pre-agent snapshot, which the agent could
+          # also reach, or the live agent-writable _control_plane).
+          # $HOME-scoped residue is scrubbed too: a global gitconfig
+          # (core.hooksPath) would otherwise execute inside the re-checkout's
+          # git operations, and user-site Python packages would shadow the
+          # freshly reinstalled engine (PYTHONNOUSERSITE=1 is set at job level).
           rm -rf _control_plane
+          rm -f "$HOME/.gitconfig"
+          rm -rf "$HOME/.config/git"
 
       - name: Re-checkout trusted control plane (default branch)
         if: >-
@@ -278,6 +295,44 @@ jobs:
           REPO: ${{ github.repository }}
           REVIEWER_LOGIN: ${{ steps.cfg.outputs.reviewer_login }}
           WORKER_LOGIN: ${{ steps.cfg.outputs.worker_login }}
+
+      - name: Reset control plane after Tier-1 retry (post-agent tamper sweep)
+        if: >-
+          always() &&
+          steps.preflight.outputs.proceed == 'true' &&
+          steps.wait-ci.outcome == 'success' &&
+          steps.tier1.outputs.action == 'in_job_retry'
+        run: |
+          set -euo pipefail
+          # The Tier-1 in-job retry runs a SECOND agent after the first tamper
+          # sweep, which re-opens the same-UID tamper channel for the final
+          # decision steps. Repeat the sweep so the Tier-2 recovery decision
+          # also executes against origin-verified engine + config.
+          rm -rf _control_plane
+          rm -f "$HOME/.gitconfig"
+          rm -rf "$HOME/.config/git"
+
+      - name: Re-checkout trusted control plane after Tier-1 retry
+        if: >-
+          always() &&
+          steps.preflight.outputs.proceed == 'true' &&
+          steps.wait-ci.outcome == 'success' &&
+          steps.tier1.outputs.action == 'in_job_retry'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: _control_plane
+          persist-credentials: false
+
+      - name: Reinstall rf-ci after Tier-1 retry
+        if: >-
+          always() &&
+          steps.preflight.outputs.proceed == 'true' &&
+          steps.wait-ci.outcome == 'success' &&
+          steps.tier1.outputs.action == 'in_job_retry'
+        run: |
+          set -euo pipefail
+          python3 -m pip install --no-cache-dir --no-deps --force-reinstall ./_control_plane
 
       - name: Mint scoped retry token for Tier 2 label re-trigger
         id: retry-token

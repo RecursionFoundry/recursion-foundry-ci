@@ -295,6 +295,8 @@ def test_watchdog_scan_does_not_double_post_with_github_comment_backend(
     import recursion_foundry_ci.cli as cli_mod
     from tests.test_watchdog import _cr_reviews, _stuck_pr
 
+    calls: list[tuple[object, ...]] = []
+
     fake_client.prs[77] = _stuck_pr(77)
     fake_client.reviews[77] = _cr_reviews("2026-10-10T06:00:00Z")
     fake_client.workflow_runs_by_sha["sha-77"] = []
@@ -303,10 +305,10 @@ def test_watchdog_scan_does_not_double_post_with_github_comment_backend(
     fake_client.issue_events[77] = []
     fake_client.comments[77] = []
 
-    def boom(*args: object, **kwargs: object) -> None:
-        raise AssertionError("github_comment HITL backend must not be invoked by watchdog-scan")
+    def spy(*args: object, **kwargs: object) -> None:
+        calls.append(args)
 
-    monkeypatch.setattr(cli_mod, "create_hitl_backend", boom)
+    monkeypatch.setattr(cli_mod, "create_hitl_backend", spy)
 
     code, out, err = _invoke(
         ["--config", DOGFOOD_CFG, "watchdog-scan", "--repo", "org/repo"],
@@ -315,5 +317,8 @@ def test_watchdog_scan_does_not_double_post_with_github_comment_backend(
     assert code == 0, err
     report = json.loads(out)
     assert report["flagged_prs"] == [77]
-    # Exactly ONE comment posted on the PR (the watchdog flag), no HITL duplicate.
+    # Exactly ONE comment posted on the PR (the watchdog flag), and the HITL
+    # notify callback was never invoked (a raising spy would be swallowed by
+    # the scan's contextlib.suppress, so assert on the call record, not the raise).
     assert len(fake_client.posted_comments) == 1
+    assert calls == []

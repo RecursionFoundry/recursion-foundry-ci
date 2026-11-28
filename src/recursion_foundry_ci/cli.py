@@ -391,13 +391,15 @@ def run_cli(
                     # before checkout and cannot read this file, but every STEP
                     # can consume the configured label names from these outputs
                     # instead of hardcoding literals (config drift guard).
-                    "label_ready_for_work": config.labels.ready_for_work,
+                    # Only labels referenced by workflow steps are emitted;
+                    # `ready_for_work` and `workflow_changes` are consumed
+                    # engine-side (preflight/watchdog read the config directly)
+                    # and by W1's job-level `vars.LABEL_READY_FOR_WORK` fallback.
                     "label_ai_pr": config.labels.ai_pr,
                     "label_review_requested": config.labels.review_requested,
                     "label_review_pending": config.labels.review_pending,
                     "label_approved": config.labels.approved,
                     "label_needs_human": config.labels.needs_human,
-                    "label_workflow_changes": config.labels.workflow_changes,
                 },
             )
             return 0

@@ -9,6 +9,10 @@ permissions:
 
 env:
   GH_REPO: ${{ github.repository }}
+  # Ignore user-site Python packages: a prompt-injected agent could drop a
+  # shadowing module into ~/.local/lib/pythonX/site-packages, which takes
+  # precedence over the freshly reinstalled engine in every post-agent step.
+  PYTHONNOUSERSITE: "1"
 
 jobs:
   address-feedback:
@@ -238,10 +242,16 @@ jobs:
           # _control_plane directory and the installed rf-ci modules, so either
           # could have been tampered with during the agent run. Drop the live
           # directory and re-checkout from the server below: a checkout that
-          # happens AFTER the agent exited cannot be influenced by it (unlike a
-          # pre-agent snapshot, which the agent could also reach, or the live
-          # agent-writable _control_plane).
+          # happens AFTER the agent exited cannot be influenced by it through
+          # the workspace (unlike a pre-agent snapshot, which the agent could
+          # also reach, or the live agent-writable _control_plane).
+          # $HOME-scoped residue is scrubbed too: a global gitconfig
+          # (core.hooksPath) would otherwise execute inside the re-checkout's
+          # git operations, and user-site Python packages would shadow the
+          # freshly reinstalled engine (PYTHONNOUSERSITE=1 is set at job level).
           rm -rf _control_plane
+          rm -f "$HOME/.gitconfig"
+          rm -rf "$HOME/.config/git"
 
       - name: Re-checkout trusted control plane (default branch)
         if: >-
