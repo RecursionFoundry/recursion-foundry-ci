@@ -78,6 +78,37 @@ class FakeGitHubClient:
             raise GitHubAPIError(f"PR {repo}#{pr_number} not found", status_code=404)
         return self.prs[pr_number]
 
+    def list_open_issues(
+        self,
+        repo: str,
+        *,
+        label: str | None = None,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        self._maybe_fail("list_open_issues")
+        # Mirror the live client's semantics exactly: server-side checks
+        # (open state + label filter) run first and PR-shaped entries are NOT
+        # filtered here; `limit` truncates the fetch BEFORE the PR-shaped
+        # entries are dropped, so a PR can consume a pagination slot.
+        candidates: list[dict[str, Any]] = []
+        for num in sorted(self.issues.keys()):
+            issue = self.issues[num]
+            is_open = str(issue.get("state", "open")).lower() == "open" or issue.get(
+                "_list_as_open"
+            )
+            if not is_open:
+                continue
+            if label is not None:
+                lbls = [
+                    lbl["name"] if isinstance(lbl, dict) else lbl
+                    for lbl in (issue.get("labels") or [])
+                ]
+                if label not in lbls:
+                    continue
+            candidates.append(issue)
+        bounded = candidates[:limit] if limit is not None else candidates
+        return [issue for issue in bounded if "pull_request" not in issue]
+
     def list_open_pull_requests(
         self,
         repo: str,

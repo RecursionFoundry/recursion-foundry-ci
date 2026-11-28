@@ -5,15 +5,21 @@ from __future__ import annotations
 import contextlib
 import json
 import os
-import re
 import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any, Protocol, runtime_checkable
 
+# Shared hardened HTTP plumbing lives in `_http.py` (also consumed by the
+# Linear client); these re-exports keep the historical import paths working.
+from recursion_foundry_ci._http import (
+    DEFAULT_TIMEOUT_S,
+    _is_same_origin,
+    _SameOriginRedirectHandler,
+    parse_next_link,
+)
+
 DEFAULT_API_URL = "https://api.github.com"
-DEFAULT_TIMEOUT_S = 30
-_NEXT_LINK_RE = re.compile(r'<([^>]+)>;\s*rel="next"')
 
 
 class GitHubAPIError(RuntimeError):
@@ -38,6 +44,14 @@ class GitHubClient(Protocol):
     """Minimal GitHub API contract consumed by the state-machine modules."""
 
     def get_issue(self, repo: str, issue_number: int) -> dict[str, Any]: ...
+
+    def list_open_issues(
+        self,
+        repo: str,
+        *,
+        label: str | None = None,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]: ...
 
     def get_pull_request(self, repo: str, pr_number: int) -> dict[str, Any]: ...
 
@@ -87,59 +101,6 @@ class GitHubClient(Protocol):
     ) -> list[dict[str, Any]]: ...
 
     def graphql(self, query: str, variables: dict[str, Any] | None = None) -> dict[str, Any]: ...
-
-
-def parse_next_link(link_header: str | None) -> str | None:
-    """Extract the `rel="next"` URL from a GitHub HTTP `Link` header."""
-    if not link_header:
-        return None
-    match = _NEXT_LINK_RE.search(link_header)
-    return match.group(1) if match else None
-
-
-def _is_same_origin(url: str, api_url: str) -> bool:
-    """Return True when `url` shares scheme and netloc with `api_url`.
-
-    `Link: rel="next"` pagination URLs come from response bodies/headers and must
-    never redirect the bearer token to a foreign origin.
-    """
-    try:
-        got = urllib.parse.urlsplit(url)
-        expected = urllib.parse.urlsplit(api_url)
-    except ValueError:
-        return False
-    return (
-        got.scheme.lower() == expected.scheme.lower()
-        and got.netloc.lower() == expected.netloc.lower()
-    )
-
-
-class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Redirect handler that never forwards the Authorization header cross-origin.
-
-    urllib's default handler copies request headers (including `Authorization:
-    Bearer ...`) to every redirect target up to its hop limit; a hostile or
-    compromised upstream endpoint could otherwise harvest the token.
-    """
-
-    def redirect_request(
-        self,
-        req: urllib.request.Request,
-        fp: Any,
-        code: int,
-        msg: str,
-        headers: Any,
-        newurl: str,
-    ) -> urllib.request.Request | None:
-        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if new_req is not None:
-            origin = urllib.parse.urlsplit(req.full_url)
-            target = urllib.parse.urlsplit(newurl)
-            if (origin.netloc.lower() or "") != (target.netloc.lower() or ""):
-                with contextlib.suppress(KeyError):
-                    del new_req.headers["Authorization"]
-                    del new_req.headers["Authorization".lower()]
-        return new_req
 
 
 def _encode_path_segment(value: str) -> str:
@@ -332,6 +293,45 @@ class UrllibGitHubClient:
         if not isinstance(data, dict):
             raise GitHubAPIError(f"Unexpected issue response for {repo}#{issue_number}")
         return data
+
+    def list_open_issues(
+        self,
+        repo: str,
+        *,
+        label: str | None = None,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """List open issues, optionally filtered server-side by label.
+
+        The Issues API supports server-side label filtering AND honors
+        `max_items` during pagination, so intake listings are bounded by
+        `limit` instead of fetching every open issue in the repo. Entries
+        carrying a `pull_request` key are pull requests surfaced by the
+        Issues endpoint and are dropped: returning fewer candidates is the
+        fail-closed direction (a PR must never enter the issue intake path).
+        """
+        if label:
+            items = self._paginate_list(
+                f"repos/{repo}/issues",
+                params={"state": "open", "labels": label, "per_page": 100},
+                max_items=limit,
+            )
+        else:
+            items = self._paginate_list(
+                f"repos/{repo}/issues",
+                params={"state": "open", "per_page": 100},
+                max_items=limit,
+            )
+        filtered: list[dict[str, Any]] = []
+        for item in items:
+            if not isinstance(item, dict):
+                # A valid-JSON but malformed payload (scalars where objects are
+                # expected) must fail closed as an API error, not crash later
+                # with a bare TypeError.
+                raise GitHubAPIError(f"Unexpected non-object entry in issue list for {repo}")
+            if "pull_request" not in item:
+                filtered.append(item)
+        return filtered
 
     def get_pull_request(self, repo: str, pr_number: int) -> dict[str, Any]:
         data, _, _ = self._request("GET", f"repos/{repo}/pulls/{pr_number}")

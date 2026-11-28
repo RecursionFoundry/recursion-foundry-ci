@@ -455,6 +455,11 @@ def run_cli(
                     "label_review_pending": config.labels.review_pending,
                     "label_approved": config.labels.approved,
                     "label_needs_human": config.labels.needs_human,
+                    # Tracker wiring consumed by the Phase-3 Linear intake
+                    # workflows (no-op gates when backend is the default
+                    # "github").
+                    "tracker_backend": config.tracker.backend,
+                    "linear_team_key": config.linear.team_key,
                 },
             )
             return 0

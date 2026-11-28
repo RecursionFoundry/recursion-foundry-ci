@@ -151,3 +151,117 @@ def test_label_names_reject_commas() -> None:
         }
     )
     assert ok.labels.ai_pr == "auto-pr"
+
+
+def test_tracker_and_linear_defaults_when_omitted() -> None:
+    cfg = parse_config({"checks": {"required": ["Guardrails"]}})
+    assert cfg.tracker.backend == "github"
+    assert cfg.linear.team_key == ""
+    assert cfg.linear.api_url == "https://api.linear.app/graphql"
+    assert cfg.linear.worker_author_name == ""
+    assert cfg.linear.state_in_progress == ""
+    assert cfg.linear.state_in_review == ""
+    assert cfg.linear.state_needs_human == ""
+    assert cfg.linear.state_done == ""
+    assert cfg.linear.intake_allowed_state_types == ("backlog", "unstarted", "started")
+    raw = cfg.to_dict()
+    assert raw["tracker"] == {"backend": "github"}
+    assert raw["linear"]["intake_allowed_state_types"] == [
+        "backlog",
+        "unstarted",
+        "started",
+    ]
+
+
+def test_tracker_and_linear_sections_parse() -> None:
+    cfg = parse_config(
+        {
+            "checks": {"required": ["Guardrails"]},
+            "tracker": {"backend": "linear"},
+            "linear": {
+                "team_key": "REC",
+                "api_url": "https://linear.example/graphql",
+                "worker_author_name": "ci-worker",
+                "state_in_progress": "In Progress",
+                "state_in_review": "In Review",
+                "state_needs_human": "Needs Human",
+                "state_done": "Done",
+                "intake_allowed_state_types": ["started"],
+            },
+        }
+    )
+    assert cfg.tracker.backend == "linear"
+    assert cfg.linear.team_key == "REC"
+    assert cfg.linear.api_url == "https://linear.example/graphql"
+    assert cfg.linear.worker_author_name == "ci-worker"
+    assert cfg.linear.state_in_progress == "In Progress"
+    assert cfg.linear.state_in_review == "In Review"
+    assert cfg.linear.state_needs_human == "Needs Human"
+    assert cfg.linear.state_done == "Done"
+    assert cfg.linear.intake_allowed_state_types == ("started",)
+    assert cfg.to_dict()["linear"]["team_key"] == "REC"
+
+
+def test_tracker_backend_and_unknown_keys_rejected() -> None:
+    valid = {"checks": {"required": ["Guardrails"]}}
+    with pytest.raises(ConfigError, match="must be one of"):
+        parse_config({**valid, "tracker": {"backend": "jira"}})
+    with pytest.raises(ConfigError, match="Unknown key"):
+        parse_config({**valid, "tracker": {"backend": "github", "url": "x"}})
+    with pytest.raises(ConfigError, match="Unknown key"):
+        parse_config({**valid, "linear": {"team_key": "REC", "bogus": 1}})
+
+
+def test_linear_team_key_format_validation() -> None:
+    valid = {"checks": {"required": ["Guardrails"]}}
+    for bad in ("rec", "1REC", "REC 1", "rec-1", "REC!"):
+        with pytest.raises(ConfigError, match=r"\[linear\]\.team_key"):
+            parse_config({**valid, "linear": {"team_key": bad}})
+    for good in ("REC", "R2", "REC_2", "REC-42", "A"):
+        cfg = parse_config({**valid, "linear": {"team_key": good}})
+        assert cfg.linear.team_key == good
+
+
+def test_linear_api_url_requires_https() -> None:
+    # Linear credentials must never be sent over plaintext transport.
+    with pytest.raises(ConfigError, match="https://"):
+        parse_config(
+            {
+                "checks": {"required": ["Guardrails"]},
+                "linear": {"api_url": "http://linear.example/graphql"},
+            }
+        )
+
+
+def test_linear_team_key_required_when_backend_linear() -> None:
+    base = {"checks": {"required": ["Guardrails"]}, "tracker": {"backend": "linear"}}
+    with pytest.raises(ConfigError, match=r"\[linear\]\.team_key is required"):
+        parse_config(base)
+    with pytest.raises(ConfigError, match=r"\[linear\]\.team_key is required"):
+        parse_config({**base, "linear": {"team_key": ""}})
+
+
+def test_linear_only_and_tracker_only_configs_stay_backwards_compatible() -> None:
+    # [linear]-only (backend defaults to github) must parse without team_key.
+    cfg = parse_config(
+        {
+            "checks": {"required": ["Guardrails"]},
+            "linear": {"worker_author_name": "ci-worker"},
+        }
+    )
+    assert cfg.tracker.backend == "github"
+    assert cfg.linear.worker_author_name == "ci-worker"
+    # [tracker]-only with the default github backend must parse.
+    cfg = parse_config({"checks": {"required": ["Guardrails"]}, "tracker": {"backend": "github"}})
+    assert cfg.linear.team_key == ""
+
+
+def test_intake_allowed_state_types_validation() -> None:
+    valid = {"checks": {"required": ["Guardrails"]}}
+    with pytest.raises(ConfigError, match="must be a list of strings"):
+        parse_config({**valid, "linear": {"intake_allowed_state_types": "started"}})
+    with pytest.raises(ConfigError, match="must be a non-empty string"):
+        parse_config({**valid, "linear": {"intake_allowed_state_types": ["started", ""]}})
+    # An empty allowlist is legal and fail-closed: intake would match nothing.
+    cfg = parse_config({**valid, "linear": {"intake_allowed_state_types": []}})
+    assert cfg.linear.intake_allowed_state_types == ()

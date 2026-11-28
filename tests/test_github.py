@@ -45,6 +45,89 @@ def test_parse_next_link() -> None:
     assert parse_next_link(None) is None
 
 
+def test_list_open_issues_label_filter_drops_prs_and_limits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_urls: list[str] = []
+
+    def fake_urlopen(req: Any, timeout: int = 30) -> _FakeResponse:
+        seen_urls.append(req.full_url)
+        return _FakeResponse(
+            [
+                {"id": 1, "number": 7, "state": "open", "labels": [{"name": "Ready for work"}]},
+                # PR-shaped payload surfaced by the Issues endpoint: must be dropped.
+                {
+                    "id": 2,
+                    "number": 8,
+                    "state": "open",
+                    "labels": [{"name": "Ready for work"}],
+                    "pull_request": {"url": "https://api.github.com/x"},
+                },
+                {"id": 3, "number": 9, "state": "open", "labels": [{"name": "Ready for work"}]},
+            ]
+        )
+
+    client = UrllibGitHubClient(token="test-token")
+    monkeypatch.setattr(client, "_open", lambda req: fake_urlopen(req))
+
+    items = client.list_open_issues("org/repo", label="Ready for work", limit=2)
+    assert seen_urls == [
+        "https://api.github.com/repos/org/repo/issues?state=open&labels=Ready+for+work&per_page=100"
+    ]
+    # `limit` bounds pagination BEFORE filtering: the PR-shaped entry consumes
+    # a pagination slot and is then dropped, so fewer candidates than `limit`
+    # is the fail-closed direction (a PR never enters the issue intake path).
+    assert [item["number"] for item in items] == [7]
+
+    # Without a cap the same payload yields every true issue, PRs excluded.
+    items = client.list_open_issues("org/repo", label="Ready for work")
+    assert [item["number"] for item in items] == [7, 9]
+
+
+def test_list_open_issues_without_label_lists_all_open_issues(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_urlopen(req: Any, timeout: int = 30) -> _FakeResponse:
+        assert "labels=" not in req.full_url
+        return _FakeResponse(
+            [
+                {"id": 1, "number": 1, "state": "open", "labels": []},
+                {"id": 2, "number": 2, "state": "open", "labels": [], "pull_request": {}},
+            ]
+        )
+
+    client = UrllibGitHubClient(token="test-token")
+    monkeypatch.setattr(client, "_open", lambda req: fake_urlopen(req))
+    items = client.list_open_issues("org/repo")
+    assert [item["number"] for item in items] == [1]
+
+
+def test_list_open_issues_errors_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_urlopen(req: Any, timeout: int = 30) -> _FakeResponse:
+        raise urllib.error.HTTPError(
+            req.full_url, 503, "Service Unavailable", {}, io.BytesIO(b"down")
+        )
+
+    client = UrllibGitHubClient(token="test-token")
+    monkeypatch.setattr(client, "_open", lambda req: fake_urlopen(req))
+    with pytest.raises(GitHubAPIError, match="HTTP 503"):
+        client.list_open_issues("org/repo", label="Ready for work")
+
+
+def test_list_open_issues_rejects_non_object_entries_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A hostile/buggy API returning JSON scalars where objects are expected
+    # must surface as GitHubAPIError, not a bare TypeError later.
+    def fake_urlopen(req: Any, timeout: int = 30) -> _FakeResponse:
+        return _FakeResponse([None, 5, "str"])
+
+    client = UrllibGitHubClient(token="test-token")
+    monkeypatch.setattr(client, "_open", lambda req: fake_urlopen(req))
+    with pytest.raises(GitHubAPIError, match="non-object entry"):
+        client.list_open_issues("org/repo", label="Ready for work")
+
+
 def test_automatic_pagination_across_reviews_and_enveloped_check_runs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
