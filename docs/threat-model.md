@@ -144,10 +144,14 @@ Any secret injected into the agent process environment (for example, `LITELLM_AP
    On self-hosted ARC runners with egress allowlisting, configure an authenticating reverse proxy or gateway that injects upstream provider headers based on pod identity / NetworkPolicy-restricted source, removing raw provider keys from the runner pod environment altogether.
 3. **Minimal token lifetime & scope separation:**
    Mint short-lived GitHub App installation tokens inside the workflow step that needs them and revoke or drop them from the environment before running untrusted build/test commands whenever feasible. Never export `WORKER_APP_PRIVATE_KEY` or `REVIEWER_APP_PRIVATE_KEY` into the agent's shell environment — only the derived installation token (scoped to least-privilege repo permissions) should exist during git/API operations.
+   The same principle applies to HITL credentials: the `run-agent` composite action resolves the **effective** HITL backend (`RF_CI_HITL_BACKEND` override or `.agentic-ci.toml`) and unsets every HITL credential the active backend does not use (`SLACK_BOT_TOKEN`/`SLACK_CHANNEL_ID`, `TELEGRAM_BOT_TOKEN`/`TELEGRAM_CHAT_ID`, `HITL_WEBHOOK_URL`) from the agent's environment, so a repo that only uses Slack for watchdog notifications never hands chat:write + channels:history to an agent run.
+4. **L3/L4 and L7 egress controls:**
 4. **L3/L4 and L7 egress controls:**
    Block RFC1918 private networks and cloud metadata (`169.254.0.0/16`) at the CNI layer (`deploy/arc/networkpolicy-runners.yaml`). For higher-sensitivity repositories, place an L7 egress proxy (e.g., Squid / Envoy / Cilium L7 policy) in front of public internet access to restrict outbound domains to `api.github.com`, `github.com`, and required package registries, blocking arbitrary webhook exfiltration endpoints.
 5. **Human-in-the-loop merge boundary:**
    `recursion-foundry-ci` stops at `ai-approved` by default. Keeping a human (or separate release policy) in control of merging to `main` ensures prompt injection cannot silently ship unreviewed code to production.
+6. **HITL sender authorization (recommended configuration):**
+   The interactive `ask()` backends match replies from anyone who can see the channel/chat by default: the confirmation code printed in the question is *not* authentication (any channel member can read and copy it), it only disambiguates concurrent jobs. To close the "spoofed human approval" risk, configure sender allowlists — `[hitl].slack_allowed_user_ids` (Slack member IDs) and/or `[hitl].telegram_allowed_user_ids` (Telegram user IDs) — especially for shared channels; `SlackBackend.ask()` prints a stderr warning when its allowlist is empty.
 
 ### Same-UID Runner Boundary (Honest Limitation)
 

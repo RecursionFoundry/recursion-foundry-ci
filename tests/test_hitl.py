@@ -6,11 +6,13 @@ import io
 import sys
 import urllib.error
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
 from recursion_foundry_ci.config import Config
 from recursion_foundry_ci.hitl import (
+    SLACK_MAX_PAGES,
     GitHubCommentBackend,
     HitlContext,
     HitlError,
@@ -19,6 +21,7 @@ from recursion_foundry_ci.hitl import (
     TelegramBackend,
     WebhookBackend,
     create_hitl_backend,
+    generate_confirmation_code,
     match_slack_reply,
     match_telegram_reply,
 )
@@ -354,10 +357,19 @@ def test_slack_match_reply_variants() -> None:
         )
         == "Ship it"
     )
-    # Top-level channel message with code prefix (space, colon, newline separators)
+    # Top-level channel message with code prefix (space, colon, newline separators,
+    # with or without a trailing space after punctuation)
     assert (
         match_slack_reply(
             {"ts": "1700000000.000300", "user": "U1", "text": "abcd: Use option B"},
+            question_ts=question_ts,
+            code="ABCD",
+        )
+        == "Use option B"
+    )
+    assert (
+        match_slack_reply(
+            {"ts": "1700000000.000300", "user": "U1", "text": "ABCD:Use option B"},
             question_ts=question_ts,
             code="ABCD",
         )
@@ -370,6 +382,23 @@ def test_slack_match_reply_variants() -> None:
             code="ABCD",
         )
         == "Use option B"
+    )
+    assert (
+        match_slack_reply(
+            {"ts": "1700000000.000300", "user": "U1", "text": "ABCD, Use option B"},
+            question_ts=question_ts,
+            code="ABCD",
+        )
+        == "Use option B"
+    )
+    # A longer token that merely starts with the code does not match.
+    assert (
+        match_slack_reply(
+            {"ts": "1700000000.000300", "user": "U1", "text": "ABCD123 Use option B"},
+            question_ts=question_ts,
+            code="ABCD",
+        )
+        is None
     )
     # The root question message itself never matches
     assert (
@@ -406,6 +435,38 @@ def test_slack_match_reply_variants() -> None:
             code="ABCD",
         )
         is None
+    )
+    # Deleted-message placeholder ("tombstone") never matches, even in-thread
+    assert (
+        match_slack_reply(
+            {
+                "ts": "1700000000.000550",
+                "thread_ts": question_ts,
+                "user": "U1",
+                "subtype": "tombstone",
+                "text": "This message was deleted.",
+            },
+            question_ts=question_ts,
+            code="ABCD",
+        )
+        is None
+    )
+    # Edited messages surface from conversations.* as the NORMAL message object
+    # (updated text, original user/ts, plus `edited` metadata) — they match with
+    # no special casing, so a human who fixes a typo after answering is not lost.
+    assert (
+        match_slack_reply(
+            {
+                "ts": "1700000000.000200",
+                "thread_ts": question_ts,
+                "user": "U1",
+                "text": "Go ahead (fixed typo)",
+                "edited": {"user": "U1", "ts": "1700000000.000250"},
+            },
+            question_ts=question_ts,
+            code="ABCD",
+        )
+        == "Go ahead (fixed typo)"
     )
     # Allowed-user filtering: intruder rejected, allowlisted user accepted
     intruder_msg = {
@@ -737,6 +798,154 @@ def test_slack_fatal_http_codes_do_not_mask_until_timeout() -> None:
     # Only one conversations.replies poll attempt, then the fatal error — not a
     # retry loop. (poll_count also counts the question postMessage.)
     assert polls[0] == 2
+
+
+def test_slack_poll_paginates_history_when_has_more() -> None:
+    """A busy channel can push an early code-prefixed reply off the newest
+    history page; cursor-following must reach the older page and match it."""
+    question_ts = "1700000000.000100"
+    history_pages = [
+        # Page 1: newest-first, matching reply already scrolled off...
+        {
+            "ok": True,
+            "has_more": True,
+            "response_metadata": {"next_cursor": "cursor-1"},
+            "messages": [
+                {"ts": "1700000000.001000", "user": "U2", "text": "unrelated newer chatter"}
+            ],
+        },
+        # Page 2: older messages — the code reply survived here.
+        {
+            "ok": True,
+            "has_more": False,
+            "response_metadata": {"next_cursor": ""},
+            "messages": [
+                {"ts": "1700000000.000150", "user": "U1", "text": "XK7M Ship it"},
+            ],
+        },
+    ]
+    history_calls: list[dict[str, Any]] = []
+
+    def fake_http(
+        url: str,
+        *,
+        payload: dict[str, Any] | None = None,
+        timeout_s: int = 30,
+        headers: dict[str, str] | None = None,
+    ) -> Any:
+        if "/chat.postMessage" in url:
+            return {"ok": True, "ts": question_ts}
+        if "/conversations.replies" in url:
+            return {"ok": True, "messages": []}
+        if "/conversations.history" in url:
+            params = {k: v[0] for k, v in parse_qs(urlsplit(url).query).items()}
+            history_calls.append(params)
+            return history_pages[len(history_calls) - 1]
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    slack = SlackBackend(
+        bot_token="fake-slack-token",
+        channel_id="C123",
+        http_call=fake_http,
+        sleep=lambda s: None,
+        code_generator=lambda: "XK7M",
+    )
+    assert slack.ask("Ship it?", timeout_s=120) == "Ship it"
+    assert len(history_calls) == 2
+    assert "cursor" not in history_calls[0]
+    assert history_calls[1]["cursor"] == "cursor-1"
+    assert history_calls[0]["limit"] == "200"
+    assert history_calls[0]["oldest"] == question_ts
+
+
+def test_slack_pagination_bounded_poll_cycle_api_traffic() -> None:
+    """A message flood must not turn one poll cycle into unbounded API traffic:
+    pagination stops after SLACK_MAX_PAGES even if has_more stays true."""
+    question_ts = "1700000000.000100"
+    replies_calls = [0]
+    history_calls = [0]
+
+    def fake_http(
+        url: str,
+        *,
+        payload: dict[str, Any] | None = None,
+        timeout_s: int = 30,
+        headers: dict[str, str] | None = None,
+    ) -> Any:
+        if "/chat.postMessage" in url:
+            return {"ok": True, "ts": question_ts}
+        if "/conversations.replies" in url:
+            replies_calls[0] += 1
+            return {"ok": True, "messages": []}
+        if "/conversations.history" in url:
+            history_calls[0] += 1
+            return {
+                "ok": True,
+                "has_more": True,
+                "response_metadata": {"next_cursor": "cursor-forever"},
+                "messages": [{"ts": "1700000000.000900", "user": "U9", "text": "flood"}],
+            }
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    now = [1000.0]
+    slack = SlackBackend(
+        bot_token="fake-slack-token",
+        channel_id="C123",
+        http_call=fake_http,
+        clock=lambda: now[0],
+        sleep=lambda s: now.__setitem__(0, now[0] + s),
+        code_generator=lambda: "XK7M",
+        poll_interval_s=1,
+    )
+    with pytest.raises(HitlError, match="Timed out"):
+        slack.ask("Question?", timeout_s=1)
+    assert history_calls[0] == SLACK_MAX_PAGES, (
+        "Flooded history must be capped at SLACK_MAX_PAGES per poll cycle"
+    )
+
+
+def test_generate_confirmation_code_always_contains_a_digit() -> None:
+    codes = {generate_confirmation_code() for _ in range(500)}
+    assert all(any(char.isdigit() for char in code) for code in codes), (
+        "Word-like codes (PASS, TEST, ASAP) must be impossible: digits required"
+    )
+    assert all(len(code) == 4 for code in codes)
+    assert all(set(code) <= set("ABCDEFGHJKMNPQRSTUVWXYZ23456789") for code in codes)
+
+
+def test_slack_ask_warns_on_stderr_when_allowlist_empty(capsys: pytest.CaptureFixture) -> None:
+    question_ts = "1700000000.000100"
+    replies = [
+        {"ts": question_ts, "text": "root"},
+        {
+            "ts": "1700000000.000200",
+            "thread_ts": question_ts,
+            "user": "U1",
+            "text": "reply",
+        },
+    ]
+    fake_http = _slack_http_factory(replies=replies, post_ts=question_ts)
+    slack = SlackBackend(
+        bot_token="fake-slack-token",
+        channel_id="C123",
+        http_call=fake_http,
+        sleep=lambda s: None,
+    )
+    assert slack.ask("Question?", timeout_s=30) == "reply"
+    stderr = capsys.readouterr().err
+    assert "slack_allowed_user_ids" in stderr
+    assert "ANY channel member" in stderr
+
+    # No warning when the allowlist is configured (the reply sender U1 is allowlisted).
+    slack_hardened = SlackBackend(
+        bot_token="fake-slack-token",
+        channel_id="C123",
+        allowed_user_ids=["U1"],
+        http_call=fake_http,
+        sleep=lambda s: None,
+    )
+    assert slack_hardened.ask("Question?", timeout_s=30) == "reply"
+    assert capsys.readouterr().err == ""
 
 
 def test_slack_timeout_posts_threaded_escalation_notice() -> None:

@@ -16,6 +16,8 @@ import contextlib
 import json
 import os
 import random
+import re
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -36,6 +38,11 @@ TELEGRAM_MESSAGE_MAX_CHARS = 4096
 SLACK_MESSAGE_MAX_CHARS = 4000
 SLACK_POLL_INTERVAL_S = 15
 SLACK_RETRY_SLEEP_S = 15
+SLACK_PAGE_LIMIT = 200
+# Upper bound on conversations.* pagination per poll cycle: Slack pages ~100-200
+# messages per response; a flooded channel must not turn one poll into
+# unbounded API traffic (each page is still bounded by `oldest=question_ts`).
+SLACK_MAX_PAGES = 5
 # HTTP statuses that are permanent failures for polling (auth/permission) and
 # must surface immediately instead of being retried until the question timeout.
 _FATAL_HTTP_CODES = {401, 403, 404}
@@ -52,9 +59,15 @@ SLACK_FATAL_ERRORS = frozenset(
         "account_inactive",
         "missing_scope",
         "not_allowed_token_type",
+        "team_access_not_granted",
+        "org_login_required",
+        "access_denied",
+        "ekm_access_denied",
+        "enterprise_is_restricted",
         "channel_not_found",
         "not_in_channel",
         "is_archived",
+        "method_not_supported_for_channel_type",
     }
 )
 # Any `ok: false` error code NOT in SLACK_FATAL_ERRORS (e.g. `ratelimited`,
@@ -221,29 +234,34 @@ class GitHubCommentBackend:
 
 
 def generate_confirmation_code(length: int = 4) -> str:
-    """Generate an unambiguous uppercase confirmation code (no I, L, O, U, 0, 1)."""
+    """Generate an unambiguous uppercase confirmation code (no I, L, O, U, 0, 1).
+
+    At least one character is always a digit so a generated code can never
+    coincide with a natural-language word or acronym (PASS, TEST, ASAP) that
+    coincidental channel chatter might start with.
+    """
     rng = random.SystemRandom()
-    return "".join(rng.choice(TELEGRAM_CODE_ALPHABET) for _ in range(length))
+    while True:
+        code = "".join(rng.choice(TELEGRAM_CODE_ALPHABET) for _ in range(length))
+        if any(char.isdigit() for char in code):
+            return code
 
 
 def _extract_code_prefixed_reply(text: str, code: str) -> str | None:
     """Return the reply text if `text` starts with `<CODE> <reply>`, else None.
 
-    Matches `<CODE> <reply>` (case-insensitive, light punctuation after the code)
-    and the newline/tab-separated variant (`<CODE>\\n<reply>`).
+    Accepts whitespace (space/newline/tab) and light punctuation (`.,:;!?`)
+    separators between the code and the reply, with or without a trailing
+    space — `ABCD reply`, `ABCD: reply`, `ABCD:reply`, and `ABCD\\nreply` all
+    match. A longer token that merely starts with the code (`ABCD12 ...`)
+    does not.
     """
-    normalized_code = code.upper()
-    head, separator, rest = text.partition(" ")
-    if separator and rest.strip() and head.upper().rstrip(".,:;!") == normalized_code:
-        return rest.strip()
-    first_line, _, remainder = text.partition("\n")
-    if remainder.strip() and first_line.strip().upper().rstrip(".,:;!") == normalized_code:
-        return remainder.strip()
-    # Tab separator (`<CODE>\t<reply>`).
-    first_tab, _, remainder = text.partition("\t")
-    if remainder.strip() and first_tab.strip().upper().rstrip(".,:;!") == normalized_code:
-        return remainder.strip()
-    return None
+    pattern = re.compile(
+        rf"^{re.escape(code)}(?:\s*[.,:;!?]*\s+|[.,:;!?]+)(\S.*)$",
+        re.IGNORECASE | re.DOTALL,
+    )
+    match = pattern.match(text.strip())
+    return match.group(1).strip() if match else None
 
 
 def match_telegram_reply(
@@ -503,8 +521,11 @@ def match_slack_reply(
     - a top-level channel message starting with `<CODE> <reply>` (case-insensitive,
       light punctuation separator).
 
-    The root question message (`ts == question_ts`), bot messages, and edit/deleted
-    tombstones never match; human `thread_broadcast` replies are accepted.
+    The root question message (`ts == question_ts`), bot messages, deleted-message
+    tombstones, and edit-tombstone wrappers never match; human `thread_broadcast`
+    replies are accepted. Edited messages are NOT tombstoned by the Web API —
+    `conversations.*` returns the normal message object with updated `text` and
+    an `edited` metadata field — so edited replies match with no special casing.
 
     When `allowed_user_ids` is non-empty, only messages from those Slack user IDs
     are accepted (channel membership alone is not authentication).
@@ -518,9 +539,11 @@ def match_slack_reply(
             return None
     if message.get("bot_id") or message.get("subtype") == "bot_message":
         return None
-    # Edit/deleted tombstones wrap the payload under "message" and lack a usable
-    # "user"/"text" at the top level — skip them rather than mis-parse.
-    if message.get("subtype") in {"message_changed", "message_deleted"}:
+    # Deleted messages surface as "tombstone" placeholders ("This message was
+    # deleted."); edit/delete wrapper shapes ("message_changed"/"message_deleted")
+    # are Events-API constructs the Web API does not return, but skipping them
+    # defensively costs nothing.
+    if message.get("subtype") in {"tombstone", "message_changed", "message_deleted"}:
         return None
     text = str(message.get("text") or "").strip()
     if not text:
@@ -605,6 +628,36 @@ class SlackBackend:
             raise _SlackTransientError(f"Slack {method} error: {error}")
         return result
 
+    def _paginate_conversations(self, method: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        """Collect all pages of a `conversations.*` method, following cursors.
+
+        Slack returns ~100-200 messages per page; without cursor-following, a
+        busy channel pushes early code-prefixed replies off the newest page
+        permanently (they would only reappear via `oldest`-bounded pages we
+        never fetch). Page count is bounded to keep one poll cycle cheap even
+        under a message flood; every page still respects the caller's
+        `oldest=question_ts` bound.
+        """
+        messages: list[dict[str, Any]] = []
+        cursor = ""
+        for _page in range(SLACK_MAX_PAGES):
+            page_params = dict(params)
+            page_params["limit"] = SLACK_PAGE_LIMIT
+            if cursor:
+                page_params["cursor"] = cursor
+            result = self._api(method, params=page_params)
+            page = result.get("messages")
+            if isinstance(page, list):
+                messages.extend(msg for msg in page if isinstance(msg, dict))
+            metadata = result.get("response_metadata")
+            next_cursor = (
+                str(metadata.get("next_cursor") or "") if isinstance(metadata, dict) else ""
+            )
+            if not result.get("has_more") or not next_cursor:
+                break
+            cursor = next_cursor
+        return messages
+
     def _poll_messages(self, channel_id: str, question_ts: str) -> list[dict[str, Any]]:
         """Fetch thread replies + channel history for one poll cycle.
 
@@ -613,21 +666,16 @@ class SlackBackend:
         so it is reversed before scanning. Thread replies are checked before
         channel-code replies.
         """
-        replies_result = self._api(
+        replies = self._paginate_conversations(
             "conversations.replies",
             params={"channel": channel_id, "ts": question_ts, "oldest": question_ts},
         )
-        history_result = self._api(
+        history = self._paginate_conversations(
             "conversations.history",
             params={"channel": channel_id, "oldest": question_ts},
         )
-        replies = replies_result.get("messages")
-        history = history_result.get("messages")
-        messages: list[dict[str, Any]] = []
-        if isinstance(replies, list):
-            messages.extend(msg for msg in replies if isinstance(msg, dict))
-        if isinstance(history, list):
-            messages.extend(msg for msg in reversed(history) if isinstance(msg, dict))
+        messages: list[dict[str, Any]] = list(replies)
+        messages.extend(reversed(history))
         return messages
 
     def _send_message(self, text: str, *, thread_ts: str | None = None) -> str:
@@ -669,6 +717,19 @@ class SlackBackend:
         context: HitlContext | None = None,
     ) -> str:
         _, channel_id = self._credentials()
+        if not self._allowed_user_ids:
+            # Fail-open notice (matches the threat model's "spoofed human
+            # approvals" risk for HITL credentials): with no allowlist, any
+            # channel member can answer. The confirmation code is not
+            # authentication — it is printed in the question itself, so it only
+            # disambiguates concurrent jobs. stderr keeps `validate-config`
+            # JSON output (parsed by CI) clean.
+            print(
+                "WARNING: [hitl].slack_allowed_user_ids is empty; ANY channel member "
+                "can answer hitl-ask questions. Set it in .agentic-ci.toml to restrict "
+                "responders to specific Slack member IDs.",
+                file=sys.stderr,
+            )
         code = self._code_generator()
         ctx_text = context.format_lines() if context else ""
         text = (
@@ -709,17 +770,17 @@ class SlackBackend:
                         f"Slack conversations polling failed permanently (HTTP {exc.code}); "
                         "check SLACK_BOT_TOKEN / SLACK_CHANNEL_ID."
                     ) from exc
-                self._sleep(self._retry_sleep_s)
+                self._sleep(min(self._retry_sleep_s, max(1.0, remaining)))
                 continue
             except _SlackAPIFatalError:
                 raise
             except _SlackTransientError:
                 # Retryable Slack API errors (ratelimited, internal_error, ...).
-                self._sleep(self._retry_sleep_s)
+                self._sleep(min(self._retry_sleep_s, max(1.0, remaining)))
                 continue
             except Exception:
                 # Network hiccups etc. — retry until the deadline.
-                self._sleep(self._retry_sleep_s)
+                self._sleep(min(self._retry_sleep_s, max(1.0, remaining)))
                 continue
 
             for msg in messages:

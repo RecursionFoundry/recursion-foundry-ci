@@ -397,6 +397,28 @@ runs:
         unset GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH GITHUB_STEP_SUMMARY GITHUB_STATE \
           || true
 
+        # Resolve the effective HITL backend (step override > .agentic-ci.toml)
+        # and strip every HITL credential the agent does not need: a repo that
+        # only uses Slack for watchdog notifications must not hand chat:write +
+        # channels:history to every agent run (and vice versa for Telegram or
+        # webhook URLs). The standalone hitl-notify steps keep their own env.
+        EFFECTIVE_BACKEND="${RF_CI_HITL_BACKEND}"
+        if [ -z "$EFFECTIVE_BACKEND" ] && [ -n "$RF_CI_CONFIG" ]; then
+          EFFECTIVE_BACKEND="$(python3 -c 'import sys, tomllib; cfg = tomllib.load(open(sys.argv[1], "rb")); print(cfg.get("hitl", {}).get("backend", "github_comment"))' "$RF_CI_CONFIG")"
+        fi
+        case "$EFFECTIVE_BACKEND" in
+          slack)
+            unset TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID HITL_WEBHOOK_URL || true ;;
+          telegram)
+            unset SLACK_BOT_TOKEN SLACK_CHANNEL_ID HITL_WEBHOOK_URL || true ;;
+          webhook)
+            unset SLACK_BOT_TOKEN SLACK_CHANNEL_ID TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID || true ;;
+          *)
+            # github_comment / noop / unknown: no HITL credentials at all.
+            unset SLACK_BOT_TOKEN SLACK_CHANNEL_ID TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID \
+              HITL_WEBHOOK_URL || true ;;
+        esac
+
         if ! [[ "$RF_CI_TIMEOUT_MINUTES" =~ ^[0-9]+$ ]] || [ "$RF_CI_TIMEOUT_MINUTES" -lt 1 ]; then
           echo "::error::timeout-minutes must be a positive integer, got: $RF_CI_TIMEOUT_MINUTES" >&2
           exit 1

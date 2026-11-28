@@ -132,7 +132,9 @@ Copy `.agentic-ci.example.toml` to `.agentic-ci.toml` at your repository root an
 | `[agent]` | `timeout_minutes` | `120` | Agent execution timeout budget |
 | `[hitl]` | `backend` | `"github_comment"` | One of `github_comment`, `slack`, `telegram`, `webhook`, `noop` |
 | `[hitl]` | `question_timeout_seconds` | `5400` | Blocking reply timeout for `hitl-ask` (supported by `slack`, `telegram`) |
-| `[hitl]` | `slack_allowed_user_ids` | `[]` | Optional Slack sender allowlist (member IDs like `U012AB3CD`) enforced by the `slack` backend |
+| `[hitl]` | `slack_allowed_user_ids` | `[]` | Optional Slack sender allowlist (member IDs like `U012AB3CD`) enforced by the `slack` backend. When empty, `ask()` prints a stderr warning and any channel member can answer — set it for shared channels |
+
+> **Slack polling scale limit:** each pending `slack` `ask()` makes 2 API calls (`conversations.replies` + `conversations.history`) per 15 s poll cycle under one bot token. Slack's tier-3 rate limits therefore support roughly 10–20 concurrent pending asks per token before 429 backoff (honored via `Retry-After`) kicks in; prefer the `telegram` backend or split channels/tokens for larger fan-out.
 
 > **Note on custom `[labels]`:** If you rename any state label in `[labels]`, keep the static `if:` trigger expressions and label mutations in `.github/workflows/*.yml` (or matching repository variables such as `vars.LABEL_*`) synchronized with `.agentic-ci.toml`.
 

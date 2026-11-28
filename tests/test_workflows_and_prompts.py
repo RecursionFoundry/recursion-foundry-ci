@@ -413,6 +413,14 @@ def test_slack_hitl_credentials_wired_in_composite_action_and_workflows() -> Non
     assert "secrets.SLACK_BOT_TOKEN" not in action_text, (
         "Composite actions must receive secrets via inputs from callers"
     )
+    # Defense-in-depth: the agent step must strip HITL credentials the effective
+    # backend does not use, so a Slack-for-watchdog-only repo never hands
+    # chat:write + channels:history to every agent run (and vice versa).
+    assert "EFFECTIVE_BACKEND" in action_text
+    assert "unset SLACK_BOT_TOKEN SLACK_CHANNEL_ID" in action_text
+    assert "unset SLACK_BOT_TOKEN SLACK_CHANNEL_ID TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID" in (
+        action_text
+    )
 
     for wf_path in sorted(WORKFLOWS_DIR.glob("*.yml")):
         text = wf_path.read_text(encoding="utf-8")
