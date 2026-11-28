@@ -25,6 +25,8 @@ from recursion_foundry_ci.protected_paths import (
     scan_pr_protected_paths,
 )
 from recursion_foundry_ci.recovery import (
+    decide_ci_remediation_budget,
+    decide_ci_remediation_post_run,
     decide_no_verdict_recovery,
     decide_noop_round_recovery,
     decide_pr_body,
@@ -234,6 +236,49 @@ def _build_parser() -> argparse.ArgumentParser:
         "--reviewer",
         required=True,
         help="GitHub login of the reviewer who triggered W3.",
+    )
+
+    # 9b. decide-ci-gate
+    p_gate = sub.add_parser(
+        "decide-ci-gate",
+        help="Compute W5 CI gate eligibility, label flags, and stale-approval state.",
+    )
+    p_gate.add_argument("--repo", default=None, help="Repository owner/name.")
+    p_gate.add_argument("--pr", type=int, required=True, help="Pull request number.")
+    p_gate.add_argument("--run-sha", default="", help="Head SHA of the completed CI workflow_run.")
+    p_gate.add_argument(
+        "--preflight-proceed",
+        required=True,
+        help="Preflight proceed flag ('true' or 'false').",
+    )
+    p_gate.add_argument("--preflight-reason", default="", help="Preflight reason string.")
+    p_gate.add_argument("--preflight-head-sha", required=True, help="Live head SHA from preflight.")
+    p_gate.add_argument(
+        "--preflight-labels",
+        required=True,
+        help="JSON array of live PR label names from preflight.",
+    )
+
+    # 9c. decide-ci-budget
+    p_budget = sub.add_parser(
+        "decide-ci-budget",
+        help="Decide W5 pre-fix CI remediation budget (run_fix vs escalate).",
+    )
+    p_budget.add_argument("--repo", default=None, help="Repository owner/name.")
+    p_budget.add_argument("--pr", type=int, required=True, help="Pull request number.")
+
+    # 9d. decide-ci-post-run
+    p_post = sub.add_parser(
+        "decide-ci-post-run",
+        help="Decide W5 post-fix escalation (worker failed or pushed no commits).",
+    )
+    p_post.add_argument("--repo", default=None, help="Repository owner/name.")
+    p_post.add_argument("--pr", type=int, required=True, help="Pull request number.")
+    p_post.add_argument("--before-sha", required=True, help="Head SHA captured before worker ran.")
+    p_post.add_argument(
+        "--worker-outcome",
+        required=True,
+        help="Worker step outcome ('success', 'failure', 'cancelled', etc.).",
     )
 
     # 10. watchdog-scan
@@ -561,6 +606,78 @@ def run_cli(
                 live_head_sha=live_head_sha,
                 live_labels=live_labels,
                 checks_evaluation=checks_eval,
+                config=config,
+            )
+            _emit_json(decision.to_dict(), stdout=out, github_output=args.github_output)
+            return 0
+
+        if args.command == "decide-ci-gate":
+            repo = _resolve_repo(args.repo)
+            raw_labels = json.loads(args.preflight_labels)
+            if not isinstance(raw_labels, list):
+                raise ValueError("--preflight-labels must be a JSON list of label names")
+            label_set = {str(lbl) for lbl in raw_labels}
+            run_sha = args.run_sha.strip()
+            preflight_head_sha = args.preflight_head_sha.strip()
+            stale_run = bool(run_sha) and run_sha != preflight_head_sha
+
+            has_approved = config.labels.approved in label_set
+            has_pending = config.labels.review_pending in label_set
+            has_requested = config.labels.review_requested in label_set
+
+            approved_stale = False
+            if has_approved:
+                gh = get_client()
+                pr_obj = gh.get_pull_request(repo, args.pr)
+                live_head_sha = str(
+                    pr_obj.get("headRefOid") or (pr_obj.get("head") or {}).get("sha") or ""
+                )
+                reviews = gh.list_pr_reviews(repo, args.pr)
+                commit_obj = gh.get_commit(repo, live_head_sha)
+                head_committed_at = extract_commit_timestamp(commit_obj)
+                approved_stale = is_approved_label_stale(
+                    reviews, config.bots.reviewer_login, head_committed_at, live_head_sha
+                )
+
+            preflight_proceed = args.preflight_proceed.strip().lower() == "true"
+            process_ci = not stale_run and (
+                preflight_proceed
+                or (
+                    args.preflight_reason == f"blocked_label:{config.labels.approved}"
+                    and approved_stale
+                )
+            )
+
+            payload = {
+                "stale_run": stale_run,
+                "has_approved": has_approved,
+                "approved_stale": approved_stale,
+                "has_pending": has_pending,
+                "has_requested": has_requested,
+                "process_ci": process_ci,
+            }
+            _emit_json(payload, stdout=out, github_output=args.github_output)
+            return 0
+
+        if args.command == "decide-ci-budget":
+            repo = _resolve_repo(args.repo)
+            comments = get_client().list_issue_comments(repo, args.pr)
+            decision = decide_ci_remediation_budget(comments, config.limits.ci_fix_retries)
+            _emit_json(decision.to_dict(), stdout=out, github_output=args.github_output)
+            return 0
+
+        if args.command == "decide-ci-post-run":
+            repo = _resolve_repo(args.repo)
+            gh = get_client()
+            pr_obj = gh.get_pull_request(repo, args.pr)
+            after_sha = str(pr_obj.get("headRefOid") or (pr_obj.get("head") or {}).get("sha") or "")
+            comments = gh.list_issue_comments(repo, args.pr)
+            decision = decide_ci_remediation_post_run(
+                worker_outcome=args.worker_outcome,
+                before_sha=args.before_sha,
+                after_sha=after_sha,
+                live_labels=extract_label_names(pr_obj),
+                comments=comments,
                 config=config,
             )
             _emit_json(decision.to_dict(), stdout=out, github_output=args.github_output)

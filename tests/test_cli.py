@@ -367,3 +367,152 @@ def test_watchdog_scan_does_not_double_post_with_github_comment_backend(
     # the scan's contextlib.suppress, so assert on the call record, not the raise).
     assert len(fake_client.posted_comments) == 1
     assert calls == []
+
+
+def test_cli_w5_ci_gate_budget_and_post_run_subcommands(
+    fake_client: FakeGitHubClient,
+    tmp_path: Path,
+) -> None:
+    fake_client.prs[12] = {
+        "number": 12,
+        "state": "OPEN",
+        "labels": [{"name": "ai-pr"}, {"name": "ai-approved"}],
+        "head": {"ref": "agent/issue-12", "sha": "sha-new", "repo": {"full_name": "org/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+    }
+    fake_client.reviews[12] = [
+        {
+            "id": 1,
+            "user": {"login": "rf-ci-reviewer[bot]"},
+            "state": "APPROVED",
+            "commit_id": "sha-old",
+            "submitted_at": "2026-10-01T01:00:00Z",
+        }
+    ]
+    fake_client.commits["sha-new"] = {"commit": {"committer": {"date": "2026-10-01T02:00:00Z"}}}
+    fake_client.comments[12] = []
+
+    # decide-ci-gate: stale ai-approved overrides blocked_label:ai-approved -> process_ci=True
+    gate_out = tmp_path / "gate_out.txt"
+    code, out, err = _invoke(
+        [
+            "--config",
+            DOGFOOD_CFG,
+            "--github-output",
+            str(gate_out),
+            "decide-ci-gate",
+            "--repo",
+            "org/repo",
+            "--pr",
+            "12",
+            "--run-sha",
+            "sha-new",
+            "--preflight-proceed",
+            "false",
+            "--preflight-reason",
+            "blocked_label:ai-approved",
+            "--preflight-head-sha",
+            "sha-new",
+            "--preflight-labels",
+            '["ai-pr", "ai-approved"]',
+        ],
+        client=fake_client,
+    )
+    assert code == 0, err
+    gate_data = json.loads(out)
+    assert gate_data["stale_run"] is False
+    assert gate_data["has_approved"] is True
+    assert gate_data["approved_stale"] is True
+    assert gate_data["process_ci"] is True
+    assert "process_ci=true" in gate_out.read_text(encoding="utf-8")
+
+    # decide-ci-gate: mismatched run_sha marks stale_run and blocks processing
+    code, out, err = _invoke(
+        [
+            "--config",
+            DOGFOOD_CFG,
+            "decide-ci-gate",
+            "--repo",
+            "org/repo",
+            "--pr",
+            "12",
+            "--run-sha",
+            "sha-old",
+            "--preflight-proceed",
+            "true",
+            "--preflight-reason",
+            "ok",
+            "--preflight-head-sha",
+            "sha-new",
+            "--preflight-labels",
+            '["ai-pr"]',
+        ],
+        client=fake_client,
+    )
+    assert code == 0, err
+    assert json.loads(out)["stale_run"] is True
+    assert json.loads(out)["process_ci"] is False
+
+    # decide-ci-budget: within budget -> run_fix
+    budget_out = tmp_path / "budget_out.txt"
+    code, out, err = _invoke(
+        [
+            "--config",
+            DOGFOOD_CFG,
+            "--github-output",
+            str(budget_out),
+            "decide-ci-budget",
+            "--repo",
+            "org/repo",
+            "--pr",
+            "12",
+        ],
+        client=fake_client,
+    )
+    assert code == 0, err
+    budget_data = json.loads(out)
+    assert budget_data["run_fix"] is True
+    assert budget_data["next_attempt"] == 1
+    assert "run_fix=true" in budget_out.read_text(encoding="utf-8")
+
+    # decide-ci-post-run: unchanged SHA with worker success -> escalate
+    code, out, err = _invoke(
+        [
+            "--config",
+            DOGFOOD_CFG,
+            "decide-ci-post-run",
+            "--repo",
+            "org/repo",
+            "--pr",
+            "12",
+            "--before-sha",
+            "sha-new",
+            "--worker-outcome",
+            "success",
+        ],
+        client=fake_client,
+    )
+    assert code == 0, err
+    post_data = json.loads(out)
+    assert post_data["escalate"] is True
+    assert post_data["reason"] == "unchanged_head_sha"
+
+    # decide-ci-post-run: head moved -> no escalation
+    code, out, err = _invoke(
+        [
+            "--config",
+            DOGFOOD_CFG,
+            "decide-ci-post-run",
+            "--repo",
+            "org/repo",
+            "--pr",
+            "12",
+            "--before-sha",
+            "sha-old",
+            "--worker-outcome",
+            "success",
+        ],
+        client=fake_client,
+    )
+    assert code == 0, err
+    assert json.loads(out)["escalate"] is False

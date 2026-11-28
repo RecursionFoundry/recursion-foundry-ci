@@ -9,9 +9,77 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
-  guardrails:
-    name: Guardrails
+  tests:
+    name: Tests (Python ${{ matrix.python-version }})
+    # Fork PRs must never execute on self-hosted runners (shared kernel): force
+    # GitHub-hosted ubuntu-latest whenever the PR head is not from this repository.
+    runs-on: >-
+      ${{
+        (github.event_name == 'push' ||
+          github.event.pull_request.head.repo.full_name == github.repository)
+        && (vars.RUNNER_LABEL || 'ubuntu-latest')
+        || 'ubuntu-latest'
+      }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.11', '3.12', '3.13']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Sync locked dev environment
+        run: |
+          set -euo pipefail
+          uv sync --frozen --extra dev --python "$(which python3)"
+
+      - name: Validate .agentic-ci.toml config
+        run: |
+          set -euo pipefail
+          uv run --no-sync rf-ci --config .agentic-ci.toml validate-config
+          uv run --no-sync rf-ci --config .agentic-ci.example.toml validate-config
+
+      - name: Run unit tests
+        run: |
+          set -euo pipefail
+          uv run --no-sync pytest -v
+
+      # W1-W6 install the engine with --no-deps into a minimal control-plane
+      # environment; verify the package installs cleanly and runs with zero
+      # runtime dependencies (catches accidental runtime imports of dev deps).
+      - name: Smoke-test zero-dependency --no-deps install
+        run: |
+          set -euo pipefail
+          SMOKE_VENV="$(mktemp -d /tmp/rf-ci-smoke-XXXXXXXX)"
+          python3 -m venv "$SMOKE_VENV"
+          "$SMOKE_VENV/bin/python" -m pip install --no-cache-dir --no-deps .
+          "$SMOKE_VENV/bin/rf-ci" --config .agentic-ci.toml validate-config >/dev/null
+          "$SMOKE_VENV/bin/rf-ci" render-prompt \
+            --template .github/prompts/w1-implement.md \
+            --allow ISSUE_NUMBER,BRANCH,REPO \
+            --require ISSUE_NUMBER,BRANCH,REPO \
+            --var ISSUE_NUMBER=1 \
+            --var BRANCH=agent/issue-1 \
+            --var REPO=org/repo >/dev/null
+          rm -rf "$SMOKE_VENV"
+
+  guardrails-lint:
+    name: Lint & Security Audit
     # Fork PRs must never execute on self-hosted runners (shared kernel): force
     # GitHub-hosted ubuntu-latest whenever the PR head is not from this repository.
     runs-on: >-
@@ -27,31 +95,24 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+
       - name: Set up Python 3.11
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: '3.11'
 
-      - name: Install package and dev dependencies
+      - name: Sync locked dev environment
         run: |
           set -euo pipefail
-          python3 -m pip install --no-cache-dir --editable '.[dev]'
+          uv sync --frozen --extra dev --python "$(which python3)"
 
-      - name: Validate .agentic-ci.toml config
+      - name: Lint and check formatting with ruff
         run: |
           set -euo pipefail
-          rf-ci --config .agentic-ci.toml validate-config
-          rf-ci --config .agentic-ci.example.toml validate-config
-
-      - name: Run unit tests
-        run: |
-          set -euo pipefail
-          python3 -m pytest -v
-
-      - name: Lint Python with ruff
-        run: |
-          set -euo pipefail
-          ruff check src tests
+          uv run --no-sync ruff check src tests
+          uv run --no-sync ruff format --check src tests
 
       # vars and secrets contexts are structurally unavailable inside composite
       # actions; a single reference fails at manifest-load time for all callers.
@@ -145,6 +206,7 @@ jobs:
           actionlint --version
           shellcheck --version | sed -n '2p'
           actionlint
+          shellcheck -S warning deploy/arc/psa-labels.sh
 
       - name: Security audit workflows with zizmor
         run: |
@@ -185,6 +247,27 @@ jobs:
           # noise, not debt. If you add workflows that reference local actions
           # inside the same directory tree, re-evaluate.
           zizmor --offline --min-severity medium .github/workflows .github/actions
+
+  # Stable required-check aggregator so branch protection and [checks].required
+  # keep the single `Guardrails` context regardless of Python matrix changes.
+  guardrails:
+    name: Guardrails
+    needs: [tests, guardrails-lint]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify upstream guardrail jobs succeeded
+        env:
+          TESTS_RESULT: ${{ needs.tests.result }}
+          LINT_RESULT: ${{ needs.guardrails-lint.result }}
+        run: |
+          set -euo pipefail
+          echo "tests=${TESTS_RESULT} guardrails-lint=${LINT_RESULT}"
+          if [ "$TESTS_RESULT" != "success" ] || [ "$LINT_RESULT" != "success" ]; then
+            echo "::error::One or more Guardrails upstream jobs failed." >&2
+            exit 1
+          fi
 
   secret-scan:
     name: Secret Scan

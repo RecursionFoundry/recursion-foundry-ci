@@ -137,44 +137,17 @@ jobs:
           PREFLIGHT_REASON: ${{ steps.preflight.outputs.reason }}
           PREFLIGHT_HEAD_SHA: ${{ steps.preflight.outputs.head_sha }}
           PREFLIGHT_LABELS: ${{ steps.preflight.outputs.labels }}
-          LABEL_APPROVED: ${{ steps.cfg.outputs.label_approved }}
-          LABEL_REVIEW_PENDING: ${{ steps.cfg.outputs.label_review_pending }}
-          LABEL_REVIEW_REQUESTED: ${{ steps.cfg.outputs.label_review_requested }}
         run: |
           set -euo pipefail
-          STALE_RUN=false
-          if [ -n "$RUN_SHA" ] && [ "$RUN_SHA" != "$PREFLIGHT_HEAD_SHA" ]; then
-            STALE_RUN=true
-          fi
-
-          HAS_APPROVED="$(python3 -c 'import json,os; print("true" if os.environ["LABEL_APPROVED"] in json.loads(os.environ["PREFLIGHT_LABELS"]) else "false")')"
-          HAS_PENDING="$(python3 -c 'import json,os; print("true" if os.environ["LABEL_REVIEW_PENDING"] in json.loads(os.environ["PREFLIGHT_LABELS"]) else "false")')"
-          HAS_REQUESTED="$(python3 -c 'import json,os; print("true" if os.environ["LABEL_REVIEW_REQUESTED"] in json.loads(os.environ["PREFLIGHT_LABELS"]) else "false")')"
-
-          APPROVED_STALE=false
-          if [ "$HAS_APPROVED" = "true" ]; then
-            REV_JSON="$(rf-ci --config _control_plane/.agentic-ci.toml review-state \
-              --repo "$GH_REPO" --pr "$PR_NUMBER" --check-stale-approved)"
-            APPROVED_STALE="$(python3 -c 'import json,sys; print("true" if json.load(sys.stdin).get("approved_label_stale") else "false")' <<< "$REV_JSON")"
-          fi
-
-          PROCESS_CI=false
-          if [ "$STALE_RUN" != "true" ]; then
-            if [ "$PREFLIGHT_PROCEED" = "true" ]; then
-              PROCESS_CI=true
-            elif [ "$PREFLIGHT_REASON" = "blocked_label:$LABEL_APPROVED" ] && [ "$APPROVED_STALE" = "true" ]; then
-              PROCESS_CI=true
-            fi
-          fi
-
-          {
-            echo "stale_run=${STALE_RUN}"
-            echo "has_approved=${HAS_APPROVED}"
-            echo "approved_stale=${APPROVED_STALE}"
-            echo "has_pending=${HAS_PENDING}"
-            echo "has_requested=${HAS_REQUESTED}"
-            echo "process_ci=${PROCESS_CI}"
-          } >> "$GITHUB_OUTPUT"
+          rf-ci --config _control_plane/.agentic-ci.toml --github-output "$GITHUB_OUTPUT" \
+            decide-ci-gate \
+            --repo "$GH_REPO" \
+            --pr "$PR_NUMBER" \
+            --run-sha "$RUN_SHA" \
+            --preflight-proceed "$PREFLIGHT_PROCEED" \
+            --preflight-reason "$PREFLIGHT_REASON" \
+            --preflight-head-sha "$PREFLIGHT_HEAD_SHA" \
+            --preflight-labels "$PREFLIGHT_LABELS" >/dev/null
 
       - name: Mint scoped orchestration token
         id: orchestration-token
@@ -243,21 +216,8 @@ jobs:
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_requested }}" --method DELETE 2>/dev/null || true
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_pending }}" --method DELETE 2>/dev/null || true
 
-          python3 - <<'PY'
-          import os
-          from recursion_foundry_ci.cli import write_github_outputs
-          from recursion_foundry_ci.config import load_config
-          from recursion_foundry_ci.github import UrllibGitHubClient
-          from recursion_foundry_ci.recovery import decide_ci_remediation_budget
-
-          cfg = load_config("_control_plane/.agentic-ci.toml")
-          gh = UrllibGitHubClient.from_env()
-          repo = os.environ["GH_REPO"]
-          pr_num = int(os.environ["PR_NUMBER"])
-          comments = gh.list_issue_comments(repo, pr_num)
-          decision = decide_ci_remediation_budget(comments, cfg.limits.ci_fix_retries)
-          write_github_outputs(os.environ["GITHUB_OUTPUT"], decision.to_dict())
-          PY
+          rf-ci --config _control_plane/.agentic-ci.toml --github-output "$GITHUB_OUTPUT" \
+            decide-ci-budget --repo "$GH_REPO" --pr "$PR_NUMBER" >/dev/null
 
       - name: Escalate when CI remediation budget is exhausted
         if: >-
@@ -482,35 +442,15 @@ jobs:
           PR_URL: ${{ github.server_url }}/${{ github.repository }}/pull/${{ steps.pr.outputs.pr_number }}
         run: |
           set -euo pipefail
-          DECISION_JSON="$(python3 - <<'PY'
-          import json, os
-          from recursion_foundry_ci.config import load_config
-          from recursion_foundry_ci.github import UrllibGitHubClient
-          from recursion_foundry_ci.preflight import extract_label_names
-          from recursion_foundry_ci.recovery import decide_ci_remediation_post_run
+          DECISION_JSON="$(rf-ci --config _control_plane/.agentic-ci.toml decide-ci-post-run \
+            --repo "$GH_REPO" \
+            --pr "$PR_NUMBER" \
+            --before-sha "$BEFORE_SHA" \
+            --worker-outcome "$WORKER_OUTCOME")"
 
-          cfg = load_config("_control_plane/.agentic-ci.toml")
-          gh = UrllibGitHubClient.from_env()
-          repo = os.environ["GH_REPO"]
-          pr_num = int(os.environ["PR_NUMBER"])
-          pr = gh.get_pull_request(repo, pr_num)
-          after_sha = str(pr.get("headRefOid") or (pr.get("head") or {}).get("sha") or "")
-          comments = gh.list_issue_comments(repo, pr_num)
-          decision = decide_ci_remediation_post_run(
-              worker_outcome=os.environ["WORKER_OUTCOME"],
-              before_sha=os.environ["BEFORE_SHA"],
-              after_sha=after_sha,
-              live_labels=extract_label_names(pr),
-              comments=comments,
-              config=cfg,
-          )
-          print(json.dumps(decision.to_dict()))
-          PY
-          )"
-
-          ESCALATE="$(python3 -c 'import json,sys; print(str(json.load(sys.stdin)["escalate"]).lower())' <<< "$DECISION_JSON")"
-          ALREADY_ESCALATED="$(python3 -c 'import json,sys; print(str(json.load(sys.stdin)["already_escalated"]).lower())' <<< "$DECISION_JSON")"
-          MARKER="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["marker"])' <<< "$DECISION_JSON")"
+          ESCALATE="$(jq -r '.escalate' <<< "$DECISION_JSON")"
+          ALREADY_ESCALATED="$(jq -r '.already_escalated' <<< "$DECISION_JSON")"
+          MARKER="$(jq -r '.marker' <<< "$DECISION_JSON")"
 
           if [ "$ESCALATE" != "true" ]; then
             exit 0

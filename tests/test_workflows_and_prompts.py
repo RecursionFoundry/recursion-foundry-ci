@@ -398,3 +398,18 @@ def test_workflow_hardening_invariants() -> None:
                     assert "RF_CI_HITL_BACKEND" in step_env, (
                         f"Step {step.get('name')!r} in {wf_path.name} missing RF_CI_HITL_BACKEND env"
                     )
+
+
+def test_deploy_arc_yaml_manifests_parse_cleanly() -> None:
+    import yaml  # type: ignore[import-untyped]
+
+    arc_dir = REPO_ROOT / "deploy" / "arc"
+    yaml_files = sorted(arc_dir.glob("*.yml")) + sorted(arc_dir.glob("*.yaml"))
+    assert yaml_files, "Expected ARC YAML manifests under deploy/arc/"
+    for path in yaml_files:
+        text = path.read_text(encoding="utf-8")
+        assert "\t" not in text, f"Tab indentation found in {path}"
+        docs = [d for d in yaml.safe_load_all(text) if d is not None]
+        assert docs, f"No YAML documents parsed from {path}"
+        for doc in docs:
+            assert isinstance(doc, dict), f"Expected mapping document in {path}"
