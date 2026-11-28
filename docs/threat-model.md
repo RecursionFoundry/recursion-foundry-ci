@@ -19,7 +19,7 @@ It is written for security engineers, infrastructure reviewers, and platform mai
 | **Worker App & Reviewer App private keys** | **Critical** | **Critical** | Medium | Spoofed code pushes or spoofed `APPROVED` verdicts |
 | **ARC Runner App private key (self-hosted only)** | **Critical** | High | High | Rogue runner registration capable of intercepting repository secrets |
 | **LLM API / Gateway keys** | **High** | Medium | Medium | Unbounded inference spend or upstream data exfiltration |
-| **HITL credentials (`TELEGRAM_BOT_TOKEN`, `HITL_WEBHOOK_URL`)** | High | Medium | Low | Spoofed human approvals or alert suppression |
+| **HITL credentials (`SLACK_BOT_TOKEN`, `SLACK_CHANNEL_ID`, `TELEGRAM_BOT_TOKEN`, `HITL_WEBHOOK_URL`)** | High | Medium | Low | Spoofed human approvals or alert suppression |
 | **Self-hosted Kubernetes node & internal services (ARC only)** | **Critical** | **Critical** | **Critical** | Lateral movement to cluster secrets, databases, or host kernel |
 
 ---

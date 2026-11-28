@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import io
 import sys
+import urllib.error
 from typing import Any
 
 import pytest
@@ -13,9 +15,11 @@ from recursion_foundry_ci.hitl import (
     HitlContext,
     HitlError,
     NoopBackend,
+    SlackBackend,
     TelegramBackend,
     WebhookBackend,
     create_hitl_backend,
+    match_slack_reply,
     match_telegram_reply,
 )
 from tests.conftest import FakeGitHubClient
@@ -27,6 +31,8 @@ def test_hitl_module_has_zero_import_time_side_effects(monkeypatch: pytest.Monke
     monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
     monkeypatch.delenv("TELEGRAM_CHAT_ID", raising=False)
     monkeypatch.delenv("HITL_WEBHOOK_URL", raising=False)
+    monkeypatch.delenv("SLACK_BOT_TOKEN", raising=False)
+    monkeypatch.delenv("SLACK_CHANNEL_ID", raising=False)
 
     # Import in a fresh subprocess with no HITL env vars to prove zero import-time side effects.
     proc = subprocess.run(
@@ -277,3 +283,579 @@ def test_telegram_message_length_capped_at_4096() -> None:
     )
     tg.notify("x" * 5000)
     assert len(sent[0]["text"]) <= 4096
+
+
+# ---------------------------------------------------------------------------
+# SlackBackend
+# ---------------------------------------------------------------------------
+
+
+def _slack_http_factory(
+    *,
+    post_ts: str = "1700000000.000100",
+    replies: list[dict[str, Any]] | None = None,
+    history: list[dict[str, Any]] | None = None,
+    polls: list[int] | None = None,
+    calls: list[tuple[str, dict[str, Any] | None, dict[str, str]]] | None = None,
+):
+    """Build a fake Slack Web API http_call for offline tests."""
+    replies = replies if replies is not None else []
+    history = history if history is not None else []
+    polls = polls if polls is not None else []
+    calls = calls if calls is not None else []
+
+    def fake_http(
+        url: str,
+        *,
+        payload: dict[str, Any] | None = None,
+        timeout_s: int = 30,
+        headers: dict[str, str] | None = None,
+    ) -> Any:
+        calls.append((url, payload, headers or {}))
+        assert "Bearer fake-slack-token" in (headers or {}).get("Authorization", ""), (
+            "Slack Web API calls must send the Authorization: Bearer header"
+        )
+        if "/chat.postMessage" in url:
+            return {"ok": True, "ts": post_ts, "channel": "C123"}
+        if "/conversations.replies" in url:
+            polls.append(1)
+            return {"ok": True, "messages": list(replies)}
+        if "/conversations.history" in url:
+            polls.append(1)
+            return {"ok": True, "messages": list(history)}
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    return fake_http
+
+
+def test_slack_match_reply_variants() -> None:
+    question_ts = "1700000000.000100"
+    # Direct threaded reply
+    assert (
+        match_slack_reply(
+            {"ts": "1700000000.000200", "thread_ts": question_ts, "user": "U1", "text": "Go ahead"},
+            question_ts=question_ts,
+            code="ABCD",
+        )
+        == "Go ahead"
+    )
+    # thread_broadcast (human reply also sent to channel) is accepted
+    assert (
+        match_slack_reply(
+            {
+                "ts": "1700000000.000200",
+                "thread_ts": question_ts,
+                "user": "U1",
+                "subtype": "thread_broadcast",
+                "text": "Ship it",
+            },
+            question_ts=question_ts,
+            code="ABCD",
+        )
+        == "Ship it"
+    )
+    # Top-level channel message with code prefix (space, colon, newline separators)
+    assert (
+        match_slack_reply(
+            {"ts": "1700000000.000300", "user": "U1", "text": "abcd: Use option B"},
+            question_ts=question_ts,
+            code="ABCD",
+        )
+        == "Use option B"
+    )
+    assert (
+        match_slack_reply(
+            {"ts": "1700000000.000300", "user": "U1", "text": "ABCD\nUse option B"},
+            question_ts=question_ts,
+            code="ABCD",
+        )
+        == "Use option B"
+    )
+    # The root question message itself never matches
+    assert (
+        match_slack_reply(
+            {"ts": question_ts, "user": "U1", "text": "ABCD self"},
+            question_ts=question_ts,
+            code="ABCD",
+        )
+        is None
+    )
+    # Bot messages never match (concurrent bot traffic in the channel)
+    assert (
+        match_slack_reply(
+            {
+                "ts": "1700000000.000400",
+                "thread_ts": question_ts,
+                "bot_id": "B1",
+                "text": "ABCD bot noise",
+            },
+            question_ts=question_ts,
+            code="ABCD",
+        )
+        is None
+    )
+    # Edit/deleted tombstones never match
+    assert (
+        match_slack_reply(
+            {
+                "ts": "1700000000.000500",
+                "subtype": "message_changed",
+                "text": "ABCD edited",
+            },
+            question_ts=question_ts,
+            code="ABCD",
+        )
+        is None
+    )
+    # Allowed-user filtering: intruder rejected, allowlisted user accepted
+    intruder_msg = {
+        "ts": "1700000000.000600",
+        "thread_ts": question_ts,
+        "user": "U42",
+        "text": "intruder",
+    }
+    trusted_msg = {
+        "ts": "1700000000.000700",
+        "thread_ts": question_ts,
+        "user": "U777",
+        "text": "trusted",
+    }
+    match_kwargs: dict[str, Any] = {"question_ts": question_ts, "code": "ABCD"}
+    assert match_slack_reply(intruder_msg, allowed_user_ids=["U777"], **match_kwargs) is None
+    assert match_slack_reply(trusted_msg, allowed_user_ids=["U777"], **match_kwargs) == "trusted"
+
+
+def test_slack_notify_posts_plain_text_with_bearer_header() -> None:
+    calls: list[tuple[str, dict[str, Any] | None, dict[str, str]]] = []
+    fake_http = _slack_http_factory(calls=calls)
+    slack = SlackBackend(
+        bot_token="fake-slack-token",
+        channel_id="C123",
+        http_call=fake_http,
+    )
+    res = slack.notify(
+        "Watchdog flagged #7", context=HitlContext(workflow="W6", run_url="https://example/runs/1")
+    )
+    assert res == {
+        "backend": "slack",
+        "delivered": True,
+        "channel": "C123",
+        "ts": "1700000000.000100",
+    }
+    url, payload, headers = calls[0]
+    assert "/chat.postMessage" in url
+    assert payload is not None and payload["channel"] == "C123"
+    assert "Watchdog flagged #7" in payload["text"]
+    assert "Agent notification" in payload["text"]
+    assert "W6" in payload["text"]
+    assert headers["Authorization"] == "Bearer fake-slack-token"
+    # Plain text only: no Block Kit blocks key.
+    assert "blocks" not in (payload or {})
+
+
+def test_slack_ask_thread_reply_and_channel_code_fallback() -> None:
+    question_ts = "1700000000.000100"
+    # Poll cycle 1: history (newest-first) has an unrelated message, then a
+    # code-prefixed reply. Reversal must make the earliest valid reply win.
+    history_poll_1 = [
+        {"ts": "1700000000.000400", "user": "U1", "text": "ZZZZ later code reply"},
+        {"ts": "1700000000.000300", "user": "U1", "text": "XK7M Ship it"},
+        {"ts": "1700000000.000200", "user": "U1", "text": "unrelated chatter"},
+    ]
+    replies_poll_1 = [
+        # replies includes the root message (must be ignored via ts == question_ts)
+        {"ts": question_ts, "thread_ts": question_ts, "bot_id": "B0", "text": "root"},
+    ]
+    call_count = [0]
+
+    def fake_http(
+        url: str,
+        *,
+        payload: dict[str, Any] | None = None,
+        timeout_s: int = 30,
+        headers: dict[str, str] | None = None,
+    ) -> Any:
+        call_count[0] += 1
+        if "/chat.postMessage" in url:
+            assert "XK7M" in (payload or {}).get("text", ""), "Question must include the code"
+            return {"ok": True, "ts": question_ts}
+        if "/conversations.replies" in url:
+            return {"ok": True, "messages": replies_poll_1}
+        if "/conversations.history" in url:
+            # The second poll cycle delivers the matching code reply.
+            if call_count[0] > 4:
+                return {
+                    "ok": True,
+                    "messages": [{"ts": "1700000000.000600", "user": "U1", "text": "XK7M Ship it"}],
+                }
+            return {"ok": True, "messages": history_poll_1}
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    sleeps: list[float] = []
+
+    def sleep(dt: float) -> None:
+        sleeps.append(dt)
+
+    slack = SlackBackend(
+        bot_token="fake-slack-token",
+        channel_id="C123",
+        http_call=fake_http,
+        sleep=sleep,
+        code_generator=lambda: "XK7M",
+        poll_interval_s=2,
+        retry_sleep_s=2,
+    )
+    reply = slack.ask("Ship it?", timeout_s=60)
+    assert reply == "Ship it"
+
+
+def test_slack_ask_thread_reply_wins_over_channel_code() -> None:
+    question_ts = "1700000000.000100"
+    # Both a threaded reply and an older channel code reply exist in one poll:
+    # thread replies are checked first.
+    replies = [
+        {"ts": question_ts, "text": "root"},
+        {
+            "ts": "1700000000.000900",
+            "thread_ts": question_ts,
+            "user": "U1",
+            "text": "thread reply",
+        },
+    ]
+    history = [
+        {"ts": "1700000000.000500", "user": "U1", "text": "XK7M channel reply"},
+    ]
+    fake_http = _slack_http_factory(replies=replies, history=history, post_ts=question_ts)
+    slack = SlackBackend(
+        bot_token="fake-slack-token",
+        channel_id="C123",
+        http_call=fake_http,
+        sleep=lambda s: None,
+        code_generator=lambda: "XK7M",
+    )
+    assert slack.ask("Question?", timeout_s=30) == "thread reply"
+
+
+def test_slack_ask_allowed_user_ids_reject_other_senders() -> None:
+    question_ts = "1700000000.000100"
+    replies = [
+        {"ts": question_ts, "text": "root"},
+        {
+            "ts": "1700000000.000200",
+            "thread_ts": question_ts,
+            "user": "U42",
+            "text": "intruder reply",
+        },
+        {
+            "ts": "1700000000.000300",
+            "thread_ts": question_ts,
+            "user": "U777",
+            "text": "trusted reply",
+        },
+    ]
+    fake_http = _slack_http_factory(replies=replies, post_ts=question_ts)
+    slack = SlackBackend(
+        bot_token="fake-slack-token",
+        channel_id="C123",
+        allowed_user_ids=["U777"],
+        http_call=fake_http,
+        sleep=lambda s: None,
+    )
+    assert slack.ask("Ship it?", timeout_s=30) == "trusted reply"
+
+
+def test_slack_fatal_api_errors_fail_fast() -> None:
+    calls: list[tuple[str, dict[str, Any] | None, dict[str, str]]] = []
+
+    def fake_http(
+        url: str,
+        *,
+        payload: dict[str, Any] | None = None,
+        timeout_s: int = 30,
+        headers: dict[str, str] | None = None,
+    ) -> Any:
+        calls.append((url, payload, headers or {}))
+        return {"ok": False, "error": "invalid_auth"}
+
+    slack = SlackBackend(
+        bot_token="fake-slack-token",
+        channel_id="C123",
+        http_call=fake_http,
+        retry_sleep_s=1,
+    )
+    with pytest.raises(HitlError, match="permanently"):
+        slack.notify("hello")
+    with pytest.raises(HitlError, match="permanently"):
+        slack.ask("Question?", timeout_s=60)
+    # No retry loop: one postMessage attempt for notify + one for ask.
+    assert len(calls) == 2
+
+
+def test_slack_missing_scope_and_channel_errors_fail_fast() -> None:
+    for error in ("missing_scope", "channel_not_found", "not_in_channel", "is_archived"):
+
+        def fake_http(
+            url: str,
+            *,
+            payload: dict[str, Any] | None = None,
+            timeout_s: int = 30,
+            headers: dict[str, str] | None = None,
+            _error: str = error,
+        ) -> Any:
+            return {"ok": False, "error": _error}
+
+        slack = SlackBackend(
+            bot_token="fake-slack-token",
+            channel_id="C123",
+            http_call=fake_http,
+        )
+        with pytest.raises(HitlError, match="permanently"):
+            slack.notify("hello")
+
+
+def test_slack_transient_api_errors_retry_until_reply() -> None:
+    question_ts = "1700000000.000100"
+    polls = [0]
+
+    def fake_http(
+        url: str,
+        *,
+        payload: dict[str, Any] | None = None,
+        timeout_s: int = 30,
+        headers: dict[str, str] | None = None,
+    ) -> Any:
+        if "/chat.postMessage" in url:
+            return {"ok": True, "ts": question_ts}
+        if "/conversations.replies" in url:
+            polls[0] += 1
+            if polls[0] == 1:
+                return {"ok": False, "error": "internal_error"}
+            return {
+                "ok": True,
+                "messages": [
+                    {
+                        "ts": "1700000000.000200",
+                        "thread_ts": question_ts,
+                        "user": "U1",
+                        "text": "recovered reply",
+                    }
+                ],
+            }
+        if "/conversations.history" in url:
+            return {"ok": True, "messages": []}
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    slack = SlackBackend(
+        bot_token="fake-slack-token",
+        channel_id="C123",
+        http_call=fake_http,
+        sleep=lambda s: None,
+        code_generator=lambda: "XK7M",
+        retry_sleep_s=1,
+        poll_interval_s=1,
+    )
+    assert slack.ask("Question?", timeout_s=60) == "recovered reply"
+    assert polls[0] == 2
+
+
+def test_slack_http_429_honors_retry_after() -> None:
+    question_ts = "1700000000.000100"
+    polls = [0]
+    sleeps: list[float] = []
+
+    def fake_http(
+        url: str,
+        *,
+        payload: dict[str, Any] | None = None,
+        timeout_s: int = 30,
+        headers: dict[str, str] | None = None,
+    ) -> Any:
+        if "/chat.postMessage" in url:
+            return {"ok": True, "ts": question_ts}
+        if "/conversations.replies" in url:
+            polls[0] += 1
+            if polls[0] == 1:
+                raise urllib.error.HTTPError(
+                    url, 429, "Too Many Requests", {"Retry-After": "7"}, io.BytesIO(b"")
+                )
+            return {
+                "ok": True,
+                "messages": [
+                    {
+                        "ts": "1700000000.000200",
+                        "thread_ts": question_ts,
+                        "user": "U1",
+                        "text": "after backoff",
+                    }
+                ],
+            }
+        if "/conversations.history" in url:
+            return {"ok": True, "messages": []}
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    slack = SlackBackend(
+        bot_token="fake-slack-token",
+        channel_id="C123",
+        http_call=fake_http,
+        sleep=sleeps.append,
+        code_generator=lambda: "XK7M",
+    )
+    assert slack.ask("Question?", timeout_s=300) == "after backoff"
+    assert 7.0 in sleeps, "HTTP 429 must sleep for the Retry-After duration"
+
+
+def test_slack_fatal_http_codes_do_not_mask_until_timeout() -> None:
+    question_ts = "1700000000.000100"
+
+    def fake_http(
+        url: str,
+        *,
+        payload: dict[str, Any] | None = None,
+        timeout_s: int = 30,
+        headers: dict[str, str] | None = None,
+    ) -> Any:
+        if "/chat.postMessage" in url:
+            return {"ok": True, "ts": question_ts}
+        if "/conversations.replies" in url:
+            raise urllib.error.HTTPError(url, 403, "Forbidden", {}, io.BytesIO(b"forbidden"))
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    polls = [0]
+
+    def counted_http(*args: Any, **kwargs: Any) -> Any:
+        polls[0] += 1
+        return fake_http(*args, **kwargs)
+
+    slack = SlackBackend(
+        bot_token="fake-slack-token",
+        channel_id="C123",
+        http_call=counted_http,
+        retry_sleep_s=1,
+    )
+    with pytest.raises(HitlError, match="permanently"):
+        slack.ask("Question?", timeout_s=120)
+    # Only one conversations.replies poll attempt, then the fatal error — not a
+    # retry loop. (poll_count also counts the question postMessage.)
+    assert polls[0] == 2
+
+
+def test_slack_timeout_posts_threaded_escalation_notice() -> None:
+    question_ts = "1700000000.000100"
+    now = [1000.0]
+    posted: list[dict[str, Any]] = []
+    calls: list[tuple[str, dict[str, Any] | None, dict[str, str]]] = []
+
+    def fake_http(
+        url: str,
+        *,
+        payload: dict[str, Any] | None = None,
+        timeout_s: int = 30,
+        headers: dict[str, str] | None = None,
+    ) -> Any:
+        calls.append((url, payload, headers or {}))
+        if "/chat.postMessage" in url:
+            posted.append(payload or {})
+            return {"ok": True, "ts": question_ts}
+        if "/conversations.replies" in url:
+            return {"ok": True, "messages": [{"ts": question_ts, "text": "root"}]}
+        if "/conversations.history" in url:
+            return {"ok": True, "messages": []}
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    slack = SlackBackend(
+        bot_token="fake-slack-token",
+        channel_id="C123",
+        http_call=fake_http,
+        clock=lambda: now[0],
+        sleep=lambda s: now.__setitem__(0, now[0] + s),
+        code_generator=lambda: "XK7M",
+        poll_interval_s=1,
+    )
+    with pytest.raises(HitlError, match="Timed out"):
+        slack.ask("Question?", timeout_s=1, context=HitlContext(workflow="W1"))
+    timeout_post = posted[-1]
+    assert timeout_post["thread_ts"] == question_ts, "Timeout notice must be threaded"
+    assert "timed out" in timeout_post["text"].lower()
+
+
+def test_slack_fatal_api_error_during_polling_escalates_immediately() -> None:
+    """A permanent Slack error surfacing from conversations.* polling (e.g. the
+    bot was kicked from the channel mid-wait) must raise immediately instead of
+    being swallowed by the transient-error retry loop until the timeout."""
+    question_ts = "1700000000.000100"
+    polls = [0]
+
+    def fake_http(
+        url: str,
+        *,
+        payload: dict[str, Any] | None = None,
+        timeout_s: int = 30,
+        headers: dict[str, str] | None = None,
+    ) -> Any:
+        if "/chat.postMessage" in url:
+            return {"ok": True, "ts": question_ts}
+        if "/conversations.replies" in url:
+            polls[0] += 1
+            return {"ok": False, "error": "not_in_channel"}
+        if "/conversations.history" in url:
+            return {"ok": True, "messages": []}
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    slack = SlackBackend(
+        bot_token="fake-slack-token",
+        channel_id="C123",
+        http_call=fake_http,
+        retry_sleep_s=1,
+    )
+    with pytest.raises(HitlError, match="permanently"):
+        slack.ask("Question?", timeout_s=300)
+    assert polls[0] == 1, "Fatal Slack API errors must not retry until the question timeout"
+
+
+def test_slack_missing_credentials_raise_lazily(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("SLACK_BOT_TOKEN", raising=False)
+    monkeypatch.delenv("SLACK_CHANNEL_ID", raising=False)
+    slack = SlackBackend(http_call=_slack_http_factory())
+    with pytest.raises(HitlError, match="SLACK_BOT_TOKEN"):
+        slack.notify("hello")
+    with pytest.raises(HitlError, match="SLACK_CHANNEL_ID"):
+        SlackBackend(bot_token="t").notify("hello")
+
+
+def test_slack_message_length_capped_at_4000() -> None:
+    sent: list[dict[str, Any]] = []
+    fake_http = _slack_http_factory()
+    original = fake_http
+
+    def capturing_http(
+        url: str,
+        *,
+        payload: dict[str, Any] | None = None,
+        timeout_s: int = 30,
+        headers: dict[str, str] | None = None,
+    ) -> Any:
+        sent.append(payload or {})
+        return original(url, payload=payload, timeout_s=timeout_s, headers=headers)
+
+    slack = SlackBackend(
+        bot_token="fake-slack-token",
+        channel_id="C123",
+        http_call=capturing_http,
+    )
+    slack.notify("x" * 5000)
+    assert len(sent[0]["text"]) <= 4000
+
+
+def test_create_hitl_backend_slack_uses_config_allowlist(sample_config: Config) -> None:
+    from recursion_foundry_ci.config import HitlConfig
+
+    cfg = Config(
+        hitl=HitlConfig(
+            backend="slack",
+            question_timeout_seconds=60,
+            slack_allowed_user_ids=("U777",),
+        )
+    )
+    backend = create_hitl_backend(cfg, backend_override="slack")
+    assert isinstance(backend, SlackBackend)
+    assert backend._allowed_user_ids == ("U777",)

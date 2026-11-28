@@ -135,8 +135,14 @@ inputs:
     default: 'https://registry.npmjs.org/'
   hitl-backend:
     description: >-
-      Optional HITL backend override ('github_comment', 'telegram', 'webhook',
-      or 'noop'). Defaults to .agentic-ci.toml [hitl].backend.
+      Optional HITL backend override ('github_comment', 'slack', 'telegram',
+      'webhook', or 'noop'). Defaults to .agentic-ci.toml [hitl].backend.
+    default: ''
+  slack-bot-token:
+    description: Optional Slack bot token for HITL (passed by caller).
+    default: ''
+  slack-channel-id:
+    description: Optional Slack channel ID for HITL (passed by caller).
     default: ''
   telegram-bot-token:
     description: Optional Telegram bot token for HITL (passed by caller).
@@ -375,6 +381,8 @@ runs:
         LANGFUSE_USER_ID: ${{ inputs.agent }}
         OTEL_EXPORTER_OTLP_ENDPOINT: ${{ inputs.otel-exporter-otlp-endpoint }}
         RF_CI_HITL_BACKEND: ${{ inputs.hitl-backend }}
+        SLACK_BOT_TOKEN: ${{ inputs.slack-bot-token }}
+        SLACK_CHANNEL_ID: ${{ inputs.slack-channel-id }}
         TELEGRAM_BOT_TOKEN: ${{ inputs.telegram-bot-token }}
         TELEGRAM_CHAT_ID: ${{ inputs.telegram-chat-id }}
         HITL_WEBHOOK_URL: ${{ inputs.hitl-webhook-url }}

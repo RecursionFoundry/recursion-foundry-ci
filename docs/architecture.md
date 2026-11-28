@@ -130,8 +130,9 @@ Copy `.agentic-ci.example.toml` to `.agentic-ci.toml` at your repository root an
 | `[agent]` | `runtime` | `"opencode"` | Agent runtime identifier |
 | `[agent]` | `model` | `""` | Optional model override string |
 | `[agent]` | `timeout_minutes` | `120` | Agent execution timeout budget |
-| `[hitl]` | `backend` | `"github_comment"` | One of `github_comment`, `telegram`, `webhook`, `noop` |
-| `[hitl]` | `question_timeout_seconds` | `5400` | Blocking reply timeout for `hitl-ask` (supported by `telegram`) |
+| `[hitl]` | `backend` | `"github_comment"` | One of `github_comment`, `slack`, `telegram`, `webhook`, `noop` |
+| `[hitl]` | `question_timeout_seconds` | `5400` | Blocking reply timeout for `hitl-ask` (supported by `slack`, `telegram`) |
+| `[hitl]` | `slack_allowed_user_ids` | `[]` | Optional Slack sender allowlist (member IDs like `U012AB3CD`) enforced by the `slack` backend |
 
 > **Note on custom `[labels]`:** If you rename any state label in `[labels]`, keep the static `if:` trigger expressions and label mutations in `.github/workflows/*.yml` (or matching repository variables such as `vars.LABEL_*`) synchronized with `.agentic-ci.toml`.
 
@@ -158,8 +159,8 @@ Authentication for GitHub API commands reads `GH_TOKEN` (fallback: `GITHUB_TOKEN
 | `decide-noop-round` | `--pr <N> --before-sha <sha> --reviewer <login>` `[--repo owner/name]` | Computes W3 no-op bot round recovery (`none`, `reclaim`, `stall_escalate`) using live PR head, labels, and check-runs. |
 | `watchdog-scan` | `[--dry-run]` `[--repo owner/name]` | Runs W6 flag-only scan over open `ai-pr` PRs; posts `needs-human`, evidence comment, and HITL notification unless `--dry-run`. Fails loudly (`exit 1`) if every PR fetch errors. |
 | `render-prompt` | `--template <path>` `[--allow VAR]...` `[--require VAR]...` `[--var KEY=VAL]...` `[--output <path>]` | Strict single-pass allowlisted `${VAR}` prompt rendering (falls back to process env for `--var`). |
-| `hitl-notify` | `<message>` `[--backend <name>]` `[--repo owner/name]` `[--issue <N>]` `[--target-url <url>]` | Sends a one-way notification via `github_comment`, `telegram`, `webhook`, or `noop`. |
-| `hitl-ask` | `<question>` `[--timeout <sec>]` `[--backend <name>]` `[--repo owner/name]` `[--issue <N>]` `[--target-url <url>]` | Asks a human a blocking question (supported synchronously via concurrent-safe unconfirmed Telegram polling using `reply_to_message` or a 4-char confirmation code). |
+| `hitl-notify` | `<message>` `[--backend <name>]` `[--repo owner/name]` `[--issue <N>]` `[--target-url <url>]` | Sends a one-way notification via `github_comment`, `slack`, `telegram`, `webhook`, or `noop`. |
+| `hitl-ask` | `<question>` `[--timeout <sec>]` `[--backend <name>]` `[--repo owner/name]` `[--issue <N>]` `[--target-url <url>]` | Asks a human a blocking question (supported synchronously by `slack` and `telegram` using thread replies or a 4-char confirmation code; both poll non-destructively so concurrent CI jobs never steal each other's replies). |
 
 ---
 

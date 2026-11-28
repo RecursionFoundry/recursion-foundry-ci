@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_CONFIG_FILENAME = ".agentic-ci.toml"
-VALID_HITL_BACKENDS = frozenset({"github_comment", "telegram", "webhook", "noop"})
+VALID_HITL_BACKENDS = frozenset({"github_comment", "slack", "telegram", "webhook", "noop"})
 
 
 class ConfigError(ValueError):
@@ -103,6 +103,7 @@ class HitlConfig:
     backend: str = "github_comment"
     question_timeout_seconds: int = 5400
     telegram_allowed_user_ids: tuple[int, ...] = ()
+    slack_allowed_user_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -124,6 +125,8 @@ class Config:
         raw["checks"]["required"] = list(self.checks.required)
         raw["checks"]["green_conclusions"] = list(self.checks.green_conclusions)
         raw["security"]["protected_paths"] = list(self.security.protected_paths)
+        raw["hitl"]["telegram_allowed_user_ids"] = list(self.hitl.telegram_allowed_user_ids)
+        raw["hitl"]["slack_allowed_user_ids"] = list(self.hitl.slack_allowed_user_ids)
         return raw
 
 
@@ -391,7 +394,12 @@ def parse_config(data: dict[str, Any]) -> Config:
     hitl_raw = _expect_section(data, "hitl")
     _check_unknown_keys(
         hitl_raw,
-        {"backend", "question_timeout_seconds", "telegram_allowed_user_ids"},
+        {
+            "backend",
+            "question_timeout_seconds",
+            "telegram_allowed_user_ids",
+            "slack_allowed_user_ids",
+        },
         "hitl",
     )
     backend = _expect_str(hitl_raw, "backend", "github_comment", "hitl")
@@ -405,12 +413,14 @@ def parse_config(data: dict[str, Any]) -> Config:
         raise ConfigError(
             "[hitl].telegram_allowed_user_ids must be a list of integer Telegram user IDs"
         )
+    slack_allowed = _expect_str_list(hitl_raw, "slack_allowed_user_ids", (), "hitl")
     hitl = HitlConfig(
         backend=backend,
         question_timeout_seconds=_expect_int(
             hitl_raw, "question_timeout_seconds", 5400, "hitl", minimum=1
         ),
         telegram_allowed_user_ids=tuple(allowed_ids_raw),
+        slack_allowed_user_ids=slack_allowed,
     )
 
     return Config(

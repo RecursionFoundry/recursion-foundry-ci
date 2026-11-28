@@ -2,6 +2,8 @@
 
 Backends:
 - `github_comment` (zero-config default): posts notifications/questions on the PR/issue.
+- `slack`: Slack Web API (`chat.postMessage`) with thread-reply or 4-char
+  confirmation-code matching via `conversations.replies` / `conversations.history`.
 - `telegram`: concurrent-safe unconfirmed `getUpdates` polling with `reply_to_message`
   or 4-char one-time confirmation code matching.
 - `webhook`: generic JSON POST (Slack, Discord, custom HTTP webhooks).
@@ -31,9 +33,33 @@ TELEGRAM_RETRY_SLEEP_S = 15
 TELEGRAM_SKIP_SLEEP_S = 10
 TELEGRAM_CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"  # no I, L, O, U, 0, 1
 TELEGRAM_MESSAGE_MAX_CHARS = 4096
+SLACK_MESSAGE_MAX_CHARS = 4000
+SLACK_POLL_INTERVAL_S = 15
+SLACK_RETRY_SLEEP_S = 15
 # HTTP statuses that are permanent failures for polling (auth/permission) and
 # must surface immediately instead of being retried until the question timeout.
 _FATAL_HTTP_CODES = {401, 403, 404}
+# Slack Web API answers HTTP 200 with {"ok": false, "error": "..."} for most
+# failures, so these string codes (not HTTP statuses) decide fatal vs retryable.
+# Auth/token/scope/channel misconfigurations are permanent: retrying them until
+# the question timeout would silently mask a broken token or bot setup.
+SLACK_FATAL_ERRORS = frozenset(
+    {
+        "invalid_auth",
+        "not_authed",
+        "token_revoked",
+        "token_expired",
+        "account_inactive",
+        "missing_scope",
+        "not_allowed_token_type",
+        "channel_not_found",
+        "not_in_channel",
+        "is_archived",
+    }
+)
+# Any `ok: false` error code NOT in SLACK_FATAL_ERRORS (e.g. `ratelimited`,
+# `internal_error`, `service_unavailable`) is treated as transient and retried
+# until the question timeout — an unknown error code must never fail a wait.
 
 
 class HitlError(RuntimeError):
@@ -200,6 +226,26 @@ def generate_confirmation_code(length: int = 4) -> str:
     return "".join(rng.choice(TELEGRAM_CODE_ALPHABET) for _ in range(length))
 
 
+def _extract_code_prefixed_reply(text: str, code: str) -> str | None:
+    """Return the reply text if `text` starts with `<CODE> <reply>`, else None.
+
+    Matches `<CODE> <reply>` (case-insensitive, light punctuation after the code)
+    and the newline/tab-separated variant (`<CODE>\\n<reply>`).
+    """
+    normalized_code = code.upper()
+    head, separator, rest = text.partition(" ")
+    if separator and rest.strip() and head.upper().rstrip(".,:;!") == normalized_code:
+        return rest.strip()
+    first_line, _, remainder = text.partition("\n")
+    if remainder.strip() and first_line.strip().upper().rstrip(".,:;!") == normalized_code:
+        return remainder.strip()
+    # Tab separator (`<CODE>\t<reply>`).
+    first_tab, _, remainder = text.partition("\t")
+    if remainder.strip() and first_tab.strip().upper().rstrip(".,:;!") == normalized_code:
+        return remainder.strip()
+    return None
+
+
 def match_telegram_reply(
     message: dict[str, Any],
     *,
@@ -233,14 +279,7 @@ def match_telegram_reply(
     reply_to = message.get("reply_to_message")
     if isinstance(reply_to, dict) and reply_to.get("message_id") == question_message_id:
         return text
-    head, separator, rest = text.partition(" ")
-    if separator and rest.strip() and head.upper().rstrip(".,:;!") == code.upper():
-        return rest.strip()
-    # Newline/tab-separated code prefix (`<CODE>\n<reply>`).
-    first_line, _, remainder = text.partition("\n")
-    if remainder.strip() and first_line.strip().upper().rstrip(".,:;!") == code.upper():
-        return remainder.strip()
-    return None
+    return _extract_code_prefixed_reply(text, code)
 
 
 def _default_http_json(
@@ -442,6 +481,269 @@ class TelegramBackend:
         raise HitlError(f"Timed out after {timeout_s}s waiting for Telegram reply")
 
 
+class _SlackAPIFatalError(HitlError):
+    """Permanent Slack Web API failure (auth/token/scope/channel misconfiguration)."""
+
+
+class _SlackTransientError(Exception):
+    """Internal marker for retryable Slack Web API failures."""
+
+
+def match_slack_reply(
+    message: dict[str, Any],
+    *,
+    question_ts: str,
+    code: str,
+    allowed_user_ids: Sequence[str] | None = None,
+) -> str | None:
+    """Return reply text if `message` answers the Slack question, else None.
+
+    Matches either:
+    - any human reply inside the question thread (`thread_ts == question_ts`), OR
+    - a top-level channel message starting with `<CODE> <reply>` (case-insensitive,
+      light punctuation separator).
+
+    The root question message (`ts == question_ts`), bot messages, and edit/deleted
+    tombstones never match; human `thread_broadcast` replies are accepted.
+
+    When `allowed_user_ids` is non-empty, only messages from those Slack user IDs
+    are accepted (channel membership alone is not authentication).
+    """
+    ts = str(message.get("ts") or "")
+    if not ts or ts == question_ts:
+        return None
+    if allowed_user_ids:
+        user = str(message.get("user") or "")
+        if not user or user not in allowed_user_ids:
+            return None
+    if message.get("bot_id") or message.get("subtype") == "bot_message":
+        return None
+    # Edit/deleted tombstones wrap the payload under "message" and lack a usable
+    # "user"/"text" at the top level — skip them rather than mis-parse.
+    if message.get("subtype") in {"message_changed", "message_deleted"}:
+        return None
+    text = str(message.get("text") or "").strip()
+    if not text:
+        return None
+    if str(message.get("thread_ts") or "") == question_ts:
+        return text
+    return _extract_code_prefixed_reply(text, code)
+
+
+class SlackBackend:
+    """Slack Web API HITL backend (lazy env loading, stdlib HTTP only).
+
+    `notify()` posts via `chat.postMessage`. `ask()` posts the question and
+    synchronously polls `conversations.replies` (thread replies) plus
+    `conversations.history` (top-level `<CODE> <reply>` fallback), mirroring the
+    reply-or-code model used by `TelegramBackend`. Both reads are non-destructive
+    (history is never acknowledged/consumed), so concurrent CI jobs polling the
+    same channel never steal or drop each other's replies.
+    """
+
+    def __init__(
+        self,
+        *,
+        bot_token: str | None = None,
+        channel_id: str | None = None,
+        allowed_user_ids: Sequence[str] | None = None,
+        api_base_url: str = "https://slack.com/api",
+        http_call: Callable[..., Any] = _default_http_json,
+        clock: Callable[[], float] = time.time,
+        sleep: Callable[[float], None] = time.sleep,
+        code_generator: Callable[[], str] = generate_confirmation_code,
+        poll_interval_s: int = SLACK_POLL_INTERVAL_S,
+        retry_sleep_s: int = SLACK_RETRY_SLEEP_S,
+    ) -> None:
+        self._bot_token = bot_token
+        self._channel_id = channel_id
+        self._allowed_user_ids: tuple[str, ...] = tuple(allowed_user_ids or ())
+        self._api_base_url = api_base_url.rstrip("/")
+        self._http_call = http_call
+        self._clock = clock
+        self._sleep = sleep
+        self._code_generator = code_generator
+        self._poll_interval_s = poll_interval_s
+        self._retry_sleep_s = retry_sleep_s
+
+    def _credentials(self) -> tuple[str, str]:
+        token = (self._bot_token or os.environ.get("SLACK_BOT_TOKEN", "")).strip()
+        channel_id = (self._channel_id or os.environ.get("SLACK_CHANNEL_ID", "")).strip()
+        if not token:
+            raise HitlError("Required environment variable SLACK_BOT_TOKEN is not set")
+        if not channel_id:
+            raise HitlError("Required environment variable SLACK_CHANNEL_ID is not set")
+        return token, channel_id
+
+    def _api(
+        self,
+        method: str,
+        *,
+        payload: dict[str, Any] | None = None,
+        params: dict[str, Any] | None = None,
+        http_timeout: int = 30,
+    ) -> dict[str, Any]:
+        token, _ = self._credentials()
+        url = f"{self._api_base_url}/{method}"
+        if params:
+            url += "?" + urllib.parse.urlencode(params)
+        result = self._http_call(
+            url,
+            payload=payload,
+            timeout_s=http_timeout,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        if not isinstance(result, dict):
+            raise _SlackAPIFatalError(f"Unexpected Slack API response for {method}")
+        if result.get("ok") is False:
+            error = str(result.get("error") or "unknown_error")
+            if error in SLACK_FATAL_ERRORS:
+                raise _SlackAPIFatalError(
+                    f"Slack {method} failed permanently ({error}); check SLACK_BOT_TOKEN, "
+                    "SLACK_CHANNEL_ID, and the bot's OAuth scopes / channel invitation."
+                )
+            raise _SlackTransientError(f"Slack {method} error: {error}")
+        return result
+
+    def _poll_messages(self, channel_id: str, question_ts: str) -> list[dict[str, Any]]:
+        """Fetch thread replies + channel history for one poll cycle.
+
+        `conversations.replies` is chronological (including the root message,
+        filtered by `match_slack_reply`); `conversations.history` is newest-first,
+        so it is reversed before scanning. Thread replies are checked before
+        channel-code replies.
+        """
+        replies_result = self._api(
+            "conversations.replies",
+            params={"channel": channel_id, "ts": question_ts, "oldest": question_ts},
+        )
+        history_result = self._api(
+            "conversations.history",
+            params={"channel": channel_id, "oldest": question_ts},
+        )
+        replies = replies_result.get("messages")
+        history = history_result.get("messages")
+        messages: list[dict[str, Any]] = []
+        if isinstance(replies, list):
+            messages.extend(msg for msg in replies if isinstance(msg, dict))
+        if isinstance(history, list):
+            messages.extend(msg for msg in reversed(history) if isinstance(msg, dict))
+        return messages
+
+    def _send_message(self, text: str, *, thread_ts: str | None = None) -> str:
+        _, channel_id = self._credentials()
+        # Plain text on purpose — no mrkdwn parsing hazards on arbitrary agent
+        # output. Slack rejects messages over ~40k chars; we cap far lower so
+        # Slack never auto-splits a single logical notification into pieces.
+        if len(text) > SLACK_MESSAGE_MAX_CHARS:
+            text = text[: SLACK_MESSAGE_MAX_CHARS - 1] + "…"
+        payload: dict[str, Any] = {"channel": channel_id, "text": text}
+        if thread_ts:
+            payload["thread_ts"] = thread_ts
+        result = self._api("chat.postMessage", payload=payload)
+        message = result.get("message")
+        ts = str(result.get("ts") or (message.get("ts") if isinstance(message, dict) else "") or "")
+        if not ts:
+            raise HitlError(f"Slack chat.postMessage returned malformed result: {result!r}")
+        return ts
+
+    def notify(self, message: str, *, context: HitlContext | None = None) -> dict[str, Any]:
+        ctx_text = context.format_lines() if context else ""
+        text = f"Agent notification\n\n{message}"
+        if ctx_text:
+            text += f"\n\n{ctx_text}"
+        try:
+            _, channel_id = self._credentials()
+            ts = self._send_message(text)
+        except _SlackAPIFatalError:
+            raise
+        except Exception as exc:
+            raise HitlError(f"Failed to send Slack notification: {exc}") from exc
+        return {"backend": "slack", "delivered": True, "channel": channel_id, "ts": ts}
+
+    def ask(
+        self,
+        question: str,
+        *,
+        timeout_s: int = DEFAULT_QUESTION_TIMEOUT_S,
+        context: HitlContext | None = None,
+    ) -> str:
+        _, channel_id = self._credentials()
+        code = self._code_generator()
+        ctx_text = context.format_lines() if context else ""
+        text = (
+            "Agent needs input\n\n"
+            f"{question}\n\n"
+            "How to answer:\n"
+            "- reply in this thread, or\n"
+            f"- post a message in the channel starting with the code {code}\n"
+        )
+        if ctx_text:
+            text += f"\n{ctx_text}"
+
+        try:
+            question_ts = self._send_message(text)
+        except Exception as exc:
+            raise HitlError(f"Could not send question to Slack: {exc}") from exc
+
+        deadline = self._clock() + timeout_s
+        while True:
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                break
+            try:
+                messages = self._poll_messages(channel_id, question_ts)
+            except urllib.error.HTTPError as exc:
+                if exc.code == 429:
+                    # Slack rate limiting: honor Retry-After (seconds), clamped to
+                    # the remaining question window.
+                    retry_after = 1.0
+                    with contextlib.suppress(TypeError, ValueError):
+                        retry_after = max(1.0, float(exc.headers.get("Retry-After", "1")))
+                    self._sleep(min(retry_after, max(1.0, remaining)))
+                    continue
+                if exc.code in _FATAL_HTTP_CODES:
+                    # Auth/permission failures are permanent: retrying silently for
+                    # the full window masks a broken token until the timeout fires.
+                    raise HitlError(
+                        f"Slack conversations polling failed permanently (HTTP {exc.code}); "
+                        "check SLACK_BOT_TOKEN / SLACK_CHANNEL_ID."
+                    ) from exc
+                self._sleep(self._retry_sleep_s)
+                continue
+            except _SlackAPIFatalError:
+                raise
+            except _SlackTransientError:
+                # Retryable Slack API errors (ratelimited, internal_error, ...).
+                self._sleep(self._retry_sleep_s)
+                continue
+            except Exception:
+                # Network hiccups etc. — retry until the deadline.
+                self._sleep(self._retry_sleep_s)
+                continue
+
+            for msg in messages:
+                reply = match_slack_reply(
+                    msg,
+                    question_ts=question_ts,
+                    code=code,
+                    allowed_user_ids=self._allowed_user_ids or None,
+                )
+                if reply is not None:
+                    return reply
+
+            self._sleep(min(self._poll_interval_s, max(1.0, remaining)))
+
+        timeout_text = (
+            "Agent timed out waiting for input\n\nNo response received. Escalating to needs-human."
+        )
+        if ctx_text:
+            timeout_text += f"\n\n{ctx_text}"
+        with contextlib.suppress(Exception):
+            self._send_message(timeout_text, thread_ts=question_ts)
+        raise HitlError(f"Timed out after {timeout_s}s waiting for Slack reply")
+
+
 class WebhookBackend:
     """Generic JSON POST webhook backend (compatible with Slack/Discord/custom endpoints)."""
 
@@ -510,6 +812,8 @@ def create_hitl_backend(
     name = (backend_override or config.hitl.backend).strip()
     if name == "github_comment":
         return GitHubCommentBackend(client=github_client, repo=repo, issue_number=issue_number)
+    if name == "slack":
+        return SlackBackend(allowed_user_ids=config.hitl.slack_allowed_user_ids)
     if name == "telegram":
         return TelegramBackend(allowed_user_ids=config.hitl.telegram_allowed_user_ids)
     if name == "webhook":

@@ -67,6 +67,10 @@ def test_type_and_range_validation() -> None:
         parse_config({"limits": {"review_round_limit": 0}, **valid_checks})
     with pytest.raises(ConfigError, match="must be one of"):
         parse_config({"hitl": {"backend": "carrier_pigeon"}, **valid_checks})
+    with pytest.raises(ConfigError, match="must be a non-empty string"):
+        parse_config({"hitl": {"slack_allowed_user_ids": [42]}, **valid_checks})
+    with pytest.raises(ConfigError, match="must be a non-empty string"):
+        parse_config({"hitl": {"slack_allowed_user_ids": [""]}, **valid_checks})
     with pytest.raises(ConfigError, match="Invalid regex"):
         parse_config({"security": {"protected_paths": ["[unclosed"]}, **valid_checks})
     with pytest.raises(ConfigError, match="must not be empty"):
@@ -75,6 +79,30 @@ def test_type_and_range_validation() -> None:
         parse_config({"checks": {"required": []}})
     with pytest.raises(ConfigError, match=r"\[checks\]\.required"):
         parse_config({"checks": {}})
+
+
+def test_slack_hitl_backend_and_allowlist_parse() -> None:
+    cfg = parse_config(
+        {
+            "checks": {"required": ["Guardrails"]},
+            "hitl": {
+                "backend": "slack",
+                "question_timeout_seconds": 1800,
+                "slack_allowed_user_ids": ["U012AB3CD", "U9ZZexample"],
+            },
+        }
+    )
+    assert cfg.hitl.backend == "slack"
+    assert cfg.hitl.question_timeout_seconds == 1800
+    assert cfg.hitl.slack_allowed_user_ids == ("U012AB3CD", "U9ZZexample")
+    # Telegram allowlist and Slack allowlist are independent fields.
+    assert cfg.hitl.telegram_allowed_user_ids == ()
+    assert cfg.to_dict()["hitl"]["slack_allowed_user_ids"] == ["U012AB3CD", "U9ZZexample"]
+
+
+def test_slack_allowed_user_ids_default_empty() -> None:
+    cfg = parse_config({"checks": {"required": ["Guardrails"]}})
+    assert cfg.hitl.slack_allowed_user_ids == ()
 
 
 def test_missing_security_section_gets_hardened_defaults() -> None:

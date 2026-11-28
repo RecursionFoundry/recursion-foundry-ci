@@ -143,6 +143,8 @@ jobs:
           langfuse-environment: ${{ vars.LANGFUSE_ENVIRONMENT || 'w1-issue-to-pr' }}
           otel-exporter-otlp-endpoint: ${{ vars.OTEL_EXPORTER_OTLP_ENDPOINT || '' }}
           hitl-backend: ${{ vars.HITL_BACKEND || '' }}
+          slack-bot-token: ${{ secrets.SLACK_BOT_TOKEN }}
+          slack-channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
           telegram-bot-token: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           telegram-chat-id: ${{ secrets.TELEGRAM_CHAT_ID }}
           hitl-webhook-url: ${{ secrets.HITL_WEBHOOK_URL }}
@@ -206,6 +208,8 @@ jobs:
           TARGET_BRANCH: ${{ steps.idempotency.outputs.branch }}
           DEFAULT_BRANCH: ${{ steps.cfg.outputs.default_branch }}
           RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           HITL_WEBHOOK_URL: ${{ secrets.HITL_WEBHOOK_URL }}
@@ -273,6 +277,8 @@ jobs:
           DEFAULT_BRANCH: ${{ steps.cfg.outputs.default_branch }}
           WORKER_OUTCOME: ${{ steps.worker.outcome }}
           RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           HITL_WEBHOOK_URL: ${{ secrets.HITL_WEBHOOK_URL }}
@@ -337,6 +343,8 @@ jobs:
           TARGET_BRANCH: ${{ steps.idempotency.outputs.branch }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           HITL_WEBHOOK_URL: ${{ secrets.HITL_WEBHOOK_URL }}

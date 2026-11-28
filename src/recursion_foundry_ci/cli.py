@@ -700,7 +700,8 @@ def run_cli(
 
             # The watchdog already posts its evidence-rich flag comment on the PR
             # itself; a github_comment HITL backend would duplicate that comment,
-            # so only non-comment backends (telegram/webhook) get the extra notify.
+            # so only non-comment backends (slack/telegram/webhook) get the extra
+            # notify.
             backend_name = _resolve_hitl_backend_override(None) or config.hitl.backend
             report = run_watchdog_scan(
                 gh,

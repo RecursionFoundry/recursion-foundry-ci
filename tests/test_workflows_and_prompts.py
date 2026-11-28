@@ -400,6 +400,41 @@ def test_workflow_hardening_invariants() -> None:
                     )
 
 
+def test_slack_hitl_credentials_wired_in_composite_action_and_workflows() -> None:
+    """The `slack` HITL backend must be plumbed end-to-end: the composite action
+    exposes slack-bot-token / slack-channel-id inputs mapped to SLACK_BOT_TOKEN /
+    SLACK_CHANNEL_ID (never referencing secrets.* inside the action), and every
+    workflow that wires Telegram HITL secrets also wires the Slack ones."""
+    action_text = (ACTIONS_DIR / "run-agent" / "action.yml").read_text(encoding="utf-8")
+    assert "slack-bot-token:" in action_text
+    assert "slack-channel-id:" in action_text
+    assert "SLACK_BOT_TOKEN: ${{ inputs.slack-bot-token }}" in action_text
+    assert "SLACK_CHANNEL_ID: ${{ inputs.slack-channel-id }}" in action_text
+    assert "secrets.SLACK_BOT_TOKEN" not in action_text, (
+        "Composite actions must receive secrets via inputs from callers"
+    )
+
+    for wf_path in sorted(WORKFLOWS_DIR.glob("*.yml")):
+        text = wf_path.read_text(encoding="utf-8")
+        if "secrets.TELEGRAM_BOT_TOKEN" not in text:
+            continue
+        assert "secrets.SLACK_BOT_TOKEN" in text, (
+            f"{wf_path.name} wires Telegram HITL secrets but not SLACK_BOT_TOKEN"
+        )
+        assert "secrets.SLACK_CHANNEL_ID" in text, (
+            f"{wf_path.name} wires Telegram HITL secrets but not SLACK_CHANNEL_ID"
+        )
+        # Any run-agent invocation must forward the Slack inputs alongside the
+        # Telegram ones (they are empty-string defaults when unused).
+        if "uses:" in text and "run-agent/" in text:
+            assert "slack-bot-token:" in text, (
+                f"{wf_path.name} invokes run-agent without slack-bot-token input"
+            )
+            assert "slack-channel-id:" in text, (
+                f"{wf_path.name} invokes run-agent without slack-channel-id input"
+            )
+
+
 def test_deploy_arc_yaml_manifests_parse_cleanly() -> None:
     import yaml  # type: ignore[import-untyped]
 

@@ -106,6 +106,8 @@ jobs:
           PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
           REASON: ${{ steps.preflight.outputs.reason }}
           RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           HITL_WEBHOOK_URL: ${{ secrets.HITL_WEBHOOK_URL }}
@@ -236,6 +238,8 @@ jobs:
           RUN_URL: ${{ steps.pr.outputs.run_url }}
           CI_DETAILS: ${{ steps.ci.outputs.details }}
           RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           HITL_WEBHOOK_URL: ${{ secrets.HITL_WEBHOOK_URL }}
@@ -327,6 +331,8 @@ jobs:
           langfuse-environment: ${{ vars.LANGFUSE_ENVIRONMENT || 'w5-ci-review-gate' }}
           otel-exporter-otlp-endpoint: ${{ vars.OTEL_EXPORTER_OTLP_ENDPOINT || '' }}
           hitl-backend: ${{ vars.HITL_BACKEND || '' }}
+          slack-bot-token: ${{ secrets.SLACK_BOT_TOKEN }}
+          slack-channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
           telegram-bot-token: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           telegram-chat-id: ${{ secrets.TELEGRAM_CHAT_ID }}
           hitl-webhook-url: ${{ secrets.HITL_WEBHOOK_URL }}
@@ -392,6 +398,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
           RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           HITL_WEBHOOK_URL: ${{ secrets.HITL_WEBHOOK_URL }}
@@ -436,6 +444,8 @@ jobs:
           WORKER_OUTCOME: ${{ steps.worker.outcome }}
           RUN_URL: ${{ steps.pr.outputs.run_url }}
           RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           HITL_WEBHOOK_URL: ${{ secrets.HITL_WEBHOOK_URL }}

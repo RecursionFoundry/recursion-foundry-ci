@@ -49,5 +49,8 @@ model = ""
 timeout_minutes = 120
 
 [hitl]
-backend = "github_comment"
+backend = "github_comment"          # github_comment | slack | telegram | webhook | noop
 question_timeout_seconds = 5400
+# Slack sender allowlist (Slack member IDs like "U012AB3CD"). When non-empty,
+# only replies from these users are accepted by the `slack` backend.
+# slack_allowed_user_ids = ["U012AB3CD"]

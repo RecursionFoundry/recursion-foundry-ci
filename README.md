@@ -197,7 +197,7 @@ runtime = "opencode"         # pluggable agent runtime (invoked per workflow)
 model   = ""                 # optional model override
 
 [hitl]
-backend = "github_comment"   # github_comment | telegram | webhook | noop
+backend = "github_comment"   # github_comment | slack | telegram | webhook | noop
 
 [checks]
 required = ["Tests", "Lint"] # names of the check-runs that must be green
@@ -276,7 +276,8 @@ Create and install two dedicated GitHub Apps on your repository (exact permissio
 | `REVIEWER_APP_CLIENT_ID` | Variable | ✅ | Reviewer GitHub App client ID |
 | `REVIEWER_APP_PRIVATE_KEY` | Secret | ✅ | Reviewer App private key (PEM) |
 | `LLM_API_KEY` | Secret | ✅ | Spend-capped, model-scoped LLM API key (see [`SECURITY.md`](SECURITY.md)) |
-| `HITL_BACKEND` | Variable | — | Override HITL backend: `github_comment` / `telegram` / `webhook` / `noop` |
+| `HITL_BACKEND` | Variable | — | Override HITL backend: `github_comment` / `slack` / `telegram` / `webhook` / `noop` |
+| `SLACK_BOT_TOKEN`, `SLACK_CHANNEL_ID` | Secrets | — | Slack HITL notifications + interactive `hitl-ask` (bot scopes: `chat:write`, `channels:history` / `groups:history`) |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | Secrets | — | Telegram HITL notifications |
 | `HITL_WEBHOOK_URL` | Secret | — | Webhook HITL notifications |
 | `LLM_BASE_URL` | Variable | — | OpenAI-compatible LLM gateway |
