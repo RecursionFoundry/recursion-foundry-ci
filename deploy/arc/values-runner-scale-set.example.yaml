@@ -144,7 +144,7 @@ template:
           #       name: llm-gateway-virtual-key
           #       key: LITELLM_API_KEY
           # - name: LITELLM_BASE_URL
-          #   value: "http://litellm.llm-gateway.svc.cluster.local:4000/v1"
+          #   value: "http://litellm.llm-gateway.example.svc.cluster.local:4000/v1"
         resources:
           requests:
             cpu: "500m"
