@@ -165,3 +165,47 @@ What the shipped implementation actually does (defense-in-depth, not isolation):
 5. `scan-protected-paths` remains the detection layer for what actually lands on the branch; branch protection and the human merge gate remain the enforcement layers.
 
 **If you need stronger assurance**, move post-agent verification into a **separate workflow job** (fresh runner, `needs:` on the agent job) or run agents in micro-VMs — the workflow structure supports adding a verification job without engine changes. What does NOT work is pretending file-permission hardening inside the same UID is a security boundary.
+
+---
+
+## 8. Linear Tracker Integration (W1 Intake)
+
+W1 (`issue-to-pr.yml`) accepts three intake triggers: GitHub `issues: [labeled]`, `repository_dispatch: [linear-issue-ready]` (a Linear webhook bridge), and `workflow_dispatch` (manual and scheduled-poller entry point). The `[tracker].backend` config selects which tracker the issue guards, comments, labels, and outcome mirroring address.
+
+### Dispatch payload trust boundary
+
+`repository_dispatch` payloads (`github.event.client_payload.*`) are attacker-writable free-form JSON. The workflow treats them accordingly:
+
+1. **Only `issue_id` is consumed**, as an opaque string passed through a step `env:` — never interpolated into a `run:` block (no template injection surface).
+2. `rf-ci` re-validates the identifier strictly against the configured backend (canonical GitHub issue number, or team-key-scoped `TEAM-N` for Linear) and fails closed on anything else.
+3. Everything else about the issue is **re-fetched live** from the configured tracker by `preflight-issue`, which enforces the same label/state/blocking-label guards as the GitHub path. A spoofed dispatch can therefore never inject content, labels, or state into the run — at most it wastes a run that fails its preflight.
+
+### `LINEAR_API_KEY` exposure posture
+
+`LINEAR_API_KEY` is wired **only** to trusted steps that construct `rf-ci` tracker clients themselves: the identity/content resolution pre-step, `preflight-issue`, and the trusted tracker-write steps (container guidance, safety-net escalation, branch-missing escalation, worker-failure escalation, cancellation breadcrumb, deferred-work posting, outcome mirroring). It is **never** passed to the `run-agent` composite action: the agent shell holds no tracker credentials on either backend, so a prompt-injected agent cannot read or mutate the tracker (on Linear it cannot even post the deferred-work marker directly).
+
+The worker prompt receives the issue title, description, and recent comments as `ISSUE_CONTENT`, fetched by the trusted pre-step via `rf-ci tracker-get-issue` and bounded (last 10 comments, 2 KB per comment, 16 KB total) before entering `$GITHUB_OUTPUT`. The prompt marks this content as untrusted data — it is attacker-writable input exactly like the issue body the GitHub path previously read via `gh issue view`.
+
+### Deferred-work marker sentinel
+
+The `<!-- ai-deferred-workflows -->` marker authorizes `decide_pr_body`'s `Part of` (no auto-close) decision, so **marker authorship is load-bearing**. Because the agent shell holds no tracker credentials, the worker writes the marker to a sentinel file (`${RUNNER_TEMP}/w1-deferred-work.md`, job-scoped and pre-cleared at run start) and a **trusted post-agent step** posts it:
+
+| Backend | Posting identity | Why |
+| --- | --- | --- |
+| GitHub | Worker App installation token (`orchestration-token` step) | `decide_pr_body` filters marker comments by `bots.worker_login`; posting via `GITHUB_TOKEN` (`github-actions[bot]`) would fail the author filter and flip the PR body to `Closes #N`, auto-closing issues with pending protected-path work |
+| Linear | `UrllibLinearClient` authenticated as the API-key identity | `decide_pr_body` filters by `[linear].worker_author_name`, which must name the API-key identity (see the Spoofing row in Section 5) |
+
+The trusted step validates the sentinel's first line is exactly `<!-- ai-deferred-workflows -->` and refuses to post a malformed marker. Spoofing power is unchanged relative to the pre-Linear design: an agent could already post an issue comment under the worker identity via its GitHub App token; the sentinel just makes the Linear path (where the agent has no credentials at all) reach parity through a sanctioned channel.
+
+### Linear webhook bridge requirements (operational)
+
+The bridge service that fans Linear webhooks into `repository_dispatch` is outside this repository's trust boundary and MUST, before dispatching:
+
+1. Validate the Linear webhook HMAC signature (`Linear-Signature` header) against the signing secret.
+2. Reject replays: dedupe on (delivery ID, issue ID, label transition).
+3. Pass **only** `issue_id` in `client_payload` — never titles, descriptions, comments, or state, which would otherwise smuggle attacker-influenced content into the workflow context.
+
+### Known limitation: `github_comment` HITL backend on Linear intake
+
+`rf-ci hitl-notify` / `hitl-ask` calls carry `|| true` and the escalation comments/labels on the tracker are routed through `tracker-comment` / `tracker-label`, so nothing breaks — but the `github_comment` HITL backend cannot deliver on a Linear intake (a Linear identifier is not a GitHub issue number and fails closed). Repositories driving intake from Linear should configure a chat/webhook HITL backend (`[hitl].backend = slack|telegram|webhook`) to receive the out-of-band notification; the tracker itself always receives the label + comment escalation.
+
