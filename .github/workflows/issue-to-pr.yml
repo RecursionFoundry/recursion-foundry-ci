@@ -101,6 +101,10 @@ jobs:
       - name: Resolve issue identity and content (trusted tracker fetch)
         id: issue
         env:
+          # The GitHub tracker adapter (UrllibGitHubClient.from_env) reads
+          # GH_TOKEN/GITHUB_TOKEN from the process environment; without it
+          # tracker-get-issue fails closed with an empty-token error.
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT_ISSUE_ID: ${{ github.event.issue.number || inputs.issue_id || github.event.client_payload.issue_id }}
           LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
           CONTENT_CAP: '16000'

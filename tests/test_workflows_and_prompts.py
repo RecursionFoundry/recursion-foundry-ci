@@ -404,6 +404,21 @@ def test_w1_multi_trigger_linear_intake_invariants() -> None:
             trusted_linear_steps += 1
     assert trusted_linear_steps >= 3, "Expected LINEAR_API_KEY on trusted tracker steps"
 
+    # 5b. Every step invoking rf-ci commands that hit the tracker/API must set
+    #     a GitHub token: the adapters read GH_TOKEN/GITHUB_TOKEN from the
+    #     environment and fail closed on an empty token (missed live on run
+    #     46290329056, where the tracker-fetch step errored before preflight
+    #     could even run). Offline commands (validate-config) are exempt.
+    token_requiring = re.compile(r"\b(tracker-|preflight-issue|decide-pr-body|scan-protected-paths|hitl-notify)")
+    for step in _iter_steps_from_parsed(w1):
+        run_cmd = str(step.get("run") or "").replace("\\\n", " ")
+        if not any("rf-ci" in line and token_requiring.search(line) for line in run_cmd.split("\n")):
+            continue
+        env = step.get("env") or {}
+        assert "GH_TOKEN" in env, (
+            f"Step {step.get('name')!r} calls a token-requiring rf-ci command without GH_TOKEN in env"
+        )
+
     # 6. Mirroring NEVER re-applies the ready-for-work label: the only
     #    ready-label mutation on the tracker issue is a removal.
     mirror = next(s for s in _iter_steps_from_parsed(w1) if s.get("id") == "mirror")
