@@ -21,8 +21,8 @@ Every complex condition — pagination, timestamp staleness, review-round counti
 
 Interactive/manual sessions bypass the W2/W3 gates, so their GitHub review
 activity hits the same `pull_request_review.submitted` triggers directly. Two
-rules keep manual sessions from polluting the loop (full protocol in
-`.opencode/skills/pr-review/SKILL.md`, *"Session hygiene"*):
+rules keep manual sessions from polluting the loop (full protocol ships in
+`.opencode/skills/pr-review/SKILL.md`, *"Session hygiene"*, via #16):
 
 1. **Identity-collision abort:** before reviewing, compare the session identity
    (`gh api user --jq .login`) against the PR author. On collision, abort — a
