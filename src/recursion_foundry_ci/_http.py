@@ -49,7 +49,9 @@ class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
 
     urllib's default handler copies request headers (including `Authorization:
     Bearer ...`) to every redirect target up to its hop limit; a hostile or
-    compromised upstream endpoint could otherwise harvest the token.
+    compromised upstream endpoint could otherwise harvest the token. "Same
+    origin" means scheme AND host: an https->http redirect to the same host is
+    a plaintext downgrade and must strip the credential too.
     """
 
     def redirect_request(
@@ -62,11 +64,11 @@ class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
         newurl: str,
     ) -> urllib.request.Request | None:
         new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if new_req is not None:
-            origin = urllib.parse.urlsplit(req.full_url)
-            target = urllib.parse.urlsplit(newurl)
-            if (origin.netloc.lower() or "") != (target.netloc.lower() or ""):
-                with contextlib.suppress(KeyError):
-                    del new_req.headers["Authorization"]
-                    del new_req.headers["Authorization".lower()]
+        if new_req is not None and not _is_same_origin(newurl, req.full_url):
+            # Two separate suppress blocks: failing to delete one header
+            # variant must not skip the other.
+            with contextlib.suppress(KeyError):
+                del new_req.headers["Authorization"]
+            with contextlib.suppress(KeyError):
+                del new_req.headers["authorization"]
         return new_req

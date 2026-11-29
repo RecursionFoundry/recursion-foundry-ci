@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import io
 import itertools
 import json
@@ -111,6 +112,7 @@ def _issue_payload(**overrides: Any) -> dict[str, Any]:
         "title": "Issue 42",
         "description": "Body of issue 42",
         "url": "https://linear.example/REC-42",
+        "team": {"key": "REC"},
         "state": {"name": "In Progress", "type": "started"},
         "labels": {"nodes": [{"name": "Ready for work"}]},
     }
@@ -197,6 +199,40 @@ def test_http_api_url_rejected_fail_closed() -> None:
     with pytest.raises(LinearAPIError, match="https://"):
         UrllibLinearClient(
             api_key="lin_api_test-key", team_key="REC", api_url="http://api.linear.example"
+        )
+
+
+@pytest.mark.parametrize("bad_key", [None, 123, ["lin_api_x"]])
+def test_non_string_api_key_rejected_fail_closed(bad_key: Any) -> None:
+    with pytest.raises(LinearAPIError, match="API key is required"):
+        UrllibLinearClient(api_key=bad_key, team_key="REC")
+
+
+def test_api_key_with_control_characters_rejected_fail_closed() -> None:
+    # A CR/LF inside the Authorization header is a header-injection vector.
+    with pytest.raises(LinearAPIError, match="control characters"):
+        UrllibLinearClient(api_key="lin_api_a\r\nX-Injected: yes", team_key="REC")
+
+
+def test_non_string_team_key_rejected_fail_closed() -> None:
+    with pytest.raises(LinearAPIError, match="team_key is required"):
+        UrllibLinearClient(api_key="lin_api_test-key", team_key=None)
+
+
+@pytest.mark.parametrize(
+    "bad_url", ["https://", "http://api.linear.example", None, "https://host\r\n"]
+)
+def test_invalid_api_url_rejected_fail_closed(bad_url: Any) -> None:
+    # Hostless https:// URLs and control characters would fail later with
+    # uncaught ValueError/InvalidURL inside urllib; reject in-hierarchy.
+    with pytest.raises(LinearAPIError, match="https://"):
+        UrllibLinearClient(api_key="lin_api_test-key", team_key="REC", api_url=bad_url)
+
+
+def test_user_agent_with_control_characters_rejected_fail_closed() -> None:
+    with pytest.raises(LinearAPIError, match="user agent"):
+        UrllibLinearClient(
+            api_key="lin_api_test-key", team_key="REC", user_agent="rf\r\nInjected: 1"
         )
 
 
@@ -287,6 +323,13 @@ def test_opener_strips_authorization_on_cross_origin_redirect() -> None:
     )
     assert same is not None
     assert same.headers.get("Authorization") == "lin_api_test-key"
+    # Same host but https->http is a plaintext downgrade: the credential must
+    # still be stripped.
+    downgrade = handler.redirect_request(
+        original, None, 302, "Found", {}, "http://api.linear.example/graphql"
+    )
+    assert downgrade is not None
+    assert "Authorization" not in downgrade.headers
 
 
 # ---------------------------------------------------------------------------
@@ -317,24 +360,25 @@ def test_http_404_surfaces_as_tracker_not_found(monkeypatch: pytest.MonkeyPatch)
 def test_graphql_entity_not_found_error_surfaces_as_tracker_not_found(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    errors = [
+        {
+            "message": "Entity not found",
+            "extensions": {"type": "EntityNotFoundError"},
+        }
+    ]
+
     def fake_urlopen(req: Any) -> _FakeResponse:
-        return _FakeResponse(
-            {
-                "data": {"issue": None},
-                "errors": [
-                    {
-                        "message": "Entity not found",
-                        "extensions": {"type": "EntityNotFoundError"},
-                    }
-                ],
-            }
-        )
+        return _FakeResponse({"data": {"issue": None}, "errors": errors})
 
     client = _patch_client(monkeypatch, fake_urlopen)
     with pytest.raises(LinearNotFoundError, match="not found") as excinfo:
         client.get_issue("REC-42")
     assert excinfo.value.status_code == 404
     assert isinstance(excinfo.value, LinearAPIError)
+    # Scoped translation (inside get_issue) preserves the raw GraphQL errors
+    # and URL context for diagnostics.
+    assert excinfo.value.errors == errors
+    assert excinfo.value.url == "https://api.linear.app/graphql"
 
 
 def test_graphql_errors_raise_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -404,6 +448,45 @@ def test_timeout_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
         client.get_issue("REC-42")
 
 
+def test_http_400_with_entity_not_found_body_surfaces_as_not_found(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_urlopen(req: Any) -> _FakeResponse:
+        # Linear's endpoint can put GraphQL errors inside an HTTP 400 body;
+        # a missing entity there must still surface as not-found.
+        raise _http_error(req, 400, b'{"errors": [{"message": "Entity not found: Issue"}]}')
+
+    client = _patch_client(monkeypatch, fake_urlopen)
+    with pytest.raises(LinearNotFoundError) as excinfo:
+        client.get_issue("REC-42")
+    assert excinfo.value.status_code == 404
+
+
+def test_http_400_with_generic_graphql_errors_attaches_errors_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_urlopen(req: Any) -> _FakeResponse:
+        raise _http_error(req, 400, b'{"errors": [{"message": "validation failed"}]}')
+
+    client = _patch_client(monkeypatch, fake_urlopen)
+    with pytest.raises(LinearAPIError, match="HTTP 400") as excinfo:
+        client.get_issue("REC-42")
+    assert not isinstance(excinfo.value, LinearNotFoundError)
+    assert excinfo.value.errors == [{"message": "validation failed"}]
+    assert excinfo.value.status_code == 400
+
+
+def test_connection_dropped_mid_read_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_urlopen(req: Any) -> _FakeResponse:
+        # http.client protocol failures (RemoteDisconnected, IncompleteRead,
+        # BadStatusLine) are neither URLError nor TimeoutError.
+        raise http.client.IncompleteRead(b"partial")
+
+    client = _patch_client(monkeypatch, fake_urlopen)
+    with pytest.raises(LinearAPIError, match="connection error"):
+        client.get_issue("REC-42")
+
+
 # ---------------------------------------------------------------------------
 # get_issue normalization
 # ---------------------------------------------------------------------------
@@ -434,6 +517,28 @@ def test_get_issue_non_terminal_state_types_are_open(
     payload = _issue_payload(state={"name": state_type.title(), "type": state_type})
     client = _patch_client(monkeypatch, lambda req: _FakeResponse(_ok_issue(payload)))
     assert client.get_issue("REC-42").is_open is True
+
+
+@pytest.mark.parametrize("state_type", ["shelved", "triage", {"x": 1}, 7, True])
+def test_get_issue_unrecognized_state_types_fail_closed(
+    monkeypatch: pytest.MonkeyPatch, state_type: Any
+) -> None:
+    # `is_open` is an ALLOWLIST: a future/unknown state type (or a non-string
+    # hostile payload) must not reopen an issue.
+    payload = _issue_payload(state={"name": "?", "type": state_type})
+    client = _patch_client(monkeypatch, lambda req: _FakeResponse(_ok_issue(payload)))
+    assert client.get_issue("REC-42").is_open is False
+
+
+def test_get_issue_rejects_cross_team_issue_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # `issue(id:)` is workspace-global; without a team check a wrong-team
+    # identifier (or foreign UUID) could be read and mutated cross-team.
+    payload = _issue_payload(identifier="OTHER-7", team={"key": "OTHER"})
+    client = _patch_client(monkeypatch, lambda req: _FakeResponse(_ok_issue(payload)))
+    with pytest.raises(LinearAPIError, match="refusing cross-team access"):
+        client.get_issue("OTHER-7")
 
 
 @pytest.mark.parametrize("state_type", ["completed", "canceled", "duplicate"])
@@ -510,6 +615,27 @@ def test_identifier_uuid_cache_serves_mutations_without_refetch(
     # The second reference of "REC-42" is served from the identifier cache:
     # only ONE IssueById round-trip is ever issued per identifier.
     assert len([1 for _, p in calls if _op_name(p) == "IssueById"]) == 1
+
+
+def test_uuid_reference_is_team_verified_before_first_mutation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[Any, dict[str, Any]]] = []
+    routes = {
+        "IssueById": _ok_issue(),
+        "IssueLabels": _labels_response(),
+        "IssueUpdate": {"data": {"issueUpdate": {"success": True}}},
+    }
+    client = _routed_client(monkeypatch, routes, calls)
+    client.remove_label(ISSUE_UUID, "ai-pr")
+    # A UUID takes NO unchecked fast path: the first use of any reference is
+    # verified through get_issue (team scope) before mutating.
+    assert [_op_name(p) for _, p in calls] == ["IssueLabels", "IssueById", "IssueUpdate"]
+    calls.clear()
+    client.remove_label(ISSUE_UUID, "epic")
+    # The verified UUID and the label ids are both cached: only the mutation
+    # round-trip remains.
+    assert [_op_name(p) for _, p in calls] == ["IssueUpdate"]
 
 
 # ---------------------------------------------------------------------------
@@ -671,7 +797,7 @@ def test_list_issue_comments_normalizes_marker_contract(
         },
         {
             "id": "c4",
-            "body": "display wins",
+            "body": "immutable id wins",
             "createdAt": None,
             "url": None,
             "user": {"id": "u2", "name": "Name", "displayName": "Display"},
@@ -685,6 +811,31 @@ def test_list_issue_comments_normalizes_marker_contract(
             "user": None,
             "botActor": {"id": "b1", "name": "ci-worker[app]"},
         },
+        # botActor wins even when a user object is present: the app is the
+        # author of record for app-posted comments.
+        {
+            "id": "c5",
+            "body": "app via bot",
+            "createdAt": None,
+            "url": None,
+            "user": {"id": "u3", "name": "Human", "displayName": "Human D"},
+            "botActor": {"id": "b2", "name": "ci-worker[app]"},
+        },
+        # Mutable display names must never shadow the immutable identity: a
+        # spoofed displayName cannot become the marker author identity.
+        {
+            "id": "c6",
+            "body": "spoof attempt",
+            "createdAt": None,
+            "url": None,
+            "user": {
+                "id": "u9",
+                "name": "Bob",
+                "displayName": "ci-worker[bot]",
+                "email": "real@example.com",
+            },
+            "botActor": None,
+        },
         {"id": "c3", "body": None, "createdAt": None, "url": None, "user": None, "botActor": None},
     ]
     calls: list[tuple[Any, dict[str, Any]]] = []
@@ -695,15 +846,17 @@ def test_list_issue_comments_normalizes_marker_contract(
     client = _routed_client(monkeypatch, routes, calls)
     comments = client.list_issue_comments("REC-42")
     # markers.py reads exactly comment["user"]["login"], ["body"], ["created_at"].
-    assert comments[0]["user"] == {"login": "Jane Doe"}
+    assert comments[0]["user"] == {"login": "j@example.com"}
     assert comments[0]["body"] == "marker: approved"
     assert comments[0]["created_at"] == "2026-11-28T00:00:00Z"
-    assert comments[1]["user"] == {"login": "Display"}
+    assert comments[1]["user"] == {"login": "u2"}
     # OAuth-app comments carry no user; botActor.name is the author identity.
     assert comments[2]["user"] == {"login": "ci-worker[app]"}
-    assert comments[3]["user"] == {"login": ""}
-    assert comments[3]["body"] == ""
-    assert comments[3]["created_at"] == ""
+    assert comments[3]["user"] == {"login": "ci-worker[app]"}
+    assert comments[4]["user"] == {"login": "real@example.com"}
+    assert comments[5]["user"] == {"login": ""}
+    assert comments[5]["body"] == ""
+    assert comments[5]["created_at"] == ""
 
 
 def test_list_issue_comments_paginates_with_cursors(
@@ -734,6 +887,22 @@ def test_list_issue_comments_rejects_non_object_entries_fail_closed(
     }
     client = _routed_client(monkeypatch, routes, [])
     with pytest.raises(LinearAPIError, match="non-object entry"):
+        client.list_issue_comments("REC-42")
+
+
+def test_list_issue_comments_on_deleted_cached_issue_raises_not_found(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[Any, dict[str, Any]]] = []
+    routes = {
+        "IssueById": _ok_issue(),
+        "IssueComments": {"data": {"issue": None}},
+    }
+    client = _routed_client(monkeypatch, routes, calls)
+    client.get_issue("REC-42")  # caches identifier -> UUID
+    # The issue is deleted AFTER caching: `issue: null` without GraphQL
+    # errors must surface as not-found, not a generic envelope error.
+    with pytest.raises(LinearNotFoundError, match="not found"):
         client.list_issue_comments("REC-42")
 
 
@@ -783,6 +952,8 @@ def test_post_issue_comment_requires_non_empty_body() -> None:
     client = UrllibLinearClient(api_key="lin_api_test-key", team_key="REC")
     with pytest.raises(LinearAPIError, match="non-empty body"):
         client.post_issue_comment("REC-42", "")
+    with pytest.raises(LinearAPIError, match="non-empty body"):
+        client.post_issue_comment("REC-42", "   ")
 
 
 def test_add_labels_uses_added_label_ids_with_team_and_workspace_labels(
@@ -828,6 +999,55 @@ def test_team_labels_shadow_same_named_workspace_labels(
     assert updates[0]["input"] == {"addedLabelIds": ["team-label-id"]}
 
 
+def test_label_listing_filters_team_workspace_and_groups_server_side(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[Any, dict[str, Any]]] = []
+    routes = {
+        "IssueById": _ok_issue(),
+        "IssueLabels": _labels_response(),
+        "IssueUpdate": {"data": {"issueUpdate": {"success": True}}},
+    }
+    client = _routed_client(monkeypatch, routes, calls)
+    client.add_labels("REC-42", ["ai-pr"])
+    variables = [p["variables"] for _, p in calls if _op_name(p) == "IssueLabels"][0]
+    # Server-side scoping keeps large workspaces inside MAX_PAGES and keeps
+    # label groups (unassignable via addedLabelIds) out of the listing.
+    assert variables["filter"] == {
+        "isGroup": {"eq": False},
+        "or": [{"team": {"key": {"eq": "REC"}}}, {"team": {"null": True}}],
+    }
+
+
+def test_malformed_and_foreign_team_labels_are_skipped_not_misclassified(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    routes = {
+        "IssueById": _ok_issue(),
+        "IssueLabels": {
+            "data": {
+                "issueLabels": _conn(
+                    [
+                        {"id": "lab-weird", "name": "weird", "team": {"key": None}},
+                        {"id": "lab-foreign", "name": "foreign", "team": {"key": "OTHER"}},
+                        {"id": TEAM_LABEL_ID, "name": "ai-pr", "team": {"key": "REC"}},
+                    ]
+                )
+            }
+        },
+        "IssueUpdate": {"data": {"issueUpdate": {"success": True}}},
+    }
+    client = _routed_client(monkeypatch, routes, [])
+    client.add_labels("REC-42", ["ai-pr"])  # team label resolves fine
+    # A team dict with a null key is neither workspace nor ours; a foreign
+    # team's label is not ours. Both must resolve to nothing, never to a
+    # wrong id.
+    with pytest.raises(LinearAPIError, match="does not exist"):
+        client.add_labels("REC-42", ["weird"])
+    with pytest.raises(LinearAPIError, match="does not exist"):
+        client.add_labels("REC-42", ["foreign"])
+
+
 def test_add_labels_unknown_label_fails_closed_without_mutation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -849,6 +1069,55 @@ def test_add_labels_empty_list_is_noop() -> None:
     assert client.add_labels("REC-42", []) is None
 
 
+def test_add_labels_dedupes_repeated_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[Any, dict[str, Any]]] = []
+    routes = {
+        "IssueById": _ok_issue(),
+        "IssueLabels": _labels_response(),
+        "IssueUpdate": {"data": {"issueUpdate": {"success": True}}},
+    }
+    client = _routed_client(monkeypatch, routes, calls)
+    client.add_labels("REC-42", ["ai-pr", "ai-pr", "epic"])
+    updates = [p["variables"] for _, p in calls if _op_name(p) == "IssueUpdate"]
+    assert updates[0]["input"] == {"addedLabelIds": [TEAM_LABEL_ID, WORKSPACE_LABEL_ID]}
+
+
+def test_add_labels_rejects_bare_string_and_non_string_items(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[Any, dict[str, Any]]] = []
+    routes = {
+        "IssueById": _ok_issue(),
+        "IssueLabels": _labels_response(),
+        "IssueUpdate": {"data": {"issueUpdate": {"success": True}}},
+    }
+    client = _routed_client(monkeypatch, routes, calls)
+    # A bare string would iterate per-character into bogus label names.
+    with pytest.raises(LinearAPIError, match="requires a list"):
+        client.add_labels("REC-42", "ai-pr")
+    with pytest.raises(LinearAPIError, match="must be strings"):
+        client.add_labels("REC-42", [42])
+    assert calls == []  # guards fire before any transport activity
+
+
+def test_mutation_entity_not_found_stays_generic_api_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    routes = {
+        "IssueById": _ok_issue(),
+        "IssueLabels": _labels_response(),
+        # A deleted LABEL surfaces the same "Entity not found" GraphQL error
+        # as a deleted issue; translating it globally would make callers
+        # conclude the ISSUE is gone (status_code 404).
+        "IssueUpdate": {"errors": [{"message": "Entity not found: IssueLabel"}]},
+    }
+    client = _routed_client(monkeypatch, routes, [])
+    with pytest.raises(LinearAPIError, match="GraphQL error") as excinfo:
+        client.add_labels("REC-42", ["ai-pr"])
+    assert not isinstance(excinfo.value, LinearNotFoundError)
+    assert excinfo.value.errors == [{"message": "Entity not found: IssueLabel"}]
+
+
 def test_remove_label_uses_removed_label_ids(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[tuple[Any, dict[str, Any]]] = []
     routes = {
@@ -862,18 +1131,20 @@ def test_remove_label_uses_removed_label_ids(monkeypatch: pytest.MonkeyPatch) ->
     assert updates[0]["input"] == {"removedLabelIds": [TEAM_LABEL_ID]}
 
 
-def test_remove_label_accepts_uuid_reference_without_lookup(
+def test_remove_label_with_cached_uuid_needs_no_lookup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[tuple[Any, dict[str, Any]]] = []
     routes = {
+        "IssueById": _ok_issue(),
         "IssueLabels": _labels_response(),
         "IssueUpdate": {"data": {"issueUpdate": {"success": True}}},
     }
     client = _routed_client(monkeypatch, routes, calls)
-    # A UUID reference needs no IssueById resolution round-trip.
+    client.get_issue("REC-42")  # caches identifier AND uuid -> UUID
     client.remove_label(ISSUE_UUID, "ai-pr")
-    assert not [1 for _, p in calls if _op_name(p) == "IssueById"]
+    # Once the UUID is verified/cached, a UUID reference needs no IssueById.
+    assert [_op_name(p) for _, p in calls] == ["IssueById", "IssueLabels", "IssueUpdate"]
 
 
 def test_set_workflow_state_posts_resolved_state_id(

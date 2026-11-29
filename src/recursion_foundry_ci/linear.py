@@ -17,10 +17,12 @@ refused (fail-closed) instead of silently dropping the mutation.
 from __future__ import annotations
 
 import contextlib
+import http.client
 import json
 import os
 import re
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
 
@@ -33,20 +35,23 @@ from recursion_foundry_ci.tracker import (
     TrackerNotFoundError,
 )
 
-# Per-page `first` argument for every connection traversal. Linear's default
-# page size is 50; requesting it explicitly keeps page math stable.
-_PAGE_SIZE = 50
+# All connection traversals below request `first: 50` — Linear's default
+# maximum page size — and the page math assumes it consistently.
 
-# Linear state *types* that mean an issue is no longer actionable. Everything
-# else (`backlog`, `unstarted`, `started`) counts as open. The list is
-# serialized into the `IssueFilter.state.type.nin` server-side filter and
-# re-checked client-side during normalization.
+# Linear state *types* whose issues remain actionable. This is an ALLOWLIST:
+# an unrecognized or future state type must not count as open (fail-closed),
+# which also mirrors the default of `LinearConfig.intake_allowed_state_types`.
+_OPEN_STATE_TYPES: frozenset[str] = frozenset({"backlog", "unstarted", "started"})
+
+# Linear state *types* that mean an issue is no longer actionable, serialized
+# into the `IssueFilter.state.type.nin` server-side filter. Kept as the exact
+# complement of `_OPEN_STATE_TYPES` among Linear's known state types.
 _CLOSED_STATE_TYPES: tuple[str, ...] = ("completed", "canceled", "duplicate")
 
-# Canonical Linear UUID shape; identifiers like "REC-42" never match.
-_UUID_RE = re.compile(
-    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
-)
+# Control characters are rejected in header-bearing strings: a CR/LF inside an
+# api key or user agent is a header-injection vector that urllib would only
+# raise deep inside http.client (and a crafted one could smuggle headers).
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 _QUERY_ISSUE = """
 query IssueById($id: String!) {
@@ -56,6 +61,9 @@ query IssueById($id: String!) {
     title
     description
     url
+    team {
+      key
+    }
     state {
       name
       type
@@ -126,8 +134,8 @@ query IssueComments($id: String!, $after: String) {
 """
 
 _QUERY_LABELS = """
-query IssueLabels($after: String) {
-  issueLabels(first: 50, after: $after) {
+query IssueLabels($filter: IssueLabelFilter!, $after: String) {
+  issueLabels(filter: $filter, first: 50, after: $after) {
     nodes {
       id
       name
@@ -264,7 +272,10 @@ def _normalize_linear_issue(data: dict[str, Any]) -> TrackerIssue:
     raw_state = data.get("state")
     state = raw_state if isinstance(raw_state, dict) else {}
     state_name = str(state.get("name") or "")
-    state_type = str(state.get("type") or "").lower()
+    raw_state_type = state.get("type")
+    # Non-string types (hostile payloads) degrade to "" instead of being
+    # str()-coerced into a truthy garbage value that could pass the allowlist.
+    state_type = raw_state_type.lower() if isinstance(raw_state_type, str) else ""
     # `or ""` on every free-form field keeps JSON nulls from stringify-ing as
     # the literal string "None" (same guard as the GitHub normalizer).
     return TrackerIssue(
@@ -273,9 +284,9 @@ def _normalize_linear_issue(data: dict[str, Any]) -> TrackerIssue:
         title=str(data.get("title") or ""),
         description=str(data.get("description") or ""),
         url=str(data.get("url") or ""),
-        # An unparseable/absent state must not reopen an issue (fail-closed):
-        # only a recognized non-terminal type counts as open.
-        is_open=bool(state_type) and state_type not in _CLOSED_STATE_TYPES,
+        # An unparseable, absent, or unrecognized state must not reopen an
+        # issue (fail-closed): only a recognized actionable type counts.
+        is_open=state_type in _OPEN_STATE_TYPES,
         state_name=state_name,
         state_type=state_type,
         labels=_normalize_linear_labels(data.get("labels")),
@@ -285,21 +296,29 @@ def _normalize_linear_issue(data: dict[str, Any]) -> TrackerIssue:
 def _normalize_comment_author(raw: dict[str, Any]) -> str:
     """Resolve a Linear comment author to one login-shaped string.
 
-    Precedence: `user.displayName`, `user.name`, `user.email`, `user.id`, then
-    `botActor.name` (OAuth-app comments carry no `user`), else `""`. This is
-    the identity `markers.py` compares against the configured worker author.
+    Precedence favors stable identity over mutable display names, because this
+    string is the author identity `markers.py` compares against:
+
+    1. `botActor.name` — OAuth-app comments carry no `user`; the app name is
+       the identity the configured worker posts orchestration markers under.
+    2. `user.email`, then `user.id` — immutable per user.
+    3. `user.name`, then `user.displayName` — MUTABLE display names, last
+       resort only. Any workspace user can set theirs to an arbitrary string
+       (including a bot's name), so they must never be the trusted marker
+       author identity; operators who need a human identity should configure
+       `worker_author_name` as that user's email or id.
     """
-    user = raw.get("user")
-    if isinstance(user, dict):
-        for key in ("displayName", "name", "email", "id"):
-            value = user.get(key)
-            if isinstance(value, str) and value.strip():
-                return value.strip()
     bot_actor = raw.get("botActor")
     if isinstance(bot_actor, dict):
         name = bot_actor.get("name")
         if isinstance(name, str) and name.strip():
             return name.strip()
+    user = raw.get("user")
+    if isinstance(user, dict):
+        for key in ("email", "id", "name", "displayName"):
+            value = user.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
     return ""
 
 
@@ -343,17 +362,31 @@ class UrllibLinearClient:
         timeout_s: int = DEFAULT_TIMEOUT_S,
         user_agent: str = "recursion-foundry-ci/0.1.0",
     ) -> None:
-        if not api_key or not api_key.strip():
+        if not isinstance(api_key, str) or not api_key.strip():
             raise LinearAPIError("Linear API key is required and cannot be empty")
+        if _CONTROL_CHARS_RE.search(api_key):
+            # A control character in the header value is a header-injection
+            # vector; reject it here instead of failing deep inside http.client.
+            raise LinearAPIError("Linear API key must not contain control characters")
         self._api_key = api_key.strip()
-        if not team_key or not team_key.strip():
+        if not isinstance(team_key, str) or not team_key.strip():
             # A client without a team key cannot scope ready-issue listings or
             # resolve workflow states; refuse instead of degrading silently.
             raise LinearAPIError("Linear team_key is required and cannot be empty")
         self._team_key = team_key.strip()
-        if not api_url.lower().startswith("https://"):
+        if not isinstance(api_url, str) or not api_url.lower().startswith("https://"):
             # The API key must never be sent over plaintext transport.
             raise LinearAPIError(f"Linear API URL must use https:// (got {api_url!r})")
+        parsed_url = urllib.parse.urlsplit(api_url)
+        if not parsed_url.netloc or _CONTROL_CHARS_RE.search(api_url):
+            # "https://" without a host would fail later with an uncaught
+            # ValueError inside urllib; reject it (and control characters)
+            # inside the error hierarchy at construction.
+            raise LinearAPIError(
+                f"Linear API URL must be an https:// URL with a host (got {api_url!r})"
+            )
+        if not isinstance(user_agent, str) or _CONTROL_CHARS_RE.search(user_agent):
+            raise LinearAPIError("Linear user agent must be a plain string")
         self._api_url = api_url.rstrip("/")
         self._timeout_s = timeout_s
         self._user_agent = user_agent
@@ -433,10 +466,11 @@ class UrllibLinearClient:
     def graphql(self, query: str, variables: dict[str, Any] | None = None) -> dict[str, Any]:
         """Execute a GraphQL operation against the configured API URL (fail-closed).
 
-        Every failure mode — HTTP error, network/timeout failure, empty or
-        invalid JSON, a non-object envelope, a missing `data` object, and a
-        non-empty GraphQL `errors` array — raises `LinearAPIError` (or
-        `LinearNotFoundError` when Linear reports an entity not found).
+        Every failure mode — HTTP error, network/timeout/connection failure,
+        empty or invalid JSON, a non-object envelope, a missing `data` object,
+        and a non-empty GraphQL `errors` array — raises `LinearAPIError` with
+        the errors payload attached. Not-found classification is deliberately
+        scoped to the issue-resolution call sites, not done here.
         """
         payload: dict[str, Any] = {"query": query}
         if variables is not None:
@@ -461,11 +495,29 @@ class UrllibLinearClient:
                     url=self._api_url,
                     body=err_body,
                 ) from exc
+            # Linear's endpoint can surface GraphQL errors inside an HTTP
+            # error body (e.g. HTTP 400 carrying an `errors` array). Parse and
+            # ATTACH them so issue-resolution call sites can classify — but
+            # classification stays scoped to those sites: a deleted *label*
+            # behind HTTP 400 must not read as a missing *issue*.
+            body_errors: list[dict[str, Any]] | None = None
+            with contextlib.suppress(ValueError):
+                parsed_body = json.loads(err_body)
+                if (
+                    isinstance(parsed_body, dict)
+                    and isinstance(parsed_body.get("errors"), list)
+                    and parsed_body["errors"]
+                ):
+                    body_errors = [
+                        item if isinstance(item, dict) else {"message": str(item)}
+                        for item in parsed_body["errors"]
+                    ]
             raise LinearAPIError(
                 f"Linear API {self._api_url} failed with HTTP {exc.code}: {err_body or exc.reason}",
                 status_code=exc.code,
                 url=self._api_url,
                 body=err_body,
+                errors=body_errors,
             ) from exc
         except urllib.error.URLError as exc:
             raise LinearAPIError(
@@ -475,6 +527,15 @@ class UrllibLinearClient:
         except TimeoutError as exc:
             raise LinearAPIError(
                 f"Linear API {self._api_url} timed out after {self._timeout_s}s",
+                url=self._api_url,
+            ) from exc
+        except (http.client.HTTPException, OSError) as exc:
+            # `http.client` raises protocol-level failures mid-read
+            # (RemoteDisconnected, IncompleteRead, BadStatusLine) and the
+            # socket/SSL layers raise OSErrors that are neither URLError nor
+            # TimeoutError; none of them may escape the tracker hierarchy.
+            raise LinearAPIError(
+                f"Linear API {self._api_url} connection error: {exc}",
                 url=self._api_url,
             ) from exc
 
@@ -502,17 +563,16 @@ class UrllibLinearClient:
         if raw_errors:
             if not isinstance(raw_errors, list):
                 raw_errors = [{"message": str(raw_errors)}]
-            if self._entity_not_found(raw_errors):
-                raise LinearNotFoundError(
-                    f"Linear GraphQL entity not found: {raw_errors}",
-                    url=self._api_url,
-                    body=json.dumps(decoded),
-                    errors=raw_errors,
-                )
+            # Classification is deliberately NOT done here. An "Entity not
+            # found" error is only meaningful as a missing *issue* at the
+            # issue-resolution call sites (`get_issue`, `list_issue_comments`);
+            # translating it globally would let a deleted label or workflow
+            # state (surfaces the same error) read as a missing issue.
             raise LinearAPIError(
                 f"Linear GraphQL error(s): {raw_errors}",
                 status_code=status,
                 url=self._api_url,
+                body=json.dumps(decoded),
                 errors=raw_errors,
             )
         data = decoded.get("data")
@@ -532,6 +592,7 @@ class UrllibLinearClient:
         source: str,
         variables: dict[str, Any] | None = None,
         max_items: int | None = None,
+        root_entity: str | None = None,
     ) -> list[dict[str, Any]]:
         """Follow a GraphQL cursor connection until exhausted (fail-closed).
 
@@ -539,7 +600,9 @@ class UrllibLinearClient:
         (e.g. `("issue", "comments")`). Every hop must carry a fresh non-empty
         `endCursor`; a repeated cursor or exceeding `MAX_PAGES` aborts the
         traversal instead of looping. `max_items=0` short-circuits to `[]`
-        without network I/O.
+        without network I/O. When `root_entity` is set, a null FIRST path node
+        (e.g. `issue: null` without GraphQL errors — Linear's silent
+        not-found) raises `LinearNotFoundError`.
         """
         if max_items == 0:
             return []
@@ -557,14 +620,20 @@ class UrllibLinearClient:
             page_vars["after"] = cursor
             data = self.graphql(query, page_vars)
             connection: Any = data
-            for key in node_path:
-                connection = connection.get(key) if isinstance(connection, dict) else None
-                if connection is None:
-                    break
-            if not isinstance(connection, dict):
-                raise LinearAPIError(
-                    f"Expected connection object at {'.'.join(node_path)!r} for {source}"
-                )
+            for depth, key in enumerate(node_path):
+                if not isinstance(connection, dict):
+                    raise LinearAPIError(
+                        f"Expected connection object at {'.'.join(node_path)!r} for {source}"
+                    )
+                nested = connection.get(key)
+                if nested is None:
+                    if depth == 0 and root_entity is not None:
+                        raise LinearNotFoundError(f"Linear {root_entity} for {source} not found")
+                    raise LinearAPIError(
+                        f"Expected connection object at "
+                        f"{'.'.join(node_path[: depth + 1])!r} for {source}"
+                    )
+                connection = nested
             nodes = connection.get("nodes")
             if not isinstance(nodes, list):
                 raise LinearAPIError(f"Expected nodes list for {source}")
@@ -601,8 +670,12 @@ class UrllibLinearClient:
         """Resolve a Linear issue reference (UUID or identifier) to the UUID.
 
         Mutations key on the UUID; `issue(id:)` accepts both forms, so the
-        UUID is resolved once via `get_issue` and cached per instance. Unknown
-        references surface as `LinearNotFoundError`.
+        UUID is resolved once via `get_issue` and cached per instance under
+        the caller's reference form. UUIDs take NO unchecked fast path: the
+        first use of any reference goes through `get_issue`, which enforces
+        team scope — a foreign UUID must never be readable or mutable. Later
+        uses of the same reference are cache hits. Unknown references surface
+        as `LinearNotFoundError`.
         """
         if not isinstance(issue_id, str) or not issue_id.strip():
             raise LinearNotFoundError(f"Linear issue id is required, got {issue_id!r}")
@@ -610,8 +683,6 @@ class UrllibLinearClient:
         cached = self._issue_uuids.get(stripped)
         if cached:
             return cached
-        if _UUID_RE.fullmatch(stripped):
-            return stripped
         issue = self.get_issue(stripped)
         if not issue.id:
             raise LinearNotFoundError(f"Linear issue {stripped!r} has no resolvable id")
@@ -630,15 +701,48 @@ class UrllibLinearClient:
     def get_issue(self, issue_id: str) -> TrackerIssue:
         if not isinstance(issue_id, str) or not issue_id.strip():
             raise LinearNotFoundError(f"Linear issue id is required, got {issue_id!r}")
-        data = self.graphql(_QUERY_ISSUE, {"id": issue_id.strip()})
+        stripped = issue_id.strip()
+        try:
+            data = self.graphql(_QUERY_ISSUE, {"id": stripped})
+        except LinearAPIError as exc:
+            # Scoped not-found translation: this query resolves exactly ONE
+            # entity (the issue), so an entity-not-found error here IS the
+            # issue. Mutations deliberately skip this translation — there an
+            # "Entity not found" may refer to a deleted label or state.
+            if exc.errors and self._entity_not_found(exc.errors):
+                raise LinearNotFoundError(
+                    f"Linear issue {stripped!r} not found", url=exc.url, errors=exc.errors
+                ) from exc
+            raise
         raw_issue = data.get("issue")
         if not isinstance(raw_issue, dict):
-            # `issue: null` (deleted id, wrong team, or restricted scope) is
-            # Linear's spelling of GitHub's HTTP 404.
-            raise LinearNotFoundError(f"Linear issue {issue_id.strip()!r} not found")
+            # `issue: null` without errors is Linear's silent not-found —
+            # the same signal as GitHub's HTTP 404.
+            raise LinearNotFoundError(f"Linear issue {stripped!r} not found")
+        team = raw_issue.get("team")
+        issue_team_key = str(team.get("key") or "") if isinstance(team, dict) else ""
+        if issue_team_key != self._team_key:
+            # `issue(id:)` is workspace-global and personal API keys typically
+            # have workspace-wide access, so a cross-team identifier (or a
+            # foreign UUID) would otherwise be readable AND mutable with this
+            # team's label/state ids. Fail closed with a non-ignorable error:
+            # a wrong-team reference is a configuration/intake bug, not a
+            # benign missing issue (a 404 would be silently skipped by
+            # `check_pr_preflight`'s deleted-linked-issue handling).
+            raise LinearAPIError(
+                f"Linear issue {stripped!r} belongs to team {issue_team_key!r}, "
+                f"not {self._team_key!r}; refusing cross-team access"
+            )
         issue = _normalize_linear_issue(raw_issue)
-        if issue.identifier and issue.id:
-            self._issue_uuids.setdefault(issue.identifier, issue.id)
+        if issue.id:
+            # Cache under every reference form that is now known-good: the
+            # canonical identifier, the caller's exact form (regardless of
+            # identifier casing), and the resolved UUID itself — so mutations
+            # issued with the UUID from a verified lookup never re-query.
+            if issue.identifier:
+                self._issue_uuids.setdefault(issue.identifier, issue.id)
+            self._issue_uuids.setdefault(issue.id, issue.id)
+            self._issue_uuids.setdefault(stripped, issue.id)
         return issue
 
     def list_ready_issues(
@@ -680,16 +784,29 @@ class UrllibLinearClient:
 
     def list_issue_comments(self, issue_id: str) -> list[dict[str, Any]]:
         uuid = self._resolve_issue_uuid(issue_id)
-        raw_comments = self._paginate_connection(
-            query=_QUERY_COMMENTS,
-            node_path=("issue", "comments"),
-            source=f"comments of {issue_id.strip()!r}",
-            variables={"id": uuid},
-        )
+        try:
+            raw_comments = self._paginate_connection(
+                query=_QUERY_COMMENTS,
+                node_path=("issue", "comments"),
+                source=f"comments of {issue_id.strip()!r}",
+                variables={"id": uuid},
+                root_entity="issue",
+            )
+        except LinearAPIError as exc:
+            # Same scoped translation as `get_issue`: this traversal roots at
+            # exactly one issue, so an entity-not-found error IS the issue —
+            # e.g. a cached reference whose issue was deleted since.
+            if exc.errors and self._entity_not_found(exc.errors):
+                raise LinearNotFoundError(
+                    f"Linear issue {issue_id.strip()!r} not found",
+                    url=exc.url,
+                    errors=exc.errors,
+                ) from exc
+            raise
         return [_normalize_linear_comment(raw) for raw in raw_comments]
 
     def post_issue_comment(self, issue_id: str, body: str) -> dict[str, Any]:
-        if not isinstance(body, str) or not body:
+        if not isinstance(body, str) or not body.strip():
             raise LinearAPIError("post_issue_comment requires a non-empty body")
         uuid = self._resolve_issue_uuid(issue_id)
         data = self.graphql(
@@ -707,15 +824,28 @@ class UrllibLinearClient:
     def _load_labels(self) -> None:
         """Populate the per-instance `label name -> id` cache.
 
-        Fetches every label visible to the credential: team labels carry
-        their team, workspace labels `team: null`. Labels belonging to other
-        teams are ignored, and on duplicate names the configured team's label
-        shadows a same-named workspace label (team scope wins).
+        Server-side filtered to this team's labels plus workspace labels
+        (`team: null`), excluding label groups (`isGroup: true` — groups are
+        containers and cannot be applied to issues via `addedLabelIds`).
+        Without the filter a workspace with more labels than
+        `MAX_PAGES * 50` would fail closed on every label mutation. On
+        duplicate names the configured team's label shadows the workspace one
+        (team scope wins). Foreign or malformed `team` payloads are skipped:
+        they resolve to nothing (fail-closed) rather than misclassifying.
         """
         nodes = self._paginate_connection(
             query=_QUERY_LABELS,
             node_path=("issueLabels",),
             source="issue label listing",
+            variables={
+                "filter": {
+                    "isGroup": {"eq": False},
+                    "or": [
+                        {"team": {"key": {"eq": self._team_key}}},
+                        {"team": {"null": True}},
+                    ],
+                }
+            },
         )
         team_labels: dict[str, str] = {}
         workspace_labels: dict[str, str] = {}
@@ -725,11 +855,10 @@ class UrllibLinearClient:
             if not label_id or not isinstance(name, str) or not name.strip():
                 continue
             team = node.get("team")
-            node_team_key = str(team.get("key") or "") if isinstance(team, dict) else ""
-            if node_team_key and node_team_key == self._team_key:
-                team_labels[name.strip()] = label_id
-            elif not node_team_key:
+            if team is None:
                 workspace_labels[name.strip()] = label_id
+            elif isinstance(team, dict) and team.get("key") == self._team_key:
+                team_labels[name.strip()] = label_id
         self._label_ids = {**workspace_labels, **team_labels}
 
     def _resolve_label_id(self, label: str) -> str:
@@ -750,13 +879,21 @@ class UrllibLinearClient:
         return cached
 
     def add_labels(self, issue_id: str, labels: list[str]) -> None:
+        if not isinstance(labels, list):
+            # A bare string would iterate per-character into bogus label names.
+            raise LinearAPIError("add_labels requires a list of label names")
+        for label in labels:
+            if not isinstance(label, str):
+                raise LinearAPIError(f"Label names must be strings, got {type(label).__name__}")
         if not labels:
             # An empty request resolves no labels and would only burn a
             # round-trip; treat it as a no-op.
             return None
         # Resolve every reference BEFORE writing: an unknown label name fails
         # closed before any issue lookup or mutation round-trip happens.
-        label_ids = [self._resolve_label_id(label) for label in labels]
+        # `dict.fromkeys` dedupes repeated names, order-preserving.
+        unique_names = list(dict.fromkeys(label.strip() for label in labels))
+        label_ids = [self._resolve_label_id(name) for name in unique_names]
         # `addedLabelIds` mutates atomically (added 2024-12); a read-modify-
         # write of `labelIds` would race concurrent editors and clobber labels
         # added between the read and the write.
