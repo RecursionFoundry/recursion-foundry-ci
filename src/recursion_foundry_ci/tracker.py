@@ -20,7 +20,7 @@ READY_ISSUES_DEFAULT_LIMIT = 50
 # Canonical decimal only: rejects leading zeros ("007" would silently resolve
 # to issue 7, breaking identifier round-trip identity), signs, whitespace,
 # underscores, and non-ASCII digits that bare int() would accept.
-_DECIMAL_ISSUE_ID_RE = re.compile(r"(?:0|[1-9][0-9]*)")
+DECIMAL_ISSUE_ID_RE = re.compile(r"(?:0|[1-9][0-9]*)")
 
 
 class TrackerAPIError(RuntimeError):
@@ -69,6 +69,19 @@ class TrackerIssue:
     state_type: str
     labels: tuple[str, ...]
 
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "identifier": self.identifier,
+            "title": self.title,
+            "description": self.description,
+            "url": self.url,
+            "is_open": self.is_open,
+            "state_name": self.state_name,
+            "state_type": self.state_type,
+            "labels": list(self.labels),
+        }
+
 
 @runtime_checkable
 class IssueTrackerClient(Protocol):
@@ -99,7 +112,7 @@ def _coerce_issue_number(issue_id: str) -> int:
     *different* issue instead of rejecting them, breaking identifier
     round-trip identity.
     """
-    if not isinstance(issue_id, str) or not _DECIMAL_ISSUE_ID_RE.fullmatch(issue_id):
+    if not isinstance(issue_id, str) or not DECIMAL_ISSUE_ID_RE.fullmatch(issue_id):
         raise TrackerNotFoundError(
             f"GitHub issue identifiers must be decimal digits, got {issue_id!r}"
         )
@@ -173,17 +186,24 @@ class GitHubIssueTrackerAdapter:
     def __init__(self, github_client: GitHubClient, repo: str) -> None:
         self._client = github_client
         self._repo = repo
+        self._verified_issues: set[int] = set()
 
-    def get_issue(self, issue_id: str) -> TrackerIssue:
-        number = _coerce_issue_number(issue_id)
+    def _ensure_issue(self, number: int) -> dict[str, Any]:
+        """Fetch and verify `number` is an issue (not a PR) in `self._repo`."""
         try:
             data = self._client.get_issue(self._repo, number)
         except GitHubAPIError as exc:
             raise _translate_github_error(exc) from exc
         if "pull_request" in data:
             # The Issues endpoint returns PRs as issue-shaped payloads; a PR
-            # must never enter the issue intake/verdict path (fail-closed).
+            # must never enter the issue intake/verdict/mutation path (fail-closed).
             raise TrackerAPIError(f"{self._repo}#{number} is a pull request, not an issue")
+        self._verified_issues.add(number)
+        return data
+
+    def get_issue(self, issue_id: str) -> TrackerIssue:
+        number = _coerce_issue_number(issue_id)
+        data = self._ensure_issue(number)
         return _normalize_github_issue(data)
 
     def list_ready_issues(
@@ -231,6 +251,8 @@ class GitHubIssueTrackerAdapter:
 
     def post_issue_comment(self, issue_id: str, body: str) -> dict[str, Any]:
         number = _coerce_issue_number(issue_id)
+        if number not in self._verified_issues:
+            self._ensure_issue(number)
         try:
             return self._client.post_issue_comment(self._repo, number, body)
         except GitHubAPIError as exc:
@@ -238,6 +260,8 @@ class GitHubIssueTrackerAdapter:
 
     def add_labels(self, issue_id: str, labels: list[str]) -> None:
         number = _coerce_issue_number(issue_id)
+        if number not in self._verified_issues:
+            self._ensure_issue(number)
         try:
             self._client.add_labels(self._repo, number, labels)
         except GitHubAPIError as exc:
@@ -245,6 +269,8 @@ class GitHubIssueTrackerAdapter:
 
     def remove_label(self, issue_id: str, label: str) -> None:
         number = _coerce_issue_number(issue_id)
+        if number not in self._verified_issues:
+            self._ensure_issue(number)
         try:
             self._client.remove_label(self._repo, number, label)
         except GitHubAPIError as exc:
@@ -258,18 +284,30 @@ class GitHubIssueTrackerAdapter:
 def create_issue_tracker(
     config: Config,
     *,
-    github_client: GitHubClient,
-    repo: str,
+    github_client: GitHubClient | None = None,
+    repo: str = "",
 ) -> IssueTrackerClient:
     """Build the issue-tracker client selected by `[tracker].backend`.
 
-    `backend = "github"` wraps the existing `GitHubClient`; `backend = "linear"`
-    builds `UrllibLinearClient` from `LINEAR_API_KEY` and the `[linear]`
-    settings (team scoping, API URL).
+    `backend = "github"` wraps `github_client` (or builds `UrllibGitHubClient`
+    from env when omitted); `backend = "linear"` builds `UrllibLinearClient`
+    from `LINEAR_API_KEY` and the `[linear]` settings (team scoping, API URL).
     """
     backend = config.tracker.backend
     if backend == "github":
-        return GitHubIssueTrackerAdapter(github_client, repo)
+        resolved_repo = repo.strip()
+        if not resolved_repo:
+            raise TrackerAPIError(
+                '[tracker].backend = "github" requires a non-empty repository (owner/name)'
+            )
+        if github_client is None:
+            from recursion_foundry_ci.github import UrllibGitHubClient
+
+            try:
+                github_client = UrllibGitHubClient.from_env()
+            except GitHubAPIError as exc:
+                raise _translate_github_error(exc) from exc
+        return GitHubIssueTrackerAdapter(github_client, resolved_repo)
     if backend == "linear":
         # Imported lazily: `linear.py` imports the tracker protocol at module
         # scope, so an eager import here would be a circular import.

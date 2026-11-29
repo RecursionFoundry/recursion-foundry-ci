@@ -439,3 +439,29 @@ def test_fake_tracker_set_workflow_state_updates_actionability(
     fake_tracker.set_workflow_state("REC-9", "In Progress", state_type="started")
     active = fake_tracker.get_issue("REC-9")
     assert active.is_open is True
+
+
+def test_mutations_reject_pr_shaped_payload_fail_closed(fake_client) -> None:
+    fake_client.issues[9] = _github_issue(9, pull_request={"url": "https://api.github.example"})
+    adapter = GitHubIssueTrackerAdapter(fake_client, REPO)
+    with pytest.raises(TrackerAPIError, match="pull request"):
+        adapter.post_issue_comment("9", "do not mutate PR")
+    with pytest.raises(TrackerAPIError, match="pull request"):
+        adapter.add_labels("9", ["needs-human"])
+    with pytest.raises(TrackerAPIError, match="pull request"):
+        adapter.remove_label("9", "ai-review-requested")
+    assert fake_client.posted_comments == []
+    assert fake_client.added_labels == []
+    assert fake_client.removed_labels == []
+
+
+def test_create_issue_tracker_github_validates_repo_and_translates_env_error(
+    monkeypatch, sample_config, fake_client
+) -> None:
+    with pytest.raises(TrackerAPIError, match="non-empty repository"):
+        create_issue_tracker(sample_config, github_client=fake_client, repo="   ")
+
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    with pytest.raises(TrackerAPIError, match="token is required"):
+        create_issue_tracker(sample_config, github_client=None, repo=REPO)

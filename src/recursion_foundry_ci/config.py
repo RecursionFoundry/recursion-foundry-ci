@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import tomllib
+import unicodedata
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,14 @@ DEFAULT_CONFIG_FILENAME = ".agentic-ci.toml"
 VALID_HITL_BACKENDS = frozenset({"github_comment", "slack", "telegram", "webhook", "noop"})
 VALID_TRACKER_BACKENDS = frozenset({"github", "linear"})
 DEFAULT_LINEAR_API_URL = "https://api.linear.app/graphql"
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def has_unsafe_author_chars(value: str) -> bool:
+    """Return True if `value` contains control, format (zero-width/bidi), or surrogate chars."""
+    if _CONTROL_CHARS_RE.search(value):
+        return True
+    return any(unicodedata.category(ch).startswith("C") for ch in value)
 
 
 class ConfigError(ValueError):
@@ -481,6 +490,18 @@ def parse_config(data: dict[str, Any]) -> Config:
     if not api_url.lower().startswith("https://"):
         # Bearer/API-key credentials must never be sent over plaintext transport.
         raise ConfigError(f"[linear].api_url must use https:// (got {api_url!r})")
+    raw_worker_author = linear_raw.get("worker_author_name")
+    if raw_worker_author is not None and isinstance(raw_worker_author, str):
+        if has_unsafe_author_chars(raw_worker_author):
+            raise ConfigError(
+                "[linear].worker_author_name must not contain control characters "
+                f"(got {raw_worker_author!r})"
+            )
+        if raw_worker_author != raw_worker_author.strip():
+            raise ConfigError(
+                "[linear].worker_author_name must not have leading or trailing whitespace "
+                f"(got {raw_worker_author!r})"
+            )
     linear = LinearConfig(
         team_key=team_key,
         api_url=api_url,
@@ -502,11 +523,23 @@ def parse_config(data: dict[str, Any]) -> Config:
             "linear",
         ),
     )
-    # Cross-section rule (first inter-section coupling): a Linear tracker
-    # backend is unusable without a team key, so reject it at parse time
-    # instead of failing closed at first API call.
-    if tracker.backend == "linear" and not linear.team_key:
-        raise ConfigError('[linear].team_key is required when [tracker].backend = "linear"')
+    # Cross-section rules:
+    # 1. A Linear tracker backend is unusable without a team key, so reject it
+    #    at parse time instead of failing closed at first API call.
+    # 2. Marker-bearing flows (`decide_pr_body` authenticating
+    #    `<!-- ai-deferred-workflows -->`) compare against
+    #    `[linear].worker_author_name` via exact string match, and authorless
+    #    comments normalize to `""` — an empty `worker_author_name` would fail
+    #    open on spoofing. Configure a stable identity (bot/app name, user
+    #    email, or user UUID; never a mutable displayName).
+    if tracker.backend == "linear":
+        if not linear.team_key:
+            raise ConfigError('[linear].team_key is required when [tracker].backend = "linear"')
+        if not linear.worker_author_name:
+            raise ConfigError(
+                '[linear].worker_author_name is required when [tracker].backend = "linear" '
+                "(configure the bot/app name, user email, or user ID — never a mutable displayName)"
+            )
 
     return Config(
         repo=repo,
