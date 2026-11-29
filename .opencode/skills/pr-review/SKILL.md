@@ -34,6 +34,50 @@ Read the configured bot identities from `.agentic-ci.toml` (`[bots].reviewer_log
 
 Strip the trailing `[bot]` when comparing against GraphQL `author.login`.
 
+## Session hygiene: identity collision & skipped-run fan-out
+
+Manual/interactive sessions run outside the W2/W3 workflow gates, so every
+careless review or reply fires real `pull_request_review` events that the
+automated pipelines must then process and skip. Two guardrails apply to every
+interactive session (automated runs are already gated by the workflows).
+
+### 1. Identity-collision abort (check before any review action)
+
+Before reviewing a PR, resolve both identities:
+
+```bash
+gh api user --jq .login                          # session identity (REST form)
+gh pr view <n> --json author --jq .author.login  # PR author
+```
+
+- Compare **case-insensitively**, with any trailing `[bot]` suffix stripped
+  (see *Parameterized bot logins* above for REST vs GraphQL forms).
+- **If the session identity equals the PR author, abort the review entirely.**
+  Do not fall back to a bare `COMMENT` review. GitHub refuses
+  `APPROVE`/`REQUEST_CHANGES` on your own PR, and a `COMMENT` fallback is
+  worse than no review: it still emits `pull_request_review.submitted`, which
+  fans out into **two skipped workflow runs** (W3 gates on
+  `changes_requested`, W4 on `approved`; both fire and both immediately skip)
+  while contributing no independent verdict.
+- The collision rule also applies transitively: a session acting as one of the
+  configured bot identities (`[bots]` in `.agentic-ci.toml`) must not review a
+  PR authored by that same bot identity.
+
+### 2. No per-thread replies from manual worker sessions
+
+Every submitted review — including a bare in-thread reply, which creates a
+`COMMENTED` review object — fires both W3 and W4. A round of N inline replies
+therefore produces **2 × N skipped runs** of Actions-history noise per round,
+burying real signals under skipped-run fan-out.
+
+When addressing review feedback in a manual worker session:
+
+| Instead of | Do |
+|---|---|
+| In-thread reply "fixed in `<sha>`" on each thread | `THUMBS_UP` reaction on the thread root comment (or on the worker reply documenting the fix) — reactions emit **no** review events |
+| A `gh pr review --comment` per thread | One **single** `gh pr comment <n>` top-level round summary listing what was addressed; top-level issue comments trigger no review workflows |
+| Scattered inline replies across the session | If inline replies are genuinely needed (disagreement or human confirmation, per the classification matrix in *Thread hygiene on re-reviews*), **batch them into one atomic review submission** (Path B in *Submit the review*) before ending the session |
+
 ## Workflow
 
 ### 1. Gather context
