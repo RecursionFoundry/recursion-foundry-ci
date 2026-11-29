@@ -238,7 +238,48 @@ def test_linear_team_key_required_when_backend_linear() -> None:
     with pytest.raises(ConfigError, match=r"\[linear\]\.team_key is required"):
         parse_config(base)
     with pytest.raises(ConfigError, match=r"\[linear\]\.team_key is required"):
-        parse_config({**base, "linear": {"team_key": ""}})
+        parse_config({**base, "linear": {"team_key": "", "worker_author_name": "ci-worker"}})
+
+
+def test_linear_worker_author_name_validation_and_trust_format() -> None:
+    base = {"checks": {"required": ["Guardrails"]}, "tracker": {"backend": "linear"}}
+    with pytest.raises(ConfigError, match=r"\[linear\]\.worker_author_name is required"):
+        parse_config({**base, "linear": {"team_key": "REC"}})
+    with pytest.raises(ConfigError, match=r"\[linear\]\.worker_author_name is required"):
+        parse_config({**base, "linear": {"team_key": "REC", "worker_author_name": ""}})
+
+    # Leading/trailing/whitespace-only and control characters must be rejected rather
+    # than silently stripped (or mismatched at runtime).
+    for untrimmed in (" ci-worker", "ci-worker ", "  ci-worker  ", "   "):
+        with pytest.raises(ConfigError, match="leading or trailing whitespace"):
+            parse_config({**base, "linear": {"team_key": "REC", "worker_author_name": untrimmed}})
+    for ctrl in (
+        "ci-worker\n",
+        "ci\tworker",
+        "ci\x00worker",
+        "ci\x7fworker",
+        "ci\x85worker",
+        "ci\u200bworker",
+        "ci\u202eworker",
+    ):
+        with pytest.raises(ConfigError, match="control characters"):
+            parse_config({**base, "linear": {"team_key": "REC", "worker_author_name": ctrl}})
+        # Format sanity also applies when [tracker].backend = "github".
+        with pytest.raises(ConfigError, match="control characters"):
+            parse_config(
+                {"checks": {"required": ["Guardrails"]}, "linear": {"worker_author_name": ctrl}}
+            )
+
+    # Bot/app names with internal spaces, emails, and UUIDs all parse cleanly.
+    for valid_author in (
+        "Recursion Foundry CI Worker",
+        "ci-worker@example.com",
+        "200f3410-c7ff-4770-ae5f-113518fbc059",
+    ):
+        cfg = parse_config(
+            {**base, "linear": {"team_key": "REC", "worker_author_name": valid_author}}
+        )
+        assert cfg.linear.worker_author_name == valid_author
 
 
 def test_linear_only_and_tracker_only_configs_stay_backwards_compatible() -> None:

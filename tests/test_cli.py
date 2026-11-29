@@ -9,7 +9,10 @@ from pathlib import Path
 import pytest
 
 from recursion_foundry_ci.cli import run_cli, write_github_outputs
-from tests.conftest import FakeGitHubClient
+from recursion_foundry_ci.linear import LinearAPIError, LinearNotFoundError
+from recursion_foundry_ci.markers import MARKER_DEFERRED_WORKFLOWS
+from recursion_foundry_ci.tracker import TrackerAPIError
+from tests.conftest import FakeGitHubClient, FakeIssueTrackerClient, make_tracker_issue
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DOGFOOD_CFG = str(REPO_ROOT / ".agentic-ci.toml")
@@ -19,24 +22,53 @@ def _invoke(
     argv: list[str],
     *,
     client: FakeGitHubClient | None = None,
+    tracker_client: FakeIssueTrackerClient | None = None,
+    stdin_text: str = "",
 ) -> tuple[int, str, str]:
+    inp = io.StringIO(stdin_text)
     out = io.StringIO()
     err = io.StringIO()
-    code = run_cli(argv, client=client, stdout=out, stderr=err)
+    code = run_cli(
+        argv,
+        client=client,
+        tracker_client=tracker_client,
+        stdin=inp,
+        stdout=out,
+        stderr=err,
+    )
     return code, out.getvalue(), err.getvalue()
 
 
-def test_write_github_outputs_handles_booleans_and_multiline_heredoc(tmp_path: Path) -> None:
+def test_write_github_outputs_handles_booleans_and_multiline_heredoc(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     out_file = tmp_path / "github_output.txt"
     write_github_outputs(
         out_file,
-        {"ok": True, "skip": False, "details": "Unit Tests=success\nLint=failure"},
+        {
+            "ok": True,
+            "skip": False,
+            "nul_stripped": "a\x00b",
+            "details": "Unit Tests=success\nLint=failure",
+        },
     )
     content = out_file.read_text(encoding="utf-8")
     assert "ok=true\n" in content
     assert "skip=false\n" in content
+    assert "nul_stripped=ab\n" in content
+    assert "\x00" not in content
     assert "details<<RF_CI_EOF_" in content
     assert "Unit Tests=success\nLint=failure\n" in content
+
+    # Delimiter collision retry: if secrets.token_hex produces a token already
+    # embedded in the payload, write_github_outputs retries until unique.
+    seq = iter(["deadbeef00000000", "cafebabe11111111"])
+    monkeypatch.setattr("recursion_foundry_ci.cli.secrets.token_hex", lambda _n: next(seq))
+    collision_file = tmp_path / "collision.txt"
+    write_github_outputs(collision_file, {"body": "line1\nRF_CI_EOF_deadbeef00000000\nline2"})
+    collision_text = collision_file.read_text(encoding="utf-8")
+    assert "body<<RF_CI_EOF_cafebabe11111111\n" in collision_text
 
 
 def test_cli_validate_config_and_github_output(tmp_path: Path) -> None:
@@ -60,7 +92,7 @@ def test_cli_validate_config_emits_tracker_backend_and_linear_team_key(tmp_path:
     cfg.write_text(
         '[checks]\nrequired = ["Guardrails"]\n'
         '[tracker]\nbackend = "linear"\n'
-        '[linear]\nteam_key = "REC"\n',
+        '[linear]\nteam_key = "REC"\nworker_author_name = "rf-ci-worker"\n',
         encoding="utf-8",
     )
     gh_out = tmp_path / "out.txt"
@@ -74,6 +106,8 @@ def test_cli_validate_config_emits_tracker_backend_and_linear_team_key(tmp_path:
     content = gh_out.read_text(encoding="utf-8")
     assert "tracker_backend=linear" in content
     assert "linear_team_key=REC" in content
+    assert "linear_worker_author_name=rf-ci-worker" in content
+    assert "label_ready_for_work=Ready for work" in content
 
 
 def test_cli_preflight_scan_checks_reviews_recovery_watchdog_prompt_and_hitl(
@@ -541,3 +575,598 @@ def test_cli_w5_ci_gate_budget_and_post_run_subcommands(
     )
     assert code == 0, err
     assert json.loads(out)["escalate"] is False
+
+
+def _write_linear_cfg(tmp_path: Path, *, team_key: str = "REC") -> Path:
+    cfg = tmp_path / "linear.toml"
+    cfg.write_text(
+        '[repo]\nbranch_prefix = "agent/"\n'
+        '[checks]\nrequired = ["Guardrails"]\n'
+        '[hitl]\nbackend = "noop"\n'
+        '[tracker]\nbackend = "linear"\n'
+        f'[linear]\nteam_key = "{team_key}"\nworker_author_name = "rf-ci-worker"\n',
+        encoding="utf-8",
+    )
+    return cfg
+
+
+def test_cli_issue_id_validation_per_backend(
+    fake_client: FakeGitHubClient,
+    fake_tracker: FakeIssueTrackerClient,
+    tmp_path: Path,
+) -> None:
+    linear_cfg = str(_write_linear_cfg(tmp_path))
+
+    # GitHub backend rejects Linear/non-canonical identifiers across all --issue commands.
+    for cmd_args in (
+        ["preflight-issue", "--repo", "org/repo", "--issue", "REC-42"],
+        ["preflight-issue", "--repo", "org/repo", "--issue", "007"],
+        ["preflight-issue", "--repo", "org/repo", "--issue", " 42"],
+        ["preflight-issue", "--repo", "org/repo", "--issue", "0"],
+        ["decide-pr-body", "--repo", "org/repo", "--issue", "REC-42"],
+        ["hitl-notify", "--backend", "noop", "--issue", "REC-42", "msg"],
+        ["hitl-ask", "--backend", "noop", "--issue", "REC-42", "q?"],
+        ["tracker-get-issue", "--repo", "org/repo", "--issue", "REC-42"],
+    ):
+        code, _out, err = _invoke(["--config", DOGFOOD_CFG, *cmd_args], client=fake_client)
+        assert code == 1
+        assert "numeric GitHub issue number" in err
+
+    # Linear backend rejects bare numeric on issue-only commands, lowercase keys,
+    # leading zeros, surrounding whitespace, and foreign team prefixes.
+    for bad_id in ("42", "rec-42", "REC-0", "REC-007", " REC-42", "OTHER-42"):
+        for subcmd in ("preflight-issue", "decide-pr-body", "tracker-get-issue"):
+            code, _out, err = _invoke(
+                ["--config", linear_cfg, subcmd, "--issue", bad_id],
+                tracker_client=fake_tracker,
+            )
+            assert code == 1
+            assert "ERROR:" in err
+
+    # hitl-notify on Linear accepts BOTH canonical Linear issue IDs (W1) AND
+    # numeric GitHub PR numbers (W2/W3/W5), while rejecting foreign teams or bad forms.
+    code, out, err = _invoke(
+        ["--config", linear_cfg, "hitl-notify", "--issue", "REC-42", "W1 alert"],
+        tracker_client=fake_tracker,
+    )
+    assert code == 0, err
+    assert json.loads(out)["delivered"] is True
+
+    code, out, err = _invoke(
+        ["--config", linear_cfg, "hitl-notify", "--issue", "12", "W3 PR alert"],
+        tracker_client=fake_tracker,
+    )
+    assert code == 0, err
+    assert json.loads(out)["delivered"] is True
+
+    for bad_hitl_id in ("OTHER-42", "rec-42", "0", "007"):
+        code, _out, err = _invoke(
+            ["--config", linear_cfg, "hitl-notify", "--issue", bad_hitl_id, "bad"],
+            tracker_client=fake_tracker,
+        )
+        assert code == 1
+        assert "ERROR:" in err
+        code, _out, err = _invoke(
+            ["--config", linear_cfg, "hitl-ask", "--issue", bad_hitl_id, "bad?"],
+            tracker_client=fake_tracker,
+        )
+        assert code == 1
+        assert "ERROR:" in err
+
+    # With github_comment HITL backend on a Linear-tracked repo: numeric PR
+    # numbers (W2/W3/W5) post a PR comment cleanly, while a Linear issue ID
+    # (W1) fails closed in GitHubCommentBackend with exit 1.
+    fake_client.issues[12] = {"number": 12, "state": "open"}
+    code, out, err = _invoke(
+        [
+            "--config",
+            linear_cfg,
+            "hitl-notify",
+            "--backend",
+            "github_comment",
+            "--repo",
+            "org/repo",
+            "--issue",
+            "12",
+            "PR escalation",
+        ],
+        client=fake_client,
+    )
+    assert code == 0, err
+    assert json.loads(out)["issue_number"] == 12
+
+    code, _out, err = _invoke(
+        [
+            "--config",
+            linear_cfg,
+            "hitl-notify",
+            "--backend",
+            "github_comment",
+            "--repo",
+            "org/repo",
+            "--issue",
+            "REC-42",
+            "Linear issue escalation",
+        ],
+        client=fake_client,
+    )
+    assert code == 1
+    assert "numeric GitHub issue or PR number" in err
+
+    code, _out, err = _invoke(
+        [
+            "--config",
+            linear_cfg,
+            "hitl-ask",
+            "--backend",
+            "github_comment",
+            "--repo",
+            "org/repo",
+            "--issue",
+            "REC-42",
+            "Question?",
+        ],
+        client=fake_client,
+    )
+    assert code == 1
+    assert "numeric GitHub issue or PR number" in err
+
+
+def test_cli_linear_preflight_and_decide_pr_body_marker_spoofing(
+    fake_client: FakeGitHubClient,
+    fake_tracker: FakeIssueTrackerClient,
+    tmp_path: Path,
+) -> None:
+    linear_cfg = str(_write_linear_cfg(tmp_path))
+    fake_tracker.issues["REC-42"] = make_tracker_issue(
+        "REC-42",
+        title="Add Linear CLI",
+        labels=("Ready for work",),
+        state_name="Todo",
+        state_type="unstarted",
+    )
+
+    # 1. preflight-issue via tracker_client seam (no GH_TOKEN or --repo needed on Linear!)
+    gh_out = tmp_path / "pf_issue.txt"
+    code, out, err = _invoke(
+        [
+            "--config",
+            linear_cfg,
+            "--github-output",
+            str(gh_out),
+            "preflight-issue",
+            "--issue",
+            "REC-42",
+        ],
+        tracker_client=fake_tracker,
+    )
+    assert code == 0, err
+    pf_data = json.loads(out)
+    assert pf_data["proceed"] is True
+    assert pf_data["issue_id"] == "REC-42"
+    assert pf_data["issue_number"] is None
+    assert "issue_id=REC-42" in gh_out.read_text(encoding="utf-8")
+
+    # 2. preflight-pr cross-tracker check: linked Linear issue carrying workflow-changes escalates.
+    fake_tracker.issues["REC-42"] = make_tracker_issue(
+        "REC-42",
+        labels=("Ready for work", "workflow-changes"),
+    )
+    fake_client.prs[9] = {
+        "number": 9,
+        "state": "OPEN",
+        "labels": [{"name": "ai-pr"}],
+        "head": {"ref": "agent/REC-42-cli", "sha": "sha-9", "repo": {"full_name": "org/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+    }
+    code, out, err = _invoke(
+        ["--config", linear_cfg, "preflight-pr", "--repo", "org/repo", "--pr", "9"],
+        client=fake_client,
+        tracker_client=fake_tracker,
+    )
+    assert code == 0, err
+    pr_pf = json.loads(out)
+    assert pr_pf["proceed"] is False
+    assert pr_pf["escalate"] is True
+    assert pr_pf["linked_issue_id"] == "REC-42"
+    assert pr_pf["reason"] == "workflow_changes_on_issue:REC-42"
+
+    # Non-Linear branch on Linear backend does NOT touch Linear credentials when uninjected.
+    fake_client.prs[10] = {
+        "number": 10,
+        "state": "OPEN",
+        "labels": [{"name": "ai-pr"}],
+        "head": {"ref": "dependabot/pip/foo", "sha": "sha-10", "repo": {"full_name": "org/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+    }
+    code, out, err = _invoke(
+        ["--config", linear_cfg, "preflight-pr", "--repo", "org/repo", "--pr", "10"],
+        client=fake_client,
+    )
+    assert code == 0, err
+    assert json.loads(out)["proceed"] is True
+
+    # 3. decide-pr-body: spoofed marker from another user is ignored -> Closes REC-42.
+    fake_tracker.comments["REC-42"] = [
+        {
+            "user": {"login": "mallory@example.com"},
+            "body": f"{MARKER_DEFERRED_WORKFLOWS}\nSpoofed deferred section",
+        }
+    ]
+    code, out, err = _invoke(
+        ["--config", linear_cfg, "decide-pr-body", "--issue", "REC-42"],
+        tracker_client=fake_tracker,
+    )
+    assert code == 0, err
+    body_data = json.loads(out)
+    assert body_data["closes_issue"] is True
+    assert body_data["issue_id"] == "REC-42"
+    assert body_data["body"].startswith("Closes REC-42.")
+
+    # Authenticated marker from configured [linear].worker_author_name -> Part of REC-42.
+    fake_tracker.comments["REC-42"].append(
+        {
+            "user": {"login": "rf-ci-worker"},
+            "body": f"{MARKER_DEFERRED_WORKFLOWS}\nNeed human edit to .github/workflows/ci.yml",
+        }
+    )
+    code, out, err = _invoke(
+        ["--config", linear_cfg, "decide-pr-body", "--issue", "REC-42"],
+        tracker_client=fake_tracker,
+    )
+    assert code == 0, err
+    body_data = json.loads(out)
+    assert body_data["closes_issue"] is False
+    assert body_data["reason"] == "deferred_workflows_marker"
+    assert body_data["body"].startswith("Part of REC-42.")
+    assert "Need human edit" in body_data["body"]
+
+
+def test_cli_tracker_subcommands_end_to_end(
+    fake_tracker: FakeIssueTrackerClient,
+    tmp_path: Path,
+) -> None:
+    linear_cfg = str(_write_linear_cfg(tmp_path))
+    fake_tracker.issues["REC-38"] = make_tracker_issue(
+        "REC-38",
+        title="CLI tracker subcommands",
+        description="Line 1\nLine 2",
+        url="https://linear.app/recursion-foundry/issue/REC-38",
+        state_name="Todo",
+        state_type="unstarted",
+        labels=("Ready for work", "Feature"),
+    )
+    fake_tracker.issues["REC-39"] = make_tracker_issue(
+        "REC-39",
+        title="Blocked container issue",
+        state_name="Todo",
+        state_type="unstarted",
+        labels=("Ready for work", "epic"),
+    )
+
+    # 1. tracker-get-issue (including multi-line $GITHUB_OUTPUT heredoc safety)
+    get_out = tmp_path / "get_out.txt"
+    code, out, err = _invoke(
+        [
+            "--config",
+            linear_cfg,
+            "--github-output",
+            str(get_out),
+            "tracker-get-issue",
+            "--issue",
+            "REC-38",
+        ],
+        tracker_client=fake_tracker,
+    )
+    assert code == 0, err
+    issue_json = json.loads(out)
+    assert issue_json["identifier"] == "REC-38"
+    assert issue_json["title"] == "CLI tracker subcommands"
+    assert issue_json["state"] == "Todo"
+    assert issue_json["labels"] == ["Ready for work", "Feature"]
+    gh_text = get_out.read_text(encoding="utf-8")
+    assert "identifier=REC-38\n" in gh_text
+    assert "state=Todo\n" in gh_text
+    assert "description<<RF_CI_EOF_" in gh_text
+
+    # 2. tracker-comment with inline --body, stdin '-', and --body-file
+    code, out, err = _invoke(
+        [
+            "--config",
+            linear_cfg,
+            "tracker-comment",
+            "--issue",
+            "REC-38",
+            "--body",
+            "Started W1 run",
+        ],
+        tracker_client=fake_tracker,
+    )
+    assert code == 0, err
+    assert json.loads(out)["ok"] is True
+
+    code, out, err = _invoke(
+        ["--config", linear_cfg, "tracker-comment", "--issue", "REC-38", "--body", "-"],
+        tracker_client=fake_tracker,
+        stdin_text="From stdin pipe\nwith newline",
+    )
+    assert code == 0, err
+    assert fake_tracker.posted_comments[-1][1] == "From stdin pipe\nwith newline"
+
+    body_file = tmp_path / "comment.md"
+    body_file.write_text("From file", encoding="utf-8")
+    code, out, err = _invoke(
+        [
+            "--config",
+            linear_cfg,
+            "tracker-comment",
+            "--issue",
+            "REC-38",
+            "--body-file",
+            str(body_file),
+        ],
+        tracker_client=fake_tracker,
+    )
+    assert code == 0, err
+    assert fake_tracker.posted_comments[-1][1] == "From file"
+
+    # Empty stdin body rejected fail-closed
+    code, _out, err = _invoke(
+        ["--config", linear_cfg, "tracker-comment", "--issue", "REC-38", "--body", "-"],
+        tracker_client=fake_tracker,
+        stdin_text="   \n",
+    )
+    assert code == 1
+    assert "non-empty" in err
+
+    # 3. tracker-label (--add and --remove, plus validation)
+    code, out, err = _invoke(
+        [
+            "--config",
+            linear_cfg,
+            "tracker-label",
+            "--issue",
+            "REC-38",
+            "--add",
+            "ai-pr",
+            "--remove",
+            "Ready for work",
+        ],
+        tracker_client=fake_tracker,
+    )
+    assert code == 0, err
+    lbl_json = json.loads(out)
+    assert lbl_json["added"] == ["ai-pr"]
+    assert lbl_json["removed"] == ["Ready for work"]
+    assert "ai-pr" in fake_tracker.issues["REC-38"].labels
+    assert "Ready for work" not in fake_tracker.issues["REC-38"].labels
+
+    # tracker-label requires at least one mutation and forbids overlapping add/remove
+    code, _out, err = _invoke(
+        ["--config", linear_cfg, "tracker-label", "--issue", "REC-38"],
+        tracker_client=fake_tracker,
+    )
+    assert code == 1
+    code, _out, err = _invoke(
+        [
+            "--config",
+            linear_cfg,
+            "tracker-label",
+            "--issue",
+            "REC-38",
+            "--add",
+            "needs-human",
+            "--remove",
+            "needs-human",
+        ],
+        tracker_client=fake_tracker,
+    )
+    assert code == 1
+
+    # 4. tracker-set-state (configured state and empty no-op)
+    code, out, err = _invoke(
+        [
+            "--config",
+            linear_cfg,
+            "tracker-set-state",
+            "--issue",
+            "REC-38",
+            "--state",
+            "In Progress",
+        ],
+        tracker_client=fake_tracker,
+    )
+    assert code == 0, err
+    st_json = json.loads(out)
+    assert st_json["state"] == "In Progress"
+    assert st_json["noop"] is False
+    assert fake_tracker.state_transitions == [("REC-38", "In Progress")]
+
+    code, out, err = _invoke(
+        ["--config", linear_cfg, "tracker-set-state", "--issue", "REC-38", "--state", ""],
+        tracker_client=fake_tracker,
+    )
+    assert code == 0, err
+    assert json.loads(out)["noop"] is True
+
+    # 5. tracker-list-ready (re-add Ready for work to REC-38 to inspect poller shape)
+    fake_tracker.add_labels("REC-38", ["Ready for work"])
+    ready_out = tmp_path / "ready_out.txt"
+    code, out, err = _invoke(
+        [
+            "--config",
+            linear_cfg,
+            "--github-output",
+            str(ready_out),
+            "tracker-list-ready",
+            "--limit",
+            "10",
+        ],
+        tracker_client=fake_tracker,
+    )
+    assert code == 0, err
+    ready_json = json.loads(out)
+    assert ready_json["tracker_backend"] == "linear"
+    assert ready_json["branch_prefix"] == "agent/"
+    assert ready_json["default_branch"] == "main"
+    assert ready_json["count"] == 2
+    by_id = {item["identifier"]: item for item in ready_json["issues"]}
+    assert by_id["REC-38"]["branch"] == "agent/REC-38"
+    assert by_id["REC-38"]["eligible"] is True
+    assert by_id["REC-39"]["branch"] == "agent/REC-39"
+    # REC-39 carries container label "epic", so poller sees eligible=False.
+    assert by_id["REC-39"]["eligible"] is False
+    assert "count=2\n" in ready_out.read_text(encoding="utf-8")
+
+    # 6. tracker-* subcommands also work seamlessly against the GitHub backend via FakeGitHubClient
+    gh_fake = FakeGitHubClient()
+    gh_fake.issues[42] = {
+        "id": 9042,
+        "number": 42,
+        "state": "open",
+        "title": "GitHub issue via tracker",
+        "body": "Body 42",
+        "html_url": "https://github.com/org/repo/issues/42",
+        "labels": [{"name": "Ready for work"}],
+    }
+    code, out, err = _invoke(
+        ["--config", DOGFOOD_CFG, "tracker-get-issue", "--repo", "org/repo", "--issue", "42"],
+        client=gh_fake,
+    )
+    assert code == 0, err
+    assert json.loads(out)["identifier"] == "42"
+
+    code, out, err = _invoke(
+        ["--config", DOGFOOD_CFG, "tracker-list-ready", "--repo", "org/repo"],
+        client=gh_fake,
+    )
+    assert code == 0, err
+    gh_ready = json.loads(out)
+    assert gh_ready["count"] == 1
+    assert gh_ready["issues"][0]["branch"] == "agent/issue-42"
+    assert gh_ready["issues"][0]["eligible"] is True
+
+    code, out, err = _invoke(
+        [
+            "--config",
+            DOGFOOD_CFG,
+            "tracker-label",
+            "--repo",
+            "org/repo",
+            "--issue",
+            "42",
+            "--add",
+            "ai-pr",
+            "--remove",
+            "Ready for work",
+        ],
+        client=gh_fake,
+    )
+    assert code == 0, err
+    assert gh_fake.added_labels == [("org/repo", 42, ["ai-pr"])]
+    assert gh_fake.removed_labels == [("org/repo", 42, "Ready for work")]
+
+
+def test_cli_tracker_and_linear_api_errors_fail_closed_exit_1(
+    fake_tracker: FakeIssueTrackerClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    linear_cfg = str(_write_linear_cfg(tmp_path))
+
+    # 1. Missing issue -> TrackerNotFoundError -> exit 1 without traceback
+    code, _out, err = _invoke(
+        ["--config", linear_cfg, "tracker-get-issue", "--issue", "REC-404"],
+        tracker_client=fake_tracker,
+    )
+    assert code == 1
+    assert "ERROR:" in err
+    assert "Traceback" not in err
+
+    # 2.Injeected LinearAPIError across all 5 tracker-* subcommands + preflight-issue + decide-pr-body -> exit 1
+    for method, argv in (
+        ("get_issue", ["tracker-get-issue", "--issue", "REC-1"]),
+        ("get_issue", ["preflight-issue", "--issue", "REC-1"]),
+        ("list_issue_comments", ["decide-pr-body", "--issue", "REC-1"]),
+        ("post_issue_comment", ["tracker-comment", "--issue", "REC-1", "--body", "hi"]),
+        ("add_labels", ["tracker-label", "--issue", "REC-1", "--add", "ai-pr"]),
+        ("remove_label", ["tracker-label", "--issue", "REC-1", "--remove", "Ready for work"]),
+        ("set_workflow_state", ["tracker-set-state", "--issue", "REC-1", "--state", "In Review"]),
+        ("list_ready_issues", ["tracker-list-ready"]),
+    ):
+        err_tracker = FakeIssueTrackerClient()
+        err_tracker.issues["REC-1"] = make_tracker_issue("REC-1", labels=("Ready for work",))
+        err_tracker.errors[method] = LinearAPIError(f"Linear GraphQL boom in {method}")
+        code, _out, err = _invoke(["--config", linear_cfg, *argv], tracker_client=err_tracker)
+        assert code == 1
+        assert f"Linear GraphQL boom in {method}" in err
+
+    # 3. Injected TrackerAPIError / LinearNotFoundError also caught cleanly -> exit 1
+    err_tracker = FakeIssueTrackerClient()
+    err_tracker.errors["list_ready_issues"] = TrackerAPIError("network timeout")
+    code, _out, err = _invoke(
+        ["--config", linear_cfg, "tracker-list-ready"],
+        tracker_client=err_tracker,
+    )
+    assert code == 1
+    assert "network timeout" in err
+
+    err_tracker.errors["get_issue"] = LinearNotFoundError("deleted issue")
+    code, _out, err = _invoke(
+        ["--config", linear_cfg, "tracker-get-issue", "--issue", "REC-9"],
+        tracker_client=err_tracker,
+    )
+    assert code == 1
+    assert "deleted issue" in err
+
+    # 4. Uninjected live-client path without LINEAR_API_KEY fails closed with exit 1
+    monkeypatch.delenv("LINEAR_API_KEY", raising=False)
+    code, _out, err = _invoke(["--config", linear_cfg, "tracker-list-ready"])
+    assert code == 1
+    assert "LINEAR_API_KEY" in err or "API key is required" in err
+
+    # 5. preflight-pr on a Linear-linked branch without tracker_client or LINEAR_API_KEY
+    # triggers _LazyIssueTrackerClient and fails closed with exit 1.
+    gh_client = FakeGitHubClient()
+    gh_client.prs[99] = {
+        "number": 99,
+        "state": "OPEN",
+        "labels": [{"name": "ai-pr"}],
+        "head": {
+            "ref": "agent/REC-99-missing-key",
+            "sha": "sha-99",
+            "repo": {"full_name": "org/repo"},
+        },
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+    }
+    code, _out, err = _invoke(
+        ["--config", linear_cfg, "preflight-pr", "--repo", "org/repo", "--pr", "99"],
+        client=gh_client,
+    )
+    assert code == 1
+    assert "LINEAR_API_KEY" in err or "API key is required" in err
+
+    # 6. Missing --body-file and --body-file - stdin support
+    code, _out, err = _invoke(
+        [
+            "--config",
+            linear_cfg,
+            "tracker-comment",
+            "--issue",
+            "REC-1",
+            "--body-file",
+            str(tmp_path / "does-not-exist.md"),
+        ],
+        tracker_client=fake_tracker,
+    )
+    assert code == 1
+    assert "Could not read --body-file" in err
+
+    fake_tracker.issues["REC-1"] = make_tracker_issue("REC-1")
+    code, out, err = _invoke(
+        ["--config", linear_cfg, "tracker-comment", "--issue", "REC-1", "--body-file", "-"],
+        tracker_client=fake_tracker,
+        stdin_text="Via body-file stdin",
+    )
+    assert code == 0, err
+    assert fake_tracker.posted_comments[-1][1] == "Via body-file stdin"

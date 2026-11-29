@@ -11,9 +11,16 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from recursion_foundry_ci.checks import evaluate_checks_live, wait_for_checks
-from recursion_foundry_ci.config import DEFAULT_CONFIG_FILENAME, Config, ConfigError, load_config
+from recursion_foundry_ci.config import (
+    DEFAULT_CONFIG_FILENAME,
+    Config,
+    ConfigError,
+    has_unsafe_author_chars,
+    load_config,
+)
 from recursion_foundry_ci.github import GitHubAPIError, GitHubClient, UrllibGitHubClient
 from recursion_foundry_ci.hitl import HitlContext, HitlError, create_hitl_backend
+from recursion_foundry_ci.linear import LinearAPIError
 from recursion_foundry_ci.preflight import (
     check_issue_preflight,
     check_pr_preflight,
@@ -25,6 +32,7 @@ from recursion_foundry_ci.protected_paths import (
     scan_pr_protected_paths,
 )
 from recursion_foundry_ci.recovery import (
+    _LINEAR_ISSUE_ID_RE,
     decide_ci_remediation_budget,
     decide_ci_remediation_post_run,
     decide_no_verdict_recovery,
@@ -38,6 +46,13 @@ from recursion_foundry_ci.reviews import (
     is_approved_label_stale,
     latest_substantive_verdict,
     validate_approval_freshness,
+)
+from recursion_foundry_ci.tracker import (
+    _DECIMAL_ISSUE_ID_RE,
+    READY_ISSUES_DEFAULT_LIMIT,
+    IssueTrackerClient,
+    TrackerAPIError,
+    create_issue_tracker,
 )
 from recursion_foundry_ci.watchdog import WatchdogAllFetchesFailedError, run_watchdog_scan
 
@@ -60,8 +75,13 @@ def write_github_outputs(path: str | Path, values: dict[str, Any]) -> None:
             else:
                 val_str = str(raw_val)
 
+            if "\x00" in val_str:
+                val_str = val_str.replace("\x00", "")
+
             if "\n" in val_str or "\r" in val_str:
                 delimiter = f"RF_CI_EOF_{secrets.token_hex(8)}"
+                while delimiter in val_str:
+                    delimiter = f"RF_CI_EOF_{secrets.token_hex(8)}"
                 fh.write(f"{key}<<{delimiter}\n{val_str}\n{delimiter}\n")
             else:
                 fh.write(f"{key}={val_str}\n")
@@ -104,6 +124,54 @@ def _resolve_hitl_backend_override(backend_arg: str | None) -> str | None:
     return env_backend or None
 
 
+def _validate_issue_id(
+    raw_issue: str,
+    config: Config,
+    *,
+    allow_numeric_pr_on_linear: bool = False,
+) -> int | str:
+    """Validate `--issue` against the active `[tracker].backend` (fail-closed).
+
+    - `backend == "github"`: strictly canonical decimal (`"42"` -> `42`), no
+      leading/trailing whitespace or leading zeros (`" 42"`, `"007"`, `"0"`
+      are rejected to preserve exact identifier round-trip identity).
+    - `backend == "linear"`: canonical uppercase `<TEAM>-<N>` scoped to
+      `config.linear.team_key` (or also canonical decimal when `hitl-notify` /
+      `hitl-ask` targets a numeric GitHub PR number in W2/W3/W5).
+    """
+    if not isinstance(raw_issue, str):
+        raise ValueError(f"--issue must be a string identifier, got {raw_issue!r}")
+    backend = config.tracker.backend
+    if backend == "github":
+        if not _DECIMAL_ISSUE_ID_RE.fullmatch(raw_issue) or int(raw_issue) <= 0:
+            raise ValueError(
+                "--issue must be a positive numeric GitHub issue number when "
+                f'[tracker].backend = "github", got {raw_issue!r}'
+            )
+        return int(raw_issue)
+    if backend == "linear":
+        if allow_numeric_pr_on_linear and _DECIMAL_ISSUE_ID_RE.fullmatch(raw_issue):
+            if int(raw_issue) <= 0:
+                raise ValueError(
+                    f"--issue numeric PR/issue number must be positive, got {raw_issue!r}"
+                )
+            return int(raw_issue)
+        if not _LINEAR_ISSUE_ID_RE.fullmatch(raw_issue):
+            raise ValueError(
+                "--issue must be a canonical uppercase TEAM-N Linear identifier "
+                f'(e.g. "REC-42") when [tracker].backend = "linear", got {raw_issue!r}'
+            )
+        team_key = config.linear.team_key
+        if not team_key:
+            raise ConfigError('[linear].team_key is required when [tracker].backend = "linear"')
+        if not raw_issue.startswith(f"{team_key}-"):
+            raise ValueError(
+                f"--issue {raw_issue!r} does not match configured [linear].team_key {team_key!r}"
+            )
+        return raw_issue
+    raise ValueError(f"Unsupported [tracker].backend {backend!r}")
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="rf-ci",
@@ -130,7 +198,9 @@ def _build_parser() -> argparse.ArgumentParser:
     # 2. preflight-issue
     p_issue = sub.add_parser("preflight-issue", help="Run live-API W1 issue preflight guard.")
     p_issue.add_argument("--repo", default=None, help="Repository owner/name.")
-    p_issue.add_argument("--issue", type=int, required=True, help="Issue number.")
+    p_issue.add_argument(
+        "--issue", type=str, required=True, help="Issue identifier ('42' or 'TEAM-123')."
+    )
 
     # 3. preflight-pr
     p_pr = sub.add_parser("preflight-pr", help="Run live-API PR preflight guard.")
@@ -189,10 +259,12 @@ def _build_parser() -> argparse.ArgumentParser:
     # 7. decide-pr-body
     p_body = sub.add_parser(
         "decide-pr-body",
-        help="Decide W1 PR body (`Part of #N` vs `Closes #N`) from worker outcome & comments.",
+        help="Decide W1 PR body (`Part of` vs `Closes`) from worker outcome & comments.",
     )
     p_body.add_argument("--repo", default=None, help="Repository owner/name.")
-    p_body.add_argument("--issue", type=int, required=True, help="Issue number.")
+    p_body.add_argument(
+        "--issue", type=str, required=True, help="Issue identifier ('42' or 'TEAM-123')."
+    )
     p_body.add_argument(
         "--worker-outcome",
         default="success",
@@ -330,7 +402,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_notify.add_argument(
         "--repo", default=None, help="Repository owner/name (for github_comment)."
     )
-    p_notify.add_argument("--issue", type=int, default=None, help="Issue or PR number.")
+    p_notify.add_argument(
+        "--issue",
+        type=str,
+        default=None,
+        help="Issue or PR identifier ('42' or 'TEAM-123').",
+    )
     p_notify.add_argument("--target-url", default=None, help="Optional PR/Issue URL for context.")
 
     # 13. hitl-ask
@@ -342,8 +419,97 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ask.add_argument("--timeout", type=int, default=None, help="Timeout in seconds.")
     p_ask.add_argument("--backend", default=None, help="Override configured HITL backend.")
     p_ask.add_argument("--repo", default=None, help="Repository owner/name (for github_comment).")
-    p_ask.add_argument("--issue", type=int, default=None, help="Issue or PR number.")
+    p_ask.add_argument(
+        "--issue",
+        type=str,
+        default=None,
+        help="Issue or PR identifier ('42' or 'TEAM-123').",
+    )
     p_ask.add_argument("--target-url", default=None, help="Optional PR/Issue URL for context.")
+
+    # 14. tracker-get-issue
+    p_t_get = sub.add_parser(
+        "tracker-get-issue",
+        help="Fetch normalized issue metadata from the configured issue tracker.",
+    )
+    p_t_get.add_argument("--repo", default=None, help="Repository owner/name (GitHub backend).")
+    p_t_get.add_argument(
+        "--issue", type=str, required=True, help="Issue identifier ('42' or 'TEAM-123')."
+    )
+
+    # 15. tracker-comment
+    p_t_comment = sub.add_parser(
+        "tracker-comment",
+        help="Post a comment on an issue in the configured issue tracker.",
+    )
+    p_t_comment.add_argument("--repo", default=None, help="Repository owner/name (GitHub backend).")
+    p_t_comment.add_argument(
+        "--issue", type=str, required=True, help="Issue identifier ('42' or 'TEAM-123')."
+    )
+    p_t_comment_body = p_t_comment.add_mutually_exclusive_group(required=True)
+    p_t_comment_body.add_argument(
+        "--body",
+        default=None,
+        help="Comment body Markdown text, or '-' to read from stdin.",
+    )
+    p_t_comment_body.add_argument(
+        "--body-file",
+        default=None,
+        help="Path to comment body Markdown file, or '-' to read from stdin.",
+    )
+
+    # 16. tracker-label
+    p_t_label = sub.add_parser(
+        "tracker-label",
+        help="Add and/or remove labels on an issue in the configured issue tracker.",
+    )
+    p_t_label.add_argument("--repo", default=None, help="Repository owner/name (GitHub backend).")
+    p_t_label.add_argument(
+        "--issue", type=str, required=True, help="Issue identifier ('42' or 'TEAM-123')."
+    )
+    p_t_label.add_argument(
+        "--add",
+        action="append",
+        nargs="+",
+        default=[],
+        help="Label name(s) to add (repeatable).",
+    )
+    p_t_label.add_argument(
+        "--remove",
+        action="append",
+        nargs="+",
+        default=[],
+        help="Label name(s) to remove (repeatable).",
+    )
+
+    # 17. tracker-set-state
+    p_t_state = sub.add_parser(
+        "tracker-set-state",
+        help="Transition an issue to a workflow state in the configured issue tracker.",
+    )
+    p_t_state.add_argument("--repo", default=None, help="Repository owner/name (GitHub backend).")
+    p_t_state.add_argument(
+        "--issue", type=str, required=True, help="Issue identifier ('42' or 'TEAM-123')."
+    )
+    p_t_state.add_argument(
+        "--state",
+        type=str,
+        required=True,
+        help="Target workflow state name (empty string is a no-op when unconfigured).",
+    )
+
+    # 18. tracker-list-ready
+    p_t_ready = sub.add_parser(
+        "tracker-list-ready",
+        help="List open issues carrying the configured ready_for_work label.",
+    )
+    p_t_ready.add_argument("--repo", default=None, help="Repository owner/name (GitHub backend).")
+    p_t_ready.add_argument(
+        "--limit",
+        type=int,
+        default=READY_ISSUES_DEFAULT_LIMIT,
+        help=f"Maximum ready issues to return (default: {READY_ISSUES_DEFAULT_LIMIT}).",
+    )
 
     return parser
 
@@ -382,14 +548,105 @@ def _parse_var_assignments(
     return values
 
 
+def _flatten_label_args(raw_groups: list[list[str]]) -> list[str]:
+    labels: list[str] = []
+    for group in raw_groups:
+        for item in group:
+            stripped = item.strip()
+            if not stripped:
+                raise ValueError("Label name must be a non-empty string")
+            labels.append(stripped)
+    return labels
+
+
+def _resolve_comment_body(
+    body_arg: str | None,
+    body_file_arg: str | None,
+    *,
+    stdin: TextIO,
+) -> str:
+    if body_arg is not None:
+        if body_arg == "-":
+            try:
+                raw = stdin.read()
+            except OSError as exc:
+                raise ValueError(f"Could not read comment body from stdin: {exc}") from exc
+        else:
+            raw = body_arg
+    elif body_file_arg is not None:
+        if body_file_arg == "-":
+            try:
+                raw = stdin.read()
+            except OSError as exc:
+                raise ValueError(f"Could not read comment body from stdin: {exc}") from exc
+        else:
+            path = Path(body_file_arg)
+            try:
+                raw = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                raise ValueError(f"Could not read --body-file {path}: {exc}") from exc
+    else:
+        raise ValueError("Provide either --body <TEXT|-> or --body-file <PATH|->")
+
+    if not raw.strip():
+        raise ValueError("Comment body must be non-empty")
+    return raw
+
+
+class _LazyIssueTrackerClient:
+    """Defer tracker client construction until `check_pr_preflight` actually needs it.
+
+    On a PR whose branch does not match `<branch_prefix><TEAM-N>` (e.g. a
+    Dependabot or manual maintenance PR), `check_pr_preflight` never inspects a
+    linked issue, so jobs running without `LINEAR_API_KEY` do not fail
+    prematurely; if a Linear-linked branch IS present, `get_issue` runs and
+    fails closed when credentials are missing.
+    """
+
+    def __init__(self, factory: Any) -> None:
+        self._factory = factory
+        self._instance: IssueTrackerClient | None = None
+
+    def _get(self) -> IssueTrackerClient:
+        if self._instance is None:
+            self._instance = self._factory()
+        return self._instance
+
+    def get_issue(self, issue_id: str) -> Any:
+        return self._get().get_issue(issue_id)
+
+    def list_ready_issues(
+        self, label: str, *, limit: int = READY_ISSUES_DEFAULT_LIMIT
+    ) -> list[Any]:
+        return self._get().list_ready_issues(label, limit=limit)
+
+    def list_issue_comments(self, issue_id: str) -> list[dict[str, Any]]:
+        return self._get().list_issue_comments(issue_id)
+
+    def post_issue_comment(self, issue_id: str, body: str) -> dict[str, Any]:
+        return self._get().post_issue_comment(issue_id, body)
+
+    def add_labels(self, issue_id: str, labels: list[str]) -> None:
+        self._get().add_labels(issue_id, labels)
+
+    def remove_label(self, issue_id: str, label: str) -> None:
+        self._get().remove_label(issue_id, label)
+
+    def set_workflow_state(self, issue_id: str, state_name: str) -> None:
+        self._get().set_workflow_state(issue_id, state_name)
+
+
 def run_cli(
     argv: list[str] | None = None,
     *,
     client: GitHubClient | None = None,
+    tracker_client: IssueTrackerClient | None = None,
+    stdin: TextIO | None = None,
     stdout: TextIO | None = None,
     stderr: TextIO | None = None,
 ) -> int:
     """Execute the `rf-ci` CLI and return a process exit code."""
+    inp = stdin if stdin is not None else sys.stdin
     out = stdout if stdout is not None else sys.stdout
     err = stderr if stderr is not None else sys.stderr
     parser = _build_parser()
@@ -401,6 +658,14 @@ def run_cli(
 
     def get_client() -> GitHubClient:
         return client if client is not None else UrllibGitHubClient.from_env()
+
+    def get_tracker(cfg: Config, repo_arg: str | None) -> IssueTrackerClient:
+        if tracker_client is not None:
+            return tracker_client
+        if cfg.tracker.backend == "github":
+            repo_slug = _resolve_repo(repo_arg)
+            return create_issue_tracker(cfg, github_client=get_client(), repo=repo_slug)
+        return create_issue_tracker(cfg)
 
     try:
         if args.command == "render-prompt":
@@ -446,38 +711,50 @@ def run_cli(
                     # before checkout and cannot read this file, but every STEP
                     # can consume the configured label names from these outputs
                     # instead of hardcoding literals (config drift guard).
-                    # Only labels referenced by workflow steps are emitted;
-                    # `ready_for_work` and `workflow_changes` are consumed
-                    # engine-side (preflight/watchdog read the config directly)
-                    # and by W1's job-level `vars.LABEL_READY_FOR_WORK` fallback.
                     "label_ai_pr": config.labels.ai_pr,
                     "label_review_requested": config.labels.review_requested,
                     "label_review_pending": config.labels.review_pending,
                     "label_approved": config.labels.approved,
                     "label_needs_human": config.labels.needs_human,
-                    # Tracker wiring consumed by the Phase-3 Linear intake
-                    # workflows (no-op gates when backend is the default
-                    # "github").
+                    # Tracker wiring consumed by the Phase-3 Linear intake and
+                    # mirroring workflows (no-op gates when backend is the
+                    # default "github").
+                    "label_ready_for_work": config.labels.ready_for_work,
                     "tracker_backend": config.tracker.backend,
                     "linear_team_key": config.linear.team_key,
+                    "linear_worker_author_name": config.linear.worker_author_name,
+                    "linear_state_in_progress": config.linear.state_in_progress,
+                    "linear_state_in_review": config.linear.state_in_review,
+                    "linear_state_needs_human": config.linear.state_needs_human,
+                    "linear_state_done": config.linear.state_done,
                 },
             )
             return 0
 
         if args.command == "preflight-issue":
-            repo = _resolve_repo(args.repo)
-            result = check_issue_preflight(get_client(), repo, args.issue, config)
+            issue_id = _validate_issue_id(args.issue, config)
+            if tracker_client is not None or config.tracker.backend == "linear":
+                tracker = get_tracker(config, args.repo)
+                repo = (args.repo or "").strip()
+                result = check_issue_preflight(tracker, repo, issue_id, config)
+            else:
+                repo = _resolve_repo(args.repo)
+                result = check_issue_preflight(get_client(), repo, issue_id, config)
             _emit_json(result.to_dict(), stdout=out, github_output=args.github_output)
             return 0
 
         if args.command == "preflight-pr":
             repo = _resolve_repo(args.repo)
+            pr_tracker: IssueTrackerClient | None = tracker_client
+            if pr_tracker is None and config.tracker.backend == "linear":
+                pr_tracker = _LazyIssueTrackerClient(lambda: create_issue_tracker(config))
             result = check_pr_preflight(
                 get_client(),
                 repo,
                 args.pr,
                 config,
                 require_ai_pr=args.require_ai_pr,
+                tracker_client=pr_tracker,
             )
             _emit_json(result.to_dict(), stdout=out, github_output=args.github_output)
             return 0
@@ -556,14 +833,41 @@ def run_cli(
             return 0
 
         if args.command == "decide-pr-body":
-            repo = _resolve_repo(args.repo)
-            comments = get_client().list_issue_comments(repo, args.issue)
-            decision = decide_pr_body(
-                issue_number=args.issue,
-                worker_outcome=args.worker_outcome,
-                comments=comments,
-                worker_login=config.bots.worker_login,
-            )
+            issue_id = _validate_issue_id(args.issue, config)
+            if config.tracker.backend == "linear":
+                worker_author = config.linear.worker_author_name
+                if (
+                    not worker_author
+                    or worker_author != worker_author.strip()
+                    or has_unsafe_author_chars(worker_author)
+                ):
+                    raise ConfigError(
+                        "[linear].worker_author_name must be a trimmed, control-char-free "
+                        'non-empty string when [tracker].backend = "linear"'
+                    )
+                tracker = get_tracker(config, args.repo)
+                comments = tracker.list_issue_comments(str(issue_id))
+                decision = decide_pr_body(
+                    issue_number=issue_id,
+                    worker_outcome=args.worker_outcome,
+                    comments=comments,
+                    worker_login=worker_author,
+                    tracker_backend="linear",
+                )
+            else:
+                if tracker_client is not None:
+                    comments = tracker_client.list_issue_comments(str(issue_id))
+                else:
+                    repo = _resolve_repo(args.repo)
+                    assert isinstance(issue_id, int)
+                    comments = get_client().list_issue_comments(repo, issue_id)
+                decision = decide_pr_body(
+                    issue_number=issue_id,
+                    worker_outcome=args.worker_outcome,
+                    comments=comments,
+                    worker_login=config.bots.worker_login,
+                    tracker_backend="github",
+                )
             _emit_json(decision.to_dict(), stdout=out, github_output=args.github_output)
             return 0
 
@@ -721,16 +1025,21 @@ def run_cli(
             return 0
 
         if args.command == "hitl-notify":
+            validated_issue = (
+                _validate_issue_id(args.issue, config, allow_numeric_pr_on_linear=True)
+                if args.issue is not None
+                else None
+            )
             backend = create_hitl_backend(
                 config,
                 backend_override=_resolve_hitl_backend_override(args.backend),
                 github_client=client,
                 repo=args.repo,
-                issue_number=args.issue,
+                issue_number=validated_issue,
             )
             ctx = HitlContext.from_env(
                 repo=args.repo,
-                issue_number=args.issue,
+                issue_number=validated_issue,
                 target_url=args.target_url,
             )
             res = backend.notify(args.message, context=ctx)
@@ -738,16 +1047,21 @@ def run_cli(
             return 0
 
         if args.command == "hitl-ask":
+            validated_issue = (
+                _validate_issue_id(args.issue, config, allow_numeric_pr_on_linear=True)
+                if args.issue is not None
+                else None
+            )
             backend = create_hitl_backend(
                 config,
                 backend_override=_resolve_hitl_backend_override(args.backend),
                 github_client=client,
                 repo=args.repo,
-                issue_number=args.issue,
+                issue_number=validated_issue,
             )
             ctx = HitlContext.from_env(
                 repo=args.repo,
-                issue_number=args.issue,
+                issue_number=validated_issue,
                 target_url=args.target_url,
             )
             timeout_s = (
@@ -759,15 +1073,137 @@ def run_cli(
             out.write(reply + "\n")
             return 0
 
+        if args.command == "tracker-get-issue":
+            issue_id = _validate_issue_id(args.issue, config)
+            tracker = get_tracker(config, args.repo)
+            issue = tracker.get_issue(str(issue_id))
+            payload = {
+                **issue.to_dict(),
+                "state": issue.state_name,
+            }
+            _emit_json(payload, stdout=out, github_output=args.github_output)
+            return 0
+
+        if args.command == "tracker-comment":
+            issue_id = _validate_issue_id(args.issue, config)
+            body = _resolve_comment_body(args.body, args.body_file, stdin=inp)
+            tracker = get_tracker(config, args.repo)
+            comment = tracker.post_issue_comment(str(issue_id), body)
+            comment_id = str(comment.get("id") or "") if isinstance(comment, dict) else ""
+            payload = {
+                "ok": True,
+                "issue_id": str(issue_id),
+                "comment_id": comment_id,
+            }
+            _emit_json(payload, stdout=out, github_output=args.github_output)
+            return 0
+
+        if args.command == "tracker-label":
+            issue_id = _validate_issue_id(args.issue, config)
+            to_add = list(dict.fromkeys(_flatten_label_args(args.add)))
+            to_remove = list(dict.fromkeys(_flatten_label_args(args.remove)))
+            if not to_add and not to_remove:
+                raise ValueError("Provide at least one --add <LABEL> or --remove <LABEL>")
+            overlap = set(to_add) & set(to_remove)
+            if overlap:
+                raise ValueError(
+                    "Cannot --add and --remove the same label(s) in one call: "
+                    f"{', '.join(sorted(overlap))}"
+                )
+            tracker = get_tracker(config, args.repo)
+            if to_add:
+                tracker.add_labels(str(issue_id), to_add)
+            for label_name in to_remove:
+                tracker.remove_label(str(issue_id), label_name)
+            payload = {
+                "ok": True,
+                "issue_id": str(issue_id),
+                "added": to_add,
+                "removed": to_remove,
+            }
+            _emit_json(payload, stdout=out, github_output=args.github_output)
+            return 0
+
+        if args.command == "tracker-set-state":
+            issue_id = _validate_issue_id(args.issue, config)
+            state_name = args.state.strip()
+            tracker = get_tracker(config, args.repo)
+            tracker.set_workflow_state(str(issue_id), state_name)
+            payload = {
+                "ok": True,
+                "issue_id": str(issue_id),
+                "state": state_name,
+                "noop": not bool(state_name),
+            }
+            _emit_json(payload, stdout=out, github_output=args.github_output)
+            return 0
+
+        if args.command == "tracker-list-ready":
+            if args.limit < 0:
+                raise ValueError(f"--limit must be non-negative, got {args.limit}")
+            tracker = get_tracker(config, args.repo)
+            ready_issues = tracker.list_ready_issues(
+                config.labels.ready_for_work,
+                limit=args.limit,
+            )
+            blocking_labels = {
+                config.labels.needs_human,
+                config.labels.workflow_changes,
+                *config.labels.container_labels,
+            }
+            allowed_state_types = set(config.linear.intake_allowed_state_types)
+            items: list[dict[str, Any]] = []
+            for issue in ready_issues:
+                issue_label_set = set(issue.labels)
+                has_ready = config.labels.ready_for_work in issue_label_set
+                has_blocking = bool(blocking_labels & issue_label_set)
+                state_allowed = (
+                    issue.state_type in allowed_state_types
+                    if config.tracker.backend == "linear"
+                    else True
+                )
+                items.append(
+                    {
+                        **issue.to_dict(),
+                        "state": issue.state_name,
+                        "branch": f"{config.repo.branch_prefix}{issue.identifier}",
+                        "eligible": (
+                            issue.is_open and has_ready and state_allowed and not has_blocking
+                        ),
+                    }
+                )
+            payload = {
+                "tracker_backend": config.tracker.backend,
+                "ready_label": config.labels.ready_for_work,
+                "branch_prefix": config.repo.branch_prefix,
+                "default_branch": config.repo.default_branch,
+                "count": len(items),
+                "issues": items,
+            }
+            _emit_json(
+                payload,
+                stdout=out,
+                github_output=args.github_output,
+                output_fields={
+                    "tracker_backend": config.tracker.backend,
+                    "count": len(items),
+                    "issues": items,
+                },
+            )
+            return 0
+
         raise ValueError(f"Unknown command: {args.command}")
 
     except (
         ConfigError,
         GitHubAPIError,
+        TrackerAPIError,
+        LinearAPIError,
         PromptRenderError,
         HitlError,
         WatchdogAllFetchesFailedError,
         ValueError,
+        OSError,
     ) as exc:
         err.write(f"ERROR: {exc}\n")
         return 1
