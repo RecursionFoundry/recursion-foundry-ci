@@ -989,8 +989,14 @@ def test_cli_tracker_subcommands_end_to_end(
         tracker_client=fail_tracker,
     )
     assert code == 1
+    # Adds run first, so the pinned interim state is the dispatch-unsafe
+    # window: the issue is already claimed (`ai-pr`) while still
+    # intake-eligible ("Ready for work" present). This pins the current
+    # ordering's behavior; Phase 3 must never dispatch on top of this
+    # two-step call (see the handler's ordering note).
     partial = fail_tracker.get_issue("REC-38")
     assert "ai-pr" in partial.labels and "needs-human" in partial.labels
+    assert "Ready for work" in partial.labels
     # Re-run without the injected error: converges.
     fail_tracker.errors.clear()
     code, out, err = _invoke(

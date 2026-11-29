@@ -467,7 +467,12 @@ def _build_parser() -> argparse.ArgumentParser:
         action="append",
         nargs="+",
         default=[],
-        help="Label name(s) to add (repeatable). Add/remove are separate idempotent mutations; re-run the same command to converge after a partial failure.",
+        help=(
+            "Label name(s) to add (repeatable). Add/remove are separate idempotent"
+            " mutations: re-running the same command converges after transient failures,"
+            " while a deterministic failure (e.g. an unknown label name) fails identically"
+            " on every retry."
+        ),
     )
     p_t_label.add_argument(
         "--remove",
@@ -1107,14 +1112,24 @@ def run_cli(
                     f"{', '.join(sorted(overlap))}"
                 )
             tracker = get_tracker(config, args.repo)
-            # Atomicity note: the IssueTrackerClient protocol exposes add and
-            # remove separately, so a combined invocation is NOT a single
-            # transaction — a failure mid-loop exits 1 with a partial
-            # transition. Both operations are idempotent on every backend
-            # (Linear `addedLabelIds`/`removedLabelIds`, GitHub add/remove are
-            # set semantics), so re-running the SAME invocation converges to
-            # the intended end state. A single-mutation add+remove belongs to
-            # the Phase-3 mirroring consolidation (REC-39/REC-41).
+            # Atomicity & ordering note: the IssueTrackerClient protocol
+            # exposes add and remove separately, so a combined invocation is
+            # NOT a single transaction. Adds run FIRST, so a failure mid-loop
+            # leaves the issue already claimed while still intake-eligible —
+            # the dispatch-unsafe window (a concurrent poller dispatch could
+            # double-claim). Phase 3 must therefore never build dispatch or
+            # intake decisions on top of this two-step call; a single-mutation
+            # add+remove belongs to the Phase-3 mirroring consolidation
+            # (REC-39/REC-41). (Remove-first would invert the window to
+            # "temporarily invisible to the poller", which is safer for
+            # intake claims but drops add-needs-human escalations into silent
+            # limbo — a generic subcommand cannot know label roles, so the
+            # ordering stays add-first and the constraint is documented.)
+            # Convergence: re-running the SAME invocation converges after
+            # TRANSIENT failures. A deterministic failure (e.g. a label name
+            # that does not exist — Linear refuses it fail-closed in
+            # `_resolve_label_id`) fails identically on every retry, leaving
+            # the mixed state in place until the configuration is fixed.
             if to_add:
                 tracker.add_labels(str(issue_id), to_add)
             for label_name in to_remove:
