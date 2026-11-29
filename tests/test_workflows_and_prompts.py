@@ -30,8 +30,8 @@ EXPECTED_WORKFLOWS = (
 
 EXPECTED_PROMPTS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "w1-implement.md": (
-        ("ISSUE_NUMBER", "BRANCH", "REPO"),
-        ("ISSUE_NUMBER", "BRANCH", "REPO"),
+        ("ISSUE_ID", "BRANCH", "REPO", "ISSUE_CONTENT", "TRACKER_BACKEND"),
+        ("ISSUE_ID", "BRANCH", "REPO", "ISSUE_CONTENT", "TRACKER_BACKEND"),
     ),
     "w2-review.md": (
         ("PR_NUMBER", "HEAD_SHA", "REPO", "REVIEWER_LOGIN", "WORKER_LOGIN"),
@@ -302,7 +302,9 @@ def test_prompts_render_cleanly_and_preserve_shell_and_graphql_vars(filename: st
     assert "ask_human.py" not in template_text
 
     sample_values = {
-        "ISSUE_NUMBER": "42",
+        "ISSUE_ID": "REC-42",
+        "ISSUE_CONTENT": "# Add Antigravity CLI\n\nImplement the CLI worker.\n\n--- comment by someone ---\nPlease also add tests.",
+        "TRACKER_BACKEND": "linear",
         "PR_NUMBER": "108",
         "BRANCH": "agent/issue-42",
         "HEAD_SHA": "abcdef0123456789abcdef0123456789abcdef01",
@@ -343,6 +345,87 @@ def test_prompts_render_cleanly_and_preserve_shell_and_graphql_vars(filename: st
             allowed_vars=allowed,
             required_vars=required,
         )
+
+
+def test_w1_multi_trigger_linear_intake_invariants() -> None:
+    """PR 3a (REC-39): W1 accepts three intake triggers and keeps tracker
+    credentials and untrusted dispatch payloads out of the agent shell."""
+    w1 = _load_yaml_if_available(WORKFLOWS_DIR / "issue-to-pr.yml")
+
+    # 1. Multi-trigger intake declaration.
+    on = w1[True] if True in w1 else w1["on"]
+    assert "issues" in on and on["issues"] == {"types": ["labeled"]}
+    assert on["repository_dispatch"] == {"types": ["linear-issue-ready"]}
+    wf_dispatch = on["workflow_dispatch"]
+    assert wf_dispatch["inputs"]["issue_id"]["required"] is True
+
+    # 2. Trigger-aware job guard (the legacy label-only guard silently skipped
+    #    every step on dispatch events).
+    job = w1["jobs"]["implement-issue"]
+    guard = str(job.get("if") or "")
+    assert "github.event_name == 'issues'" in guard
+    assert "linear-issue-ready" in guard
+    assert "github.event_name == 'workflow_dispatch'" in guard
+
+    # 3. Concurrency key resolves an identifier from every trigger context;
+    #    `github.run_id` keeps malformed dispatches isolated instead of
+    #    collapsing into one shared cancel-in-progress slot.
+    group = str(job["concurrency"]["group"])
+    assert "github.event.issue.number" in group
+    assert "inputs.issue_id" in group
+    assert "github.event.client_payload.issue_id" in group
+    assert "github.run_id" in group
+
+    # 4. Untrusted dispatch payload never reaches a shell: `client_payload`
+    #    may appear only inside `${{ }}` expressions and env (opaque --issue
+    #    input), never interpolated into a `run:` block.
+    for step in _iter_steps_from_parsed(w1):
+        run_cmd = str(step.get("run") or "")
+        assert "client_payload" not in run_cmd, (
+            f"Step {step.get('name')!r} interpolates client_payload into shell"
+        )
+
+    # 5. LINEAR_API_KEY is wired only to trusted rf-ci steps — never into the
+    #    run-agent composite action (prompt injection must not reach it).
+    worker_step = next(
+        s for s in _iter_steps_from_parsed(w1) if str(s.get("uses") or "").endswith("run-agent")
+    )
+    worker_inputs = worker_step.get("with") or {}
+    worker_env = worker_step.get("env") or {}
+    assert "LINEAR_API_KEY" not in str(worker_inputs)
+    assert "LINEAR_API_KEY" not in str(worker_env)
+    trusted_linear_steps = 0
+    for step in _iter_steps_from_parsed(w1):
+        env = step.get("env") or {}
+        if "LINEAR_API_KEY" in env:
+            assert not str(step.get("uses") or "").startswith("actions/"), (
+                f"Step {step.get('name')!r} wires LINEAR_API_KEY into a third-party action"
+            )
+            trusted_linear_steps += 1
+    assert trusted_linear_steps >= 3, "Expected LINEAR_API_KEY on trusted tracker steps"
+
+    # 6. Mirroring NEVER re-applies the ready-for-work label: the only
+    #    ready-label mutation on the tracker issue is a removal.
+    mirror = next(s for s in _iter_steps_from_parsed(w1) if s.get("id") == "mirror")
+    mirror_run = str(mirror["run"])
+    assert '--remove "$READY_LABEL"' in mirror_run
+    assert '--add "$READY_LABEL"' not in mirror_run
+
+    # 7. Deferred-work sentinel: the trusted post step enforces the first-line
+    #    marker before posting, and the prompt instructs the sentinel write.
+    sentinel = next(
+        s
+        for s in _iter_steps_from_parsed(w1)
+        if "deferred-work marker from sentinel" in str(s.get("name") or "")
+    )
+    assert "<!--ai-deferred-workflows-->" in str(sentinel["run"])
+
+    w1_prompt = (PROMPTS_DIR / "w1-implement.md").read_text(encoding="utf-8")
+    assert "ai-deferred-workflows" in w1_prompt
+    assert "RUNNER_TEMP" in w1_prompt
+    # Tracker-aware issue reading: no `gh issue view` assumption.
+    assert "gh issue view" not in w1_prompt
+    assert "ISSUE_CONTENT" in w1_prompt
 
 
 def test_public_oss_hygiene_in_github_opencode_and_gitleaks() -> None:

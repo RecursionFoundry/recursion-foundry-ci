@@ -716,6 +716,7 @@ def run_cli(
                     "label_review_pending": config.labels.review_pending,
                     "label_approved": config.labels.approved,
                     "label_needs_human": config.labels.needs_human,
+                    "label_workflow_changes": config.labels.workflow_changes,
                     # Tracker wiring consumed by the Phase-3 Linear intake and
                     # mirroring workflows (no-op gates when backend is the
                     # default "github").
@@ -1078,9 +1079,18 @@ def run_cli(
             issue_id = _validate_issue_id(args.issue, config)
             tracker = get_tracker(config, args.repo)
             issue = tracker.get_issue(str(issue_id))
+            # Trusted W1 pre-step support (REC-39): the workflow renders the
+            # issue body plus recent comments into the worker prompt so the
+            # agent shell never needs tracker credentials (LINEAR_API_KEY
+            # stays out of the untrusted agent environment). Comments reuse
+            # the exact normalized contract `markers.py` reads
+            # (`user.login`, `body`, `created_at`) — same shape on GitHub
+            # and Linear.
+            comments = tracker.list_issue_comments(str(issue_id))
             payload = {
                 **issue.to_dict(),
                 "state": issue.state_name,
+                "comments": comments,
             }
             _emit_json(payload, stdout=out, github_output=args.github_output)
             return 0

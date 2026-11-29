@@ -836,6 +836,15 @@ def test_cli_tracker_subcommands_end_to_end(
         state_type="unstarted",
         labels=("Ready for work", "Feature"),
     )
+    # Comment contract consumed by the W1 trusted pre-step (REC-39): same
+    # normalized shape `markers.py` reads (`user.login`, `body`, `created_at`).
+    fake_tracker.comments["REC-38"] = [
+        {
+            "user": {"login": "rf-ci-worker"},
+            "body": "Deferred-work context lives here",
+            "created_at": "2026-11-29T00:00:00Z",
+        }
+    ]
     fake_tracker.issues["REC-39"] = make_tracker_issue(
         "REC-39",
         title="Blocked container issue",
@@ -864,6 +873,13 @@ def test_cli_tracker_subcommands_end_to_end(
     assert issue_json["title"] == "CLI tracker subcommands"
     assert issue_json["state"] == "Todo"
     assert issue_json["labels"] == ["Ready for work", "Feature"]
+    assert issue_json["comments"] == [
+        {
+            "user": {"login": "rf-ci-worker"},
+            "body": "Deferred-work context lives here",
+            "created_at": "2026-11-29T00:00:00Z",
+        }
+    ]
     gh_text = get_out.read_text(encoding="utf-8")
     assert "identifier=REC-38\n" in gh_text
     assert "state=Todo\n" in gh_text
