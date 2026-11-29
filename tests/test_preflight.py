@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from recursion_foundry_ci.config import Config, RepoConfig
+from recursion_foundry_ci.config import Config, LinearConfig, RepoConfig, TrackerConfig
 from recursion_foundry_ci.github import GitHubAPIError
 from recursion_foundry_ci.markers import (
     MARKER_DEFERRED_WORKFLOWS,
@@ -17,9 +17,11 @@ from recursion_foundry_ci.markers import (
 from recursion_foundry_ci.preflight import (
     check_issue_preflight,
     check_pr_preflight,
+    extract_linked_issue_id,
     extract_linked_issue_number,
 )
-from tests.conftest import FakeGitHubClient
+from recursion_foundry_ci.tracker import TrackerAPIError, TrackerNotFoundError
+from tests.conftest import FakeGitHubClient, FakeIssueTrackerClient, make_tracker_issue
 
 
 def test_marker_utilities() -> None:
@@ -234,3 +236,279 @@ def test_pr_preflight_new_guards(
     res_deleted_issue = check_pr_preflight(fake_client, "org/repo", 23, sample_config)
     assert res_deleted_issue.proceed is True
     assert res_deleted_issue.linked_issue_number is None
+
+
+# ---------------------------------------------------------------------------
+# String issue identifiers (REC-37 / Phase 2)
+# ---------------------------------------------------------------------------
+
+
+def test_extract_linked_issue_id_github() -> None:
+    assert extract_linked_issue_id("agent/issue-42", "agent/issue-") == "42"
+    assert extract_linked_issue_id("agent/issue-42-fix-auth", "agent/issue-") == "42"
+    assert extract_linked_issue_id("feature/other-42", "agent/issue-") is None
+    assert extract_linked_issue_id("", "agent/issue-") is None
+    assert extract_linked_issue_id("agent/issue-42", "") is None
+
+
+def test_extract_linked_issue_id_linear_strict_prefix_and_team_scoping() -> None:
+    # Team key matched case-insensitively, normalized uppercase; suffixes tolerated.
+    assert (
+        extract_linked_issue_id(
+            "agent/issue-rec-42-fix-auth",
+            "agent/issue-",
+            tracker_backend="linear",
+            linear_team_key="REC",
+        )
+        == "REC-42"
+    )
+    assert (
+        extract_linked_issue_id(
+            "agent/issue-REC-42",
+            "agent/issue-",
+            tracker_backend="linear",
+            linear_team_key="rec",
+        )
+        == "REC-42"
+    )
+    # Strict prefix: an extra `issue-` segment is NOT tolerated when the
+    # configured branch prefix lacks it (avoids ambiguous prefix matching).
+    assert (
+        extract_linked_issue_id(
+            "agent/issue-REC-42",
+            "agent/",
+            tracker_backend="linear",
+            linear_team_key="REC",
+        )
+        is None
+    )
+    # A different team's branch never matches the configured team key.
+    assert (
+        extract_linked_issue_id(
+            "agent/issue-ABC-42", "agent/issue-", tracker_backend="linear", linear_team_key="REC"
+        )
+        is None
+    )
+    # Empty team key matches nothing (fail closed, no bogus API lookups).
+    assert (
+        extract_linked_issue_id(
+            "agent/issue-REC-42", "agent/issue-", tracker_backend="linear", linear_team_key=""
+        )
+        is None
+    )
+    # Canonical numbers only: REC-0 / REC-007 must not silently resolve.
+    assert (
+        extract_linked_issue_id(
+            "agent/issue-rec-007", "agent/issue-", tracker_backend="linear", linear_team_key="REC"
+        )
+        is None
+    )
+    assert (
+        extract_linked_issue_id(
+            "agent/issue-rec-0", "agent/issue-", tracker_backend="linear", linear_team_key="REC"
+        )
+        is None
+    )
+
+
+def test_extract_linked_issue_id_unknown_backend_fails_closed() -> None:
+    with pytest.raises(TrackerAPIError):
+        extract_linked_issue_id("agent/issue-42", "agent/issue-", tracker_backend="jira")
+
+
+def test_issue_preflight_tracker_client_linear_guards(
+    fake_tracker: FakeIssueTrackerClient,
+    sample_config: Config,
+) -> None:
+    linear_config = Config(
+        repo=sample_config.repo,
+        bots=sample_config.bots,
+        labels=sample_config.labels,
+        checks=sample_config.checks,
+        limits=sample_config.limits,
+        security=sample_config.security,
+        agent=sample_config.agent,
+        hitl=sample_config.hitl,
+        tracker=TrackerConfig(backend="linear"),
+        linear=LinearConfig(team_key="REC"),
+    )
+    fake_tracker.issues["REC-42"] = make_tracker_issue(
+        "REC-42",
+        state_name="In Progress",
+        state_type="started",
+        labels=("Ready for work",),
+    )
+    res_ok = check_issue_preflight(fake_tracker, "org/repo", "REC-42", linear_config)
+    assert res_ok.proceed is True
+    assert res_ok.issue_id == "REC-42"
+    assert res_ok.issue_number is None
+    assert res_ok.to_dict()["issue_number"] is None
+
+    # Completed (state type not in intake allowlist) -> blocked even if labeled.
+    fake_tracker.issues["REC-43"] = make_tracker_issue(
+        "REC-43",
+        state_name="Done",
+        state_type="completed",
+        labels=("Ready for work",),
+    )
+    res_state = check_issue_preflight(fake_tracker, "org/repo", "REC-43", linear_config)
+    assert res_state.proceed is False
+    assert res_state.reason == "disallowed_state_type:completed"
+
+    # Not open (canceled) -> blocked with the state name in the reason.
+    fake_tracker.issues["REC-44"] = make_tracker_issue(
+        "REC-44",
+        state_name="Canceled",
+        state_type="canceled",
+        is_open=False,
+        labels=("Ready for work",),
+    )
+    res_not_open = check_issue_preflight(fake_tracker, "org/repo", "REC-44", linear_config)
+    assert res_not_open.proceed is False
+    assert res_not_open.reason == "issue_not_open:Canceled"
+
+    # Missing ready label, needs-human, container, workflow-changes (label order).
+    fake_tracker.issues["REC-45"] = make_tracker_issue("REC-45", labels=())
+    assert check_issue_preflight(fake_tracker, "org/repo", "REC-45", linear_config).reason == (
+        "missing_label:Ready for work"
+    )
+
+    fake_tracker.issues["REC-46"] = make_tracker_issue(
+        "REC-46", labels=("Ready for work", "needs-human")
+    )
+    res_nh = check_issue_preflight(fake_tracker, "org/repo", "REC-46", linear_config)
+    assert res_nh.reason == "blocked_label:needs-human"
+
+    fake_tracker.issues["REC-47"] = make_tracker_issue("REC-47", labels=("Ready for work", "epic"))
+    res_epic = check_issue_preflight(fake_tracker, "org/repo", "REC-47", linear_config)
+    assert res_epic.needs_container_guidance is True
+    assert res_epic.matched_container_labels == ("epic",)
+
+    fake_tracker.issues["REC-48"] = make_tracker_issue(
+        "REC-48", labels=("Ready for work", "workflow-changes")
+    )
+    res_wf = check_issue_preflight(fake_tracker, "org/repo", "REC-48", linear_config)
+    assert res_wf.reason == "workflow_changes:workflow-changes"
+
+    # Fail closed: not-found and other tracker errors propagate.
+    with pytest.raises(TrackerNotFoundError):
+        check_issue_preflight(fake_tracker, "org/repo", "REC-999", linear_config)
+    fake_tracker.issue_errors["REC-50"] = TrackerAPIError("network down")
+    with pytest.raises(TrackerAPIError):
+        check_issue_preflight(fake_tracker, "org/repo", "REC-50", linear_config)
+
+
+def test_issue_preflight_tracker_client_github_numeric_shape(
+    fake_tracker: FakeIssueTrackerClient,
+    sample_config: Config,
+) -> None:
+    """GitHub-backend tracker clients keep numeric identifiers canonical."""
+    fake_tracker.issues["42"] = make_tracker_issue(
+        "42", state_name="open", state_type="", labels=("Ready for work",)
+    )
+    res = check_issue_preflight(fake_tracker, "org/repo", "42", sample_config)
+    assert res.proceed is True
+    assert res.issue_number == 42
+    assert res.issue_id == ""
+    assert res.to_dict()["issue_number"] == 42
+
+
+def test_pr_preflight_linear_linked_issue_via_tracker_client(
+    fake_client: FakeGitHubClient,
+    fake_tracker: FakeIssueTrackerClient,
+    sample_config: Config,
+) -> None:
+    linear_config = Config(
+        repo=sample_config.repo,
+        bots=sample_config.bots,
+        labels=sample_config.labels,
+        checks=sample_config.checks,
+        limits=sample_config.limits,
+        security=sample_config.security,
+        agent=sample_config.agent,
+        hitl=sample_config.hitl,
+        tracker=TrackerConfig(backend="linear"),
+        linear=LinearConfig(team_key="REC"),
+    )
+    fake_client.prs[30] = {
+        "number": 30,
+        "state": "open",
+        "labels": [{"name": "ai-pr"}],
+        "head": {"ref": "agent/issue-rec-99", "sha": "sha", "repo": {"full_name": "org/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+    }
+
+    # workflow-changes on the Linear issue -> hard block + escalate.
+    fake_tracker.issues["REC-99"] = make_tracker_issue("REC-99", labels=("workflow-changes",))
+    res_wf = check_pr_preflight(
+        fake_client, "org/repo", 30, linear_config, tracker_client=fake_tracker
+    )
+    assert res_wf.proceed is False
+    assert res_wf.escalate is True
+    assert res_wf.linked_issue_id == "REC-99"
+    assert res_wf.linked_issue_number is None
+
+    # needs-human on the Linear issue -> silent block.
+    fake_tracker.issues["REC-99"] = make_tracker_issue("REC-99", labels=("needs-human",))
+    res_nh = check_pr_preflight(
+        fake_client, "org/repo", 30, linear_config, tracker_client=fake_tracker
+    )
+    assert res_nh.blocked is True
+    assert res_nh.escalate is False
+    assert "linked_issue_blocked:REC-99" in res_nh.reason
+
+    # Deleted Linear issue (not-found) degrades gracefully.
+    del fake_tracker.issues["REC-99"]
+    res_deleted = check_pr_preflight(
+        fake_client, "org/repo", 30, linear_config, tracker_client=fake_tracker
+    )
+    assert res_deleted.proceed is True
+    assert res_deleted.linked_issue_id is None
+
+    # Non-not-found tracker errors propagate fail-closed.
+    fake_tracker.issue_errors["REC-99"] = TrackerAPIError("network down")
+    with pytest.raises(TrackerAPIError):
+        check_pr_preflight(fake_client, "org/repo", 30, linear_config, tracker_client=fake_tracker)
+
+    # A Linear-linked branch WITHOUT tracker_client fails closed: skipping the
+    # linked-issue guards silently would open the exact TOCTOU hole they close.
+    fake_tracker.issue_errors.clear()
+    fake_tracker.issues["REC-99"] = make_tracker_issue("REC-99", labels=("workflow-changes",))
+    with pytest.raises(TrackerAPIError):
+        check_pr_preflight(fake_client, "org/repo", 30, linear_config)
+
+    # Unrelated-team branches never trigger tracker lookups (team-key scoping).
+    fake_client.prs[31] = {
+        "number": 31,
+        "state": "open",
+        "labels": [{"name": "ai-pr"}],
+        "head": {"ref": "agent/issue-ABC-99", "sha": "sha", "repo": {"full_name": "org/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+    }
+    res_unrelated = check_pr_preflight(fake_client, "org/repo", 31, linear_config)
+    assert res_unrelated.proceed is True
+
+
+def test_pr_preflight_github_backend_still_legacy_via_tracker_client(
+    fake_client: FakeGitHubClient,
+    fake_tracker: FakeIssueTrackerClient,
+    sample_config: Config,
+) -> None:
+    """GitHub backend + tracker_client routes the linked issue through the protocol."""
+    fake_tracker.issues["99"] = make_tracker_issue(
+        "99", state_type="", labels=("workflow-changes",)
+    )
+    fake_client.prs[32] = {
+        "number": 32,
+        "state": "open",
+        "labels": [{"name": "ai-pr"}],
+        "head": {"ref": "agent/issue-99", "sha": "sha", "repo": {"full_name": "org/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+    }
+    res = check_pr_preflight(
+        fake_client, "org/repo", 32, sample_config, tracker_client=fake_tracker
+    )
+    assert res.proceed is False
+    assert res.escalate is True
+    assert res.linked_issue_number == 99
+    assert res.linked_issue_id is None

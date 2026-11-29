@@ -8,20 +8,30 @@ from typing import Any
 
 from recursion_foundry_ci.config import Config
 from recursion_foundry_ci.github import GitHubAPIError, GitHubClient
+from recursion_foundry_ci.tracker import (
+    IssueTrackerClient,
+    TrackerAPIError,
+    TrackerIssue,
+    TrackerNotFoundError,
+)
 
 
 @dataclass(frozen=True)
 class IssuePreflightResult:
-    issue_number: int
+    issue_number: int | None
     proceed: bool
     reason: str
     labels: tuple[str, ...] = field(default_factory=tuple)
     matched_container_labels: tuple[str, ...] = field(default_factory=tuple)
     needs_container_guidance: bool = False
+    # String issue identifier (`"REC-42"` for Linear); empty for GitHub-numeric
+    # intake, where `issue_number` remains the canonical identifier.
+    issue_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "issue_number": self.issue_number,
+            "issue_id": self.issue_id,
             "proceed": self.proceed,
             "skip": not self.proceed,
             "reason": self.reason,
@@ -40,6 +50,9 @@ class PrPreflightResult:
     reason: str
     labels: tuple[str, ...] = field(default_factory=tuple)
     linked_issue_number: int | None = None
+    # String linked-issue identifier (`"REC-42"` for Linear); None for
+    # GitHub-numeric links, where `linked_issue_number` stays canonical.
+    linked_issue_id: str | None = None
     linked_issue_labels: tuple[str, ...] = field(default_factory=tuple)
     head_ref: str = ""
     head_sha: str = ""
@@ -54,6 +67,7 @@ class PrPreflightResult:
             "reason": self.reason,
             "labels": list(self.labels),
             "linked_issue_number": self.linked_issue_number,
+            "linked_issue_id": self.linked_issue_id,
             "linked_issue_labels": list(self.linked_issue_labels),
             "head_ref": self.head_ref,
             "head_sha": self.head_sha,
@@ -73,6 +87,55 @@ def extract_label_names(obj: dict[str, Any]) -> tuple[str, ...]:
     return tuple(names)
 
 
+def extract_linked_issue_id(
+    head_ref: str,
+    branch_prefix: str,
+    *,
+    tracker_backend: str = "github",
+    linear_team_key: str = "",
+) -> str | None:
+    """Parse the string issue identifier from `<branch_prefix><ID>`.
+
+    GitHub (`tracker_backend="github"`): `<N>` decimal digits (e.g.
+    `agent/issue-42` -> `"42"`). Linear (`tracker_backend="linear"`):
+    `<TEAM>-<N>` with the team key matched case-insensitively and normalized
+    uppercase (`agent/issue-rec-42-fix` -> `"REC-42"`), restricted to the
+    configured team key so unrelated teams' branches never trigger bogus API
+    lookups (empty `linear_team_key` therefore matches nothing, fail-closed).
+
+    Tolerates conventional suffixes (`agent/issue-42-fix-auth`), since re-running
+    W1 or hand-edited branches commonly append one — a strict `^<prefix><ID>$`
+    silently skipped the linked-issue guard for such branches. The number part
+    is canonical (`[1-9][0-9]*` for Linear): `REC-0` / `REC-007` are rejected
+    rather than silently resolving to a *different* issue.
+
+    Matching is strict on `branch_prefix`: an extra `issue-` segment is only
+    recognized when the configured prefix itself contains it.
+    """
+    if not head_ref or not branch_prefix:
+        return None
+    if tracker_backend == "github":
+        pattern = re.compile(rf"^{re.escape(branch_prefix)}([0-9]+)(?:[-_.].*)?$")
+        match = pattern.match(head_ref)
+        return match.group(1) if match else None
+    if tracker_backend == "linear":
+        if not linear_team_key:
+            # Fail closed: without a team key any `FOO-42` branch could match;
+            # scope the pattern to the configured team instead.
+            return None
+        team_key = linear_team_key.strip().upper()
+        pattern = re.compile(
+            rf"^{re.escape(branch_prefix)}({re.escape(team_key)}-[1-9][0-9]*)(?:[-_.].*)?$",
+            re.IGNORECASE,
+        )
+        match = pattern.match(head_ref)
+        return match.group(1).upper() if match else None
+    raise TrackerAPIError(
+        f"Unknown tracker backend {tracker_backend!r} for branch-to-issue parsing; "
+        'expected "github" or "linear"'
+    )
+
+
 def extract_linked_issue_number(head_ref: str, branch_prefix: str) -> int | None:
     """Parse `<N>` from `<branch_prefix><N>` (e.g. `agent/issue-42` -> 42).
 
@@ -80,16 +143,8 @@ def extract_linked_issue_number(head_ref: str, branch_prefix: str) -> int | None
     W1 or hand-edited branches commonly append one — a strict `^<prefix><N>$`
     silently skipped the linked-issue guard for such branches.
     """
-    if not head_ref or not branch_prefix:
-        return None
-    pattern = re.compile(rf"^{re.escape(branch_prefix)}([0-9]+)(?:[-_.].*)?$")
-    match = pattern.match(head_ref)
-    if not match:
-        return None
-    try:
-        return int(match.group(1))
-    except ValueError:
-        return None
+    issue_id = extract_linked_issue_id(head_ref, branch_prefix, tracker_backend="github")
+    return int(issue_id) if issue_id is not None else None
 
 
 def _repo_full_name(ref_obj: dict[str, Any] | None) -> str:
@@ -104,73 +159,110 @@ def _repo_full_name(ref_obj: dict[str, Any] | None) -> str:
 
 
 def check_issue_preflight(
-    client: GitHubClient,
+    client: GitHubClient | IssueTrackerClient,
     repo: str,
-    issue_number: int,
+    issue_number: int | str,
     config: Config,
 ) -> IssuePreflightResult:
     """Live-API W1 issue guard: blocks closed issues, missing trigger label,
     container issues, human-parked issues, and `workflow-changes` issues.
 
-    Fails closed by letting any `GitHubAPIError` propagate.
+    Dual-client: a raw `GitHubClient` fetches the GitHub Issues payload and its
+    errors propagate as `GitHubAPIError` (legacy behavior, byte-for-byte); an
+    `IssueTrackerClient` fetches the normalized `TrackerIssue` shape (GitHub
+    adapter or Linear client) and its errors (`TrackerAPIError` /
+    `LinearAPIError`) propagate fail-closed. For Linear, intake additionally
+    requires `state_type in config.linear.intake_allowed_state_types`.
+
+    Fails closed by letting any API error propagate.
     """
-    issue = client.get_issue(repo, issue_number)
-    labels = extract_label_names(issue)
+    if isinstance(client, IssueTrackerClient):
+        issue = client.get_issue(str(issue_number))
+        return _issue_preflight_guards(
+            issue,
+            config,
+            issue_number=int(issue.identifier) if issue.identifier.isdecimal() else None,
+            issue_id=issue.identifier if config.tracker.backend == "linear" else "",
+        )
+    # Legacy raw-GitHubClient path: fetch + error propagation stay byte-for-byte
+    # with the pre-Phase-2 behavior (`GitHubAPIError` leaks, payload dicts flow
+    # through), while the guard sequence itself is shared below.
+    raw_issue = client.get_issue(repo, issue_number)  # type: ignore[arg-type]
+    state = str(raw_issue.get("state") or "").strip().lower()
+    return _issue_preflight_guards(
+        TrackerIssue(
+            id=str(raw_issue.get("id") or ""),
+            identifier=str(issue_number),
+            title="",
+            description="",
+            url="",
+            is_open=state == "open",
+            state_name=state,
+            state_type="",
+            labels=extract_label_names(raw_issue),
+        ),
+        config,
+        issue_number=issue_number,
+        issue_id="",
+    )
+
+
+def _issue_preflight_guards(
+    issue: TrackerIssue,
+    config: Config,
+    *,
+    issue_number: int | None,
+    issue_id: str,
+) -> IssuePreflightResult:
+    """Shared W1 guard sequence over the normalized `TrackerIssue` shape.
+
+    Guard order is identical for both client kinds; the only Linear addition
+    is the workflow-state-type allowlist, checked before the label guards (a
+    completed issue is not actionable regardless of labels).
+    """
+    labels = issue.labels
     label_set = set(labels)
 
-    state = str(issue.get("state") or "").strip().lower()
-    if state != "open":
+    def result(*, proceed: bool, reason: str, **extra: Any) -> IssuePreflightResult:
         return IssuePreflightResult(
             issue_number=issue_number,
-            proceed=False,
-            reason=f"issue_not_open:{state}",
+            issue_id=issue_id,
+            proceed=proceed,
+            reason=reason,
             labels=labels,
+            **extra,
         )
+
+    if not issue.is_open:
+        return result(proceed=False, reason=f"issue_not_open:{issue.state_name}")
+
+    if (
+        config.tracker.backend == "linear"
+        and issue.state_type not in config.linear.intake_allowed_state_types
+    ):
+        return result(proceed=False, reason=f"disallowed_state_type:{issue.state_type}")
 
     if config.labels.ready_for_work not in label_set:
         # TOCTOU guard: the trigger label may have been removed between the
         # webhook event and this run.
-        return IssuePreflightResult(
-            issue_number=issue_number,
-            proceed=False,
-            reason=f"missing_label:{config.labels.ready_for_work}",
-            labels=labels,
-        )
+        return result(proceed=False, reason=f"missing_label:{config.labels.ready_for_work}")
 
     if config.labels.needs_human in label_set:
-        return IssuePreflightResult(
-            issue_number=issue_number,
-            proceed=False,
-            reason=f"blocked_label:{config.labels.needs_human}",
-            labels=labels,
-        )
+        return result(proceed=False, reason=f"blocked_label:{config.labels.needs_human}")
 
     matched_containers = tuple(lbl for lbl in config.labels.container_labels if lbl in label_set)
     if matched_containers:
-        joined = ", ".join(matched_containers)
-        return IssuePreflightResult(
-            issue_number=issue_number,
+        return result(
             proceed=False,
-            reason=f"container_issue:{joined}",
-            labels=labels,
+            reason=f"container_issue:{', '.join(matched_containers)}",
             matched_container_labels=matched_containers,
             needs_container_guidance=True,
         )
 
     if config.labels.workflow_changes in label_set:
-        return IssuePreflightResult(
-            issue_number=issue_number,
-            proceed=False,
-            reason=f"workflow_changes:{config.labels.workflow_changes}",
-            labels=labels,
-        )
+        return result(proceed=False, reason=f"workflow_changes:{config.labels.workflow_changes}")
 
-    return IssuePreflightResult(
-        issue_number=issue_number,
-        proceed=True,
-        reason="ok",
-        labels=labels,
-    )
+    return result(proceed=True, reason="ok")
 
 
 def check_pr_preflight(
@@ -180,6 +272,7 @@ def check_pr_preflight(
     config: Config,
     *,
     require_ai_pr: bool = False,
+    tracker_client: IssueTrackerClient | None = None,
 ) -> PrPreflightResult:
     """Live-API PR guard covering fork-PR rejection, terminal labels, and workflow-changes.
 
@@ -191,9 +284,15 @@ def check_pr_preflight(
     3. Terminal/blocking labels (`needs_human`, `approved`) — returns `blocked=True`,
        `escalate=False` (silent skip).
     4. `workflow_changes` on the PR OR on the linked issue parsed from
-       `<branch_prefix><N>` — returns `blocked=True`, `escalate=True` (hard fail + escalate).
+       `<branch_prefix><ID>` (`"42"` GitHub / `"REC-42"` Linear) — returns
+       `blocked=True`, `escalate=True` (hard fail + escalate).
 
-    Fails closed by letting any `GitHubAPIError` propagate.
+    PR state/labels/fork status always come from `GitHubClient`; the linked issue
+    is fetched through `tracker_client` (an `IssueTrackerClient`) when provided —
+    which is REQUIRED for Linear-linked branches, fail-closed — and through the
+    legacy `client.get_issue` path otherwise. Not-found issues (deleted between
+    webhook and run) are skipped on either path; all other API errors propagate
+    fail-closed (`GitHubAPIError` / `TrackerAPIError`).
     """
     pr = client.get_pull_request(repo, pr_number)
     labels = extract_label_names(pr)
@@ -254,8 +353,18 @@ def check_pr_preflight(
             is_fork=is_fork,
         )
 
-    linked_issue_number = extract_linked_issue_number(head_ref, config.repo.branch_prefix)
+    tracker_backend = config.tracker.backend
+    linked_issue_id = extract_linked_issue_id(
+        head_ref,
+        config.repo.branch_prefix,
+        tracker_backend=tracker_backend,
+        linear_team_key=config.linear.team_key,
+    )
+    linked_issue_number: int | None = None
+    if linked_issue_id is not None and linked_issue_id.isdecimal():
+        linked_issue_number = int(linked_issue_id)
     linked_issue_labels: tuple[str, ...] = ()
+    result_linked_id: str | None = linked_issue_id if tracker_backend == "linear" else None
 
     # Workflow-changes must be evaluated BEFORE terminal labels: a PR that carries
     # `needs-human`/`ai-approved` *and* `workflow-changes` must still escalate so the
@@ -270,52 +379,106 @@ def check_pr_preflight(
             reason=f"workflow_changes_on_pr:{config.labels.workflow_changes}",
             labels=labels,
             linked_issue_number=linked_issue_number,
+            linked_issue_id=result_linked_id,
             head_ref=head_ref,
             head_sha=head_sha,
             is_fork=is_fork,
         )
 
-    if linked_issue_number is not None:
-        try:
-            linked_issue = client.get_issue(repo, linked_issue_number)
-        except GitHubAPIError as exc:
-            if getattr(exc, "status_code", None) == 404:
+    if linked_issue_id is not None:
+        if tracker_client is not None:
+            try:
+                linked_issue: TrackerIssue = tracker_client.get_issue(linked_issue_id)
+            except TrackerNotFoundError:
                 # The linked issue was deleted; nothing to check against it.
-                linked_issue_number = None
+                result_linked_id = None
+                linked_issue_id = None
             else:
-                raise
+                linked_issue_labels = linked_issue.labels
+                linked_issue_label_set = set(linked_issue_labels)
+                if config.labels.workflow_changes in linked_issue_label_set:
+                    return PrPreflightResult(
+                        pr_number=pr_number,
+                        proceed=False,
+                        blocked=True,
+                        escalate=True,
+                        reason=f"workflow_changes_on_issue:{linked_issue_id}",
+                        labels=labels,
+                        linked_issue_number=linked_issue_number,
+                        linked_issue_id=result_linked_id,
+                        linked_issue_labels=linked_issue_labels,
+                        head_ref=head_ref,
+                        head_sha=head_sha,
+                        is_fork=is_fork,
+                    )
+                if config.labels.needs_human in linked_issue_label_set:
+                    # The source issue is human-parked; pause the PR loop too.
+                    return PrPreflightResult(
+                        pr_number=pr_number,
+                        proceed=False,
+                        blocked=True,
+                        escalate=False,
+                        reason=f"linked_issue_blocked:{linked_issue_id}:{config.labels.needs_human}",
+                        labels=labels,
+                        linked_issue_number=linked_issue_number,
+                        linked_issue_id=result_linked_id,
+                        linked_issue_labels=linked_issue_labels,
+                        head_ref=head_ref,
+                        head_sha=head_sha,
+                        is_fork=is_fork,
+                    )
+        elif tracker_backend == "linear":
+            # A Linear-linked branch cannot be verified without an
+            # IssueTrackerClient; failing open would skip the workflow-changes
+            # and needs-human guards on the source issue entirely.
+            raise TrackerAPIError(
+                "check_pr_preflight requires tracker_client for linked Linear issue "
+                f"{linked_issue_id} (tracker backend is 'linear')"
+            )
         else:
-            linked_issue_labels = extract_label_names(linked_issue)
-            linked_issue_label_set = set(linked_issue_labels)
-            if config.labels.workflow_changes in linked_issue_label_set:
-                return PrPreflightResult(
-                    pr_number=pr_number,
-                    proceed=False,
-                    blocked=True,
-                    escalate=True,
-                    reason=f"workflow_changes_on_issue:{linked_issue_number}",
-                    labels=labels,
-                    linked_issue_number=linked_issue_number,
-                    linked_issue_labels=linked_issue_labels,
-                    head_ref=head_ref,
-                    head_sha=head_sha,
-                    is_fork=is_fork,
-                )
-            if config.labels.needs_human in linked_issue_label_set:
-                # The source issue is human-parked; pause the PR loop too.
-                return PrPreflightResult(
-                    pr_number=pr_number,
-                    proceed=False,
-                    blocked=True,
-                    escalate=False,
-                    reason=f"linked_issue_blocked:{linked_issue_number}:{config.labels.needs_human}",
-                    labels=labels,
-                    linked_issue_number=linked_issue_number,
-                    linked_issue_labels=linked_issue_labels,
-                    head_ref=head_ref,
-                    head_sha=head_sha,
-                    is_fork=is_fork,
-                )
+            # Legacy GitHub path (numeric linked issue, raw GitHubClient).
+            try:
+                linked_issue_raw = client.get_issue(repo, linked_issue_number)
+            except GitHubAPIError as exc:
+                if getattr(exc, "status_code", None) == 404:
+                    # The linked issue was deleted; nothing to check against it.
+                    linked_issue_number = None
+                else:
+                    raise
+            else:
+                linked_issue_labels = extract_label_names(linked_issue_raw)
+                linked_issue_label_set = set(linked_issue_labels)
+                if config.labels.workflow_changes in linked_issue_label_set:
+                    return PrPreflightResult(
+                        pr_number=pr_number,
+                        proceed=False,
+                        blocked=True,
+                        escalate=True,
+                        reason=f"workflow_changes_on_issue:{linked_issue_number}",
+                        labels=labels,
+                        linked_issue_number=linked_issue_number,
+                        linked_issue_id=result_linked_id,
+                        linked_issue_labels=linked_issue_labels,
+                        head_ref=head_ref,
+                        head_sha=head_sha,
+                        is_fork=is_fork,
+                    )
+                if config.labels.needs_human in linked_issue_label_set:
+                    # The source issue is human-parked; pause the PR loop too.
+                    return PrPreflightResult(
+                        pr_number=pr_number,
+                        proceed=False,
+                        blocked=True,
+                        escalate=False,
+                        reason=f"linked_issue_blocked:{linked_issue_number}:{config.labels.needs_human}",
+                        labels=labels,
+                        linked_issue_number=linked_issue_number,
+                        linked_issue_id=result_linked_id,
+                        linked_issue_labels=linked_issue_labels,
+                        head_ref=head_ref,
+                        head_sha=head_sha,
+                        is_fork=is_fork,
+                    )
 
     if config.labels.needs_human in label_set:
         return PrPreflightResult(
@@ -351,6 +514,7 @@ def check_pr_preflight(
         reason="ok",
         labels=labels,
         linked_issue_number=linked_issue_number,
+        linked_issue_id=result_linked_id,
         linked_issue_labels=linked_issue_labels,
         head_ref=head_ref,
         head_sha=head_sha,

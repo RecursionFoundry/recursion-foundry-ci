@@ -343,3 +343,73 @@ def test_w5_ci_remediation_budget_and_unchanged_sha_escalation(sample_config: Co
         config=sample_config,
     )
     assert post_progress.action == "none"
+
+
+# ---------------------------------------------------------------------------
+# String issue identifiers / tracker-aware PR bodies (REC-37 / Phase 2)
+# ---------------------------------------------------------------------------
+
+
+def test_w1_pr_body_linear_identifiers() -> None:
+    # Success -> Closes REC-42. (Linear's native GitHub integration closes on it.)
+    linear = decide_pr_body(
+        issue_number="REC-42",
+        worker_outcome="success",
+        comments=[],
+        worker_login="rf-ci-worker",
+        tracker_backend="linear",
+    )
+    assert linear.closes_issue is True
+    assert linear.body.startswith("Closes REC-42.")
+    assert linear.issue_number is None
+    assert linear.issue_id == "REC-42"
+    assert linear.to_dict()["issue_id"] == "REC-42"
+    assert linear.to_dict()["issue_number"] is None
+
+    # Worker crash -> Part of REC-42. (never auto-closes)
+    crashed = decide_pr_body(
+        issue_number="REC-42",
+        worker_outcome="timeout",
+        comments=[],
+        worker_login="rf-ci-worker",
+        tracker_backend="linear",
+    )
+    assert crashed.closes_issue is False
+    assert crashed.body.startswith("Part of REC-42.")
+    assert crashed.reason == "worker_outcome:timeout"
+
+    # Authenticated deferred-workflows marker (Linear worker author) -> Part of.
+    deferred = decide_pr_body(
+        issue_number="REC-42",
+        worker_outcome="success",
+        comments=[
+            {
+                "user": {"login": "random-user"},
+                "body": f"{MARKER_DEFERRED_WORKFLOWS}\nSpoofed",
+            },
+            {
+                "user": {"login": "rf-ci-worker"},
+                "body": f"{MARKER_DEFERRED_WORKFLOWS}\n### Deferred\n- Add CI step\n",
+            },
+        ],
+        worker_login="rf-ci-worker",
+        tracker_backend="linear",
+    )
+    assert deferred.closes_issue is False
+    assert deferred.body.startswith("Part of REC-42.")
+    assert "### Deferred\n- Add CI step" in deferred.body
+
+
+def test_w1_pr_body_github_backward_compat_unchanged() -> None:
+    # Default tracker_backend="github" keeps `#42` formatting and int identity.
+    body = decide_pr_body(42, "success", [], "ci-worker[bot]")
+    assert body.closes_issue is True
+    assert body.body.startswith("Closes #42.")
+    assert body.issue_number == 42
+    assert body.issue_id == ""
+    assert body.to_dict()["issue_number"] == 42
+
+
+def test_w1_pr_body_unknown_tracker_backend_fails_closed() -> None:
+    with pytest.raises(ValueError):
+        decide_pr_body(42, "success", [], "ci-worker[bot]", tracker_backend="jira")

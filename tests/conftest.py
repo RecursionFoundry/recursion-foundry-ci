@@ -1,8 +1,8 @@
-"""Deterministic in-memory FakeGitHubClient and shared test fixtures."""
+"""Deterministic in-memory FakeGitHubClient/FakeIssueTrackerClient and shared test fixtures."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import pytest
@@ -19,6 +19,12 @@ from recursion_foundry_ci.config import (
     SecurityConfig,
 )
 from recursion_foundry_ci.github import GitHubAPIError
+from recursion_foundry_ci.tracker import (
+    READY_ISSUES_DEFAULT_LIMIT,
+    TrackerAPIError,
+    TrackerIssue,
+    TrackerNotFoundError,
+)
 
 
 @dataclass
@@ -257,3 +263,128 @@ def sample_config() -> Config:
 @pytest.fixture
 def fake_client() -> FakeGitHubClient:
     return FakeGitHubClient()
+
+
+@dataclass
+class FakeIssueTrackerClient:
+    """In-memory fake implementing the full `IssueTrackerClient` protocol.
+
+    Issue keys are the string identifiers the tracker protocol exposes
+    (`"42"` for the GitHub adapter, `"REC-42"` for Linear); not-found lookups
+    raise `TrackerNotFoundError` with `status_code=404` exactly like the live
+    clients, so preflight not-found handling is exercised offline.
+    """
+
+    issues: dict[str, TrackerIssue] = field(default_factory=dict)
+    comments: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+
+    # Error injection maps: method_name -> exception, and issue_id -> exception
+    errors: dict[str, Exception] = field(default_factory=dict)
+    issue_errors: dict[str, Exception] = field(default_factory=dict)
+
+    # Recorded mutations for assertions
+    posted_comments: list[tuple[str, str, str]] = field(default_factory=list)
+    added_labels: list[tuple[str, list[str]]] = field(default_factory=list)
+    removed_labels: list[tuple[str, str]] = field(default_factory=list)
+    state_transitions: list[tuple[str, str]] = field(default_factory=list)
+    ready_listed_labels: list[tuple[str, int]] = field(default_factory=list)
+
+    def _maybe_fail(self, method: str, issue_id: str | None = None) -> None:
+        if method in self.errors:
+            raise self.errors[method]
+        if issue_id is not None and issue_id in self.issue_errors:
+            raise self.issue_errors[issue_id]
+
+    def _get_issue_or_404(self, issue_id: str) -> TrackerIssue:
+        issue = self.issues.get(issue_id)
+        if issue is None:
+            raise TrackerNotFoundError(f"Issue {issue_id} not found", status_code=404)
+        return issue
+
+    def get_issue(self, issue_id: str) -> TrackerIssue:
+        self._maybe_fail("get_issue", issue_id)
+        return self._get_issue_or_404(issue_id)
+
+    def list_ready_issues(
+        self, label: str, *, limit: int = READY_ISSUES_DEFAULT_LIMIT
+    ) -> list[TrackerIssue]:
+        self._maybe_fail("list_ready_issues")
+        # Mirror the live clients' fail-closed guards: a blank label would
+        # match every issue and a negative limit would truncate wrongly.
+        if not isinstance(label, str) or not label.strip():
+            raise TrackerAPIError(
+                "list_ready_issues requires a non-empty ready-label "
+                "(an empty label would list every open issue)"
+            )
+        if limit is not None and limit < 0:
+            raise TrackerAPIError(f"list_ready_issues limit must be non-negative, got {limit}")
+        self.ready_listed_labels.append((label, limit if limit is not None else -1))
+        ready = [issue for issue in self.issues.values() if issue.is_open and label in issue.labels]
+        return ready[:limit] if limit is not None else ready
+
+    def list_issue_comments(self, issue_id: str) -> list[dict[str, Any]]:
+        self._maybe_fail("list_issue_comments", issue_id)
+        self._get_issue_or_404(issue_id)
+        return list(self.comments.get(issue_id, []))
+
+    def post_issue_comment(self, issue_id: str, body: str) -> dict[str, Any]:
+        self._maybe_fail("post_issue_comment", issue_id)
+        self._get_issue_or_404(issue_id)
+        self.posted_comments.append((issue_id, body, ""))
+        comment = {"id": len(self.posted_comments), "body": body}
+        self.comments.setdefault(issue_id, []).append(comment)
+        return comment
+
+    def add_labels(self, issue_id: str, labels: list[str]) -> None:
+        self._maybe_fail("add_labels", issue_id)
+        self._get_issue_or_404(issue_id)
+        self.added_labels.append((issue_id, list(labels)))
+        merged = dict.fromkeys(self.issues[issue_id].labels)  # preserves order
+        for lbl in labels:
+            merged[lbl] = None
+        self.issues[issue_id] = replace(self.issues[issue_id], labels=tuple(merged))
+
+    def remove_label(self, issue_id: str, label: str) -> None:
+        self._maybe_fail("remove_label", issue_id)
+        self._get_issue_or_404(issue_id)
+        self.removed_labels.append((issue_id, label))
+        self.issues[issue_id] = replace(
+            self.issues[issue_id],
+            labels=tuple(lbl for lbl in self.issues[issue_id].labels if lbl != label),
+        )
+
+    def set_workflow_state(self, issue_id: str, state_name: str) -> None:
+        self._maybe_fail("set_workflow_state", issue_id)
+        self._get_issue_or_404(issue_id)
+        self.state_transitions.append((issue_id, state_name))
+        self.issues[issue_id] = replace(self.issues[issue_id], state_name=state_name)
+
+
+def make_tracker_issue(
+    identifier: str,
+    *,
+    title: str = "Issue",
+    description: str = "",
+    url: str = "",
+    is_open: bool = True,
+    state_name: str = "In Progress",
+    state_type: str = "started",
+    labels: tuple[str, ...] = (),
+) -> TrackerIssue:
+    """Convenience builder for `FakeIssueTrackerClient.issues` entries."""
+    return TrackerIssue(
+        id=f"uuid-{identifier}",
+        identifier=identifier,
+        title=title,
+        description=description,
+        url=url,
+        is_open=is_open,
+        state_name=state_name,
+        state_type=state_type,
+        labels=tuple(labels),
+    )
+
+
+@pytest.fixture
+def fake_tracker() -> FakeIssueTrackerClient:
+    return FakeIssueTrackerClient()
