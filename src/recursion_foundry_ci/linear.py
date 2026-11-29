@@ -621,14 +621,17 @@ class UrllibLinearClient:
             data = self.graphql(query, page_vars)
             connection: Any = data
             for depth, key in enumerate(node_path):
-                if not isinstance(connection, dict):
-                    raise LinearAPIError(
-                        f"Expected connection object at {'.'.join(node_path)!r} for {source}"
-                    )
-                nested = connection.get(key)
-                if nested is None:
-                    if depth == 0 and root_entity is not None:
-                        raise LinearNotFoundError(f"Linear {root_entity} for {source} not found")
+                nested = connection.get(key) if isinstance(connection, dict) else None
+                if nested is None and depth == 0 and root_entity is not None:
+                    # A null root entity (issue: null without GraphQL errors)
+                    # is Linear's silent not-found — e.g. a cached reference
+                    # whose issue was deleted since.
+                    raise LinearNotFoundError(f"Linear {root_entity} for {source} not found")
+                if not isinstance(nested, dict):
+                    # A missing, null, or NON-DICT node at any path depth
+                    # (e.g. `{"issues": "bad"}` or a list where a connection
+                    # was expected) must fail closed as an API error — never
+                    # escape as a bare AttributeError from the traversal.
                     raise LinearAPIError(
                         f"Expected connection object at "
                         f"{'.'.join(node_path[: depth + 1])!r} for {source}"

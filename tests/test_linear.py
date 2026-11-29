@@ -773,6 +773,28 @@ def test_list_ready_issues_missing_end_cursor_fail_closed(
         client.list_ready_issues("Ready for work")
 
 
+def test_list_ready_issues_rejects_non_dict_connection_leaf(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A non-dict connection leaf must fail closed inside the error hierarchy,
+    # never escape as a bare AttributeError from the pagination traversal.
+    client = _patch_client(monkeypatch, lambda req: _FakeResponse({"data": {"issues": "bad"}}))
+    with pytest.raises(LinearAPIError, match="Expected connection object"):
+        client.list_ready_issues("Ready for work")
+
+
+def test_list_issue_comments_rejects_non_dict_connection_leaf(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    routes = {
+        "IssueById": _ok_issue(),
+        "IssueComments": {"data": {"issue": {"comments": []}}},
+    }
+    client = _routed_client(monkeypatch, routes, [])
+    with pytest.raises(LinearAPIError, match="Expected connection object"):
+        client.list_issue_comments("REC-42")
+
+
 # ---------------------------------------------------------------------------
 # list_issue_comments
 # ---------------------------------------------------------------------------
