@@ -292,6 +292,17 @@ def test_opencode_ci_template_renders_to_valid_json() -> None:
     assert parsed["default_agent"] == "worker"
     assert "{env:LLM_BASE_URL}" in rendered
     assert "{env:LLM_API_KEY}" in rendered
+    # The provider id must NOT be 'openai-compatible': OpenCode treats that id
+    # specially and its model discovery yields an empty list, so every
+    # --model openai-compatible/<id> reference fails with "Model unavailable"
+    # (observed live on runs 46292382834/46292605788; id 'litellm' with the
+    # identical package + settings discovers models from {baseURL}/models).
+    provider_ids = list((parsed.get("providers") or {}).keys())
+    assert provider_ids, "template must configure at least one provider"
+    assert "openai-compatible" not in provider_ids, (
+        "provider id 'openai-compatible' breaks model discovery — use a "
+        "non-reserved id (e.g. 'litellm')"
+    )
 
 
 @pytest.mark.parametrize("filename", sorted(EXPECTED_PROMPTS.keys()))
