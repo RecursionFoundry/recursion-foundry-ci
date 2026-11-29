@@ -388,9 +388,7 @@ def test_w1_multi_trigger_linear_intake_invariants() -> None:
     # 5. LINEAR_API_KEY is wired only to trusted rf-ci steps — never into the
     #    run-agent composite action (prompt injection must not reach it).
     worker_step = next(
-        s
-        for s in _iter_steps_from_parsed(w1)
-        if str(s.get("uses") or "").endswith("run-agent")
+        s for s in _iter_steps_from_parsed(w1) if str(s.get("uses") or "").endswith("run-agent")
     )
     worker_inputs = worker_step.get("with") or {}
     worker_env = worker_step.get("env") or {}
