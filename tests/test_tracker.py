@@ -7,8 +7,9 @@ from typing import Any
 
 import pytest
 
-from recursion_foundry_ci.config import TrackerConfig
+from recursion_foundry_ci.config import LinearConfig, TrackerConfig
 from recursion_foundry_ci.github import GitHubAPIError
+from recursion_foundry_ci.linear import UrllibLinearClient
 from recursion_foundry_ci.tracker import (
     GitHubIssueTrackerAdapter,
     IssueTrackerClient,
@@ -206,11 +207,46 @@ def test_create_issue_tracker_factory_selects_github_backend(sample_config, fake
     assert isinstance(tracker, IssueTrackerClient)
 
 
-def test_create_issue_tracker_factory_fails_closed_for_linear_backend(
+def _linear_backend_config(sample_config):
+    return replace(
+        sample_config,
+        tracker=TrackerConfig(backend="linear"),
+        linear=LinearConfig(team_key="REC"),
+    )
+
+
+def test_create_issue_tracker_factory_builds_linear_backend(
+    monkeypatch, sample_config, fake_client
+) -> None:
+    monkeypatch.setenv("LINEAR_API_KEY", "lin_api_test-key")
+    tracker = create_issue_tracker(
+        _linear_backend_config(sample_config), github_client=fake_client, repo=REPO
+    )
+    assert isinstance(tracker, UrllibLinearClient)
+    assert isinstance(tracker, IssueTrackerClient)
+
+
+def test_create_issue_tracker_factory_fails_closed_without_linear_api_key(
+    monkeypatch, sample_config, fake_client
+) -> None:
+    monkeypatch.delenv("LINEAR_API_KEY", raising=False)
+    with pytest.raises(TrackerAPIError, match="API key is required"):
+        create_issue_tracker(
+            _linear_backend_config(sample_config), github_client=fake_client, repo=REPO
+        )
+
+
+def test_create_issue_tracker_factory_fails_closed_without_team_key(
     sample_config, fake_client
 ) -> None:
-    linear_config = replace(sample_config, tracker=TrackerConfig(backend="linear"))
-    with pytest.raises(NotImplementedError, match="linear"):
+    # A programmatically built Config bypasses parse_config validation (which
+    # requires team_key when backend="linear"); the factory must fail closed.
+    linear_config = replace(
+        sample_config,
+        tracker=TrackerConfig(backend="linear"),
+        linear=LinearConfig(team_key=""),
+    )
+    with pytest.raises(TrackerAPIError, match="team_key"):
         create_issue_tracker(linear_config, github_client=fake_client, repo=REPO)
 
 

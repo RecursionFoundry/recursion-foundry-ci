@@ -263,16 +263,29 @@ def create_issue_tracker(
 ) -> IssueTrackerClient:
     """Build the issue-tracker client selected by `[tracker].backend`.
 
-    `backend = "linear"` wiring lands with the zero-dependency Linear client
-    (REC-36) and fails closed here until then.
+    `backend = "github"` wraps the existing `GitHubClient`; `backend = "linear"`
+    builds `UrllibLinearClient` from `LINEAR_API_KEY` and the `[linear]`
+    settings (team scoping, API URL).
     """
     backend = config.tracker.backend
     if backend == "github":
         return GitHubIssueTrackerAdapter(github_client, repo)
     if backend == "linear":
-        raise NotImplementedError(
-            '[tracker].backend = "linear" requires the zero-dependency Linear client '
-            "(not yet wired); use the default github backend or omit [tracker]."
+        # Imported lazily: `linear.py` imports the tracker protocol at module
+        # scope, so an eager import here would be a circular import.
+        from recursion_foundry_ci.linear import UrllibLinearClient
+
+        if not config.linear.team_key:
+            # A programmatically built Config can pair backend="linear" with
+            # an empty team key (parse_config rejects it at parse time; the
+            # factory must fail closed on bypass).
+            raise TrackerAPIError(
+                '[tracker].backend = "linear" requires [linear].team_key; '
+                "the Linear client cannot scope issues or resolve states without it."
+            )
+        return UrllibLinearClient.from_env(
+            team_key=config.linear.team_key,
+            api_url=config.linear.api_url,
         )
     # A Config built programmatically bypasses parse_config validation; never
     # fall back to a different backend silently (fail-closed).
