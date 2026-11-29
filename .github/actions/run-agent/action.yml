@@ -156,6 +156,19 @@ inputs:
   pr-url:
     description: Optional PR or issue URL attached to HITL notifications.
     default: ''
+  tailscale-oauth-client-id:
+    description: >-
+      Optional Tailscale OAuth client id (passed by the caller). Empty disables
+      the tailnet join entirely (complete no-op for OSS users).
+    default: ''
+  tailscale-oauth-secret:
+    description: >-
+      Optional Tailscale OAuth secret (passed by the caller). Empty disables
+      the tailnet join entirely. Never wired into the agent runtime step.
+    default: ''
+  tailscale-tags:
+    description: Optional comma-separated Tailscale tags for the ephemeral node.
+    default: ''
 
 runs:
   using: composite
@@ -354,7 +367,21 @@ runs:
           } >> "$GITHUB_ENV"
         fi
 
-    # 8. Invoke pluggable agent runtime under process-group timeout -k 30s
+    # 8. Optional Tailscale join for GitHub-hosted runners (no-op when the
+    #    caller did not configure the OAuth inputs). Deliberately placed AFTER
+    #    the setup hook (step 4) so setup-time code never receives tailnet
+    #    access, and immediately BEFORE the agent step so the agent itself can
+    #    reach tailnet services. The OAuth secret flows only through the join
+    #    step's inputs — it is never wired into the agent runtime environment.
+    - name: Join Tailscale network
+      if: ${{ inputs.tailscale-oauth-client-id != '' && inputs.tailscale-oauth-secret != '' }}
+      uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
+      with:
+        oauth-client-id: ${{ inputs.tailscale-oauth-client-id }}
+        oauth-secret: ${{ inputs.tailscale-oauth-secret }}
+        tags: ${{ inputs.tailscale-tags }}
+
+    # 9. Invoke pluggable agent runtime under process-group timeout -k 30s
     - name: Execute agent runtime
       shell: bash
       working-directory: ${{ steps.paths.outputs.working_directory }}
@@ -489,7 +516,18 @@ runs:
             ;;
         esac
 
-    # 9. Remove worker git credentials as soon as the agent exits (success or failure)
+    # 10. Tailscale teardown: deregister the ephemeral node on every exit path
+    #     (success, failure, or cancellation) so no orphaned device lingers on
+    #     the tailnet. `|| true` keeps this a clean no-op when Tailscale was
+    #     never joined (OSS / self-hosted runners without the binary).
+    - name: Tailscale teardown
+      if: ${{ always() }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo tailscale logout || true
+
+    # 11. Remove worker git credentials as soon as the agent exits (success or failure)
     # so the base64 App token in .git/config never outlives the agent step.
     - name: Remove worker git credentials
       if: ${{ always() && inputs.agent == 'worker' }}

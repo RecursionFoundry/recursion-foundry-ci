@@ -176,6 +176,9 @@ jobs:
           permission-issues: read
           permission-checks: read
           setup-command: ${{ vars.REVIEWER_SETUP_COMMAND || '' }}
+          tailscale-oauth-client-id: ${{ secrets.TAILSCALE_OAUTH_CLIENT_ID }}
+          tailscale-oauth-secret: ${{ secrets.TAILSCALE_OAUTH_SECRET }}
+          tailscale-tags: ${{ vars.TAILSCALE_TAGS || '' }}
           llm-base-url: ${{ vars.LLM_BASE_URL || '' }}
           llm-api-key: ${{ secrets.LLM_API_KEY }}
           langfuse-public-key: ${{ vars.LANGFUSE_PUBLIC_KEY || '' }}
@@ -284,6 +287,9 @@ jobs:
           permission-issues: read
           permission-checks: read
           setup-command: ${{ vars.REVIEWER_SETUP_COMMAND || '' }}
+          tailscale-oauth-client-id: ${{ secrets.TAILSCALE_OAUTH_CLIENT_ID }}
+          tailscale-oauth-secret: ${{ secrets.TAILSCALE_OAUTH_SECRET }}
+          tailscale-tags: ${{ vars.TAILSCALE_TAGS || '' }}
           llm-base-url: ${{ vars.LLM_BASE_URL || '' }}
           llm-api-key: ${{ secrets.LLM_API_KEY }}
           langfuse-public-key: ${{ vars.LANGFUSE_PUBLIC_KEY || '' }}
