@@ -1,0 +1,23 @@
+name: Runner Smoke Test
+
+# Temporary: verifies that the org-level ARC scale set (storytime-agents)
+# receives and runs jobs for this repo after runner-group access changes.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: storytime-agents
+    timeout-minutes: 5
+    steps:
+      - name: Report runner environment
+        run: |
+          echo "runner name: $RUNNER_NAME"
+          echo "LLM_BASE_URL reachability:"
+          curl -s -o /dev/null -w '%{http_code}\n' --max-time 10 \
+            -H "Authorization: Bearer $LITELLM_API_KEY" \
+            "$LITELLM_BASE_URL/models" || true
