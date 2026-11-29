@@ -374,6 +374,7 @@ runs:
     #    reach tailnet services. The OAuth secret flows only through the join
     #    step's inputs — it is never wired into the agent runtime environment.
     - name: Join Tailscale network
+      id: tailscale-join
       if: ${{ inputs.tailscale-oauth-client-id != '' && inputs.tailscale-oauth-secret != '' }}
       uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
       with:
@@ -517,11 +518,17 @@ runs:
         esac
 
     # 10. Tailscale teardown: deregister the ephemeral node on every exit path
-    #     (success, failure, or cancellation) so no orphaned device lingers on
-    #     the tailnet. `|| true` keeps this a clean no-op when Tailscale was
-    #     never joined (OSS / self-hosted runners without the binary).
+    #     AFTER a join was actually attempted (success or failure — `always()`
+    #     keeps this running even when the agent step failed or was cancelled)
+    #     so no orphaned device lingers on the tailnet. When the OAuth inputs
+    #     are unset the join step is skipped (steps.tailscale-join.outcome ==
+    #     'skipped') and teardown is skipped too: this keeps long-lived tailscale
+    #     sessions on persistent self-hosted runners intact. `|| true` still
+    #     guards against runners without the tailscale binary. The upstream
+    #     action's own `post:` logout handles the never-joined case internally;
+    #     this explicit step only covers post-agent/pre-post timing.
     - name: Tailscale teardown
-      if: ${{ always() }}
+      if: ${{ always() && steps.tailscale-join.outcome != 'skipped' }}
       shell: bash
       run: |
         set -euo pipefail

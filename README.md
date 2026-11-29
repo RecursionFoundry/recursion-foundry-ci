@@ -285,10 +285,10 @@ Create and install two dedicated GitHub Apps on your repository (exact permissio
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | Variable | — | OTel tracing export |
 | `AGENT_RUNTIME`, `AGENT_MODEL`, `REVIEWER_MODEL` | Variables | — | Runtime/model selection |
 | `RUNNER_LABEL`, `*_TIMEOUT_MINUTES`, `*_SETUP_COMMAND` | Variables | — | Runner and per-workflow tuning |
-| `TAILSCALE_OAUTH_CLIENT_ID`, `TAILSCALE_OAUTH_SECRET` | Secrets | — | Optional Tailscale join for GitHub-hosted runners: the agent runtime joins your tailnet via SHA-pinned [`tailscale/github-action`](https://github.com/tailscale/github-action) (pinned to commit `064b10558093f38325e838ddea35486bdc6b1d5c`, v4.4.0). Complete no-op when unset. |
+| `TAILSCALE_OAUTH_CLIENT_ID`, `TAILSCALE_OAUTH_SECRET` | Secrets | — | Optional Tailscale join for GitHub-hosted runners: the agent runtime joins your tailnet via SHA-pinned [`tailscale/github-action`](https://github.com/tailscale/github-action) (pinned to commit `064b10558093f38325e838ddea35486bdc6b1d5c`, v4.4.0). When unset, all Tailscale steps are skipped entirely (join and teardown). |
 | `TAILSCALE_TAGS` | Variable | — | Comma-separated Tailscale tags for the ephemeral node (only used when both OAuth secrets above are set). |
 
-When configured, the tailnet join runs **after** the optional `*_SETUP_COMMAND` hook (setup code never receives tailnet access) and an `if: always()` teardown deregisters the ephemeral node on every exit path.
+When configured, the tailnet join runs **after** the optional `*_SETUP_COMMAND` hook (setup code never receives tailnet access) and an `if: always() && steps.tailscale-join.outcome != 'skipped'` teardown deregisters the ephemeral node on every exit path after a join was attempted (including agent failure), so persistent self-hosted runners' long-lived tailscale sessions are never touched.
 
 ### 6. Create the State Labels
 

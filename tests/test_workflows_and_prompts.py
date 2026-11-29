@@ -450,8 +450,9 @@ def test_tailscale_join_is_optional_sha_pinned_and_secret_isolated() -> None:
     caller workflows pass the OAuth credentials via inputs), the join is gated
     on non-empty OAuth inputs, happens AFTER the setup hook (setup code must
     not get tailnet access) but BEFORE the agent step, the teardown deregisters
-    the ephemeral node on every exit path, and the agent runtime environment
-    never sees the OAuth secret.
+    the ephemeral node whenever a join was attempted (including failed agent
+    runs) but is skipped when the join itself was skipped, and the agent
+    runtime environment never sees the OAuth secret.
     """
     action_path = ACTIONS_DIR / "run-agent" / "action.yml"
     action_text = action_path.read_text(encoding="utf-8")
@@ -496,9 +497,23 @@ def test_tailscale_join_is_optional_sha_pinned_and_secret_isolated() -> None:
     teardown_idx = step_names.index("Tailscale teardown")
     assert setup_idx < join_idx < agent_idx < teardown_idx, step_names
 
-    # 4. Teardown runs on every exit path (always()), not just on success.
+    # 4. Teardown runs whenever a join was ATTEMPTED (join success or join
+    #    failure — hence always()), but never when the join was skipped
+    #    (OAuth inputs unset): unconditional teardown would log persistent
+    #    self-hosted hosts out of their long-lived tailscale sessions. The
+    #    expression is asserted exactly: dropping `always()` would skip
+    #    teardown when the AGENT fails after a successful join (orphaned
+    #    device), while mutating `!= 'skipped'` to `!= 'success'` would skip
+    #    teardown after a failed join. The join step id must be referenced so
+    #    the condition is anchored to the actual join step.
     teardown_step = steps[teardown_idx]
-    assert teardown_step.get("if") == "${{ always() }}"
+    assert teardown_step.get("if") == (
+        "${{ always() && steps.tailscale-join.outcome != 'skipped' }}"
+    ), teardown_step.get("if")
+    join_step_id = str(join_step.get("id") or "")
+    assert join_step_id == "tailscale-join", join_step_id
+    assert "steps.tailscale-join" in str(teardown_step.get("if") or "")
+    assert "always()" in str(teardown_step.get("if") or "")
     assert "sudo tailscale logout || true" in str(teardown_step.get("run") or "")
 
     # 5. Secret isolation: the OAuth secret never reaches the agent runtime
