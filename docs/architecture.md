@@ -17,6 +17,29 @@ Every complex condition — pagination, timestamp staleness, review-round counti
 | **W5 — CI Bridge & Auto-Fix** | `workflow_run` completed on PR head (or CI checks green/red) | Worker App + `GITHUB_TOKEN` | Check `ai-approved` timestamp staleness (`review-state --check-stale-approved`); on green CI after W1 PR creation or W3 fix push, add `ai-review-requested` via Worker App token to trigger W2; on red CI, run bounded CI-fix agent up to `ci_fix_retries` and escalate on budget exhaustion or unchanged SHA. |
 | **W6 — Silent Dead-End Watchdog** | Scheduled cron (every 30 minutes) | `GITHUB_TOKEN` (flag-only) | Scan open `ai-pr` PRs (`watchdog-scan`). Flags two dead-end signatures with `needs-human` + evidence comment + HITL notification: (1) latest bot verdict `CHANGES_REQUESTED` with no loop activity past the grace window, and (2) no bot verdict at all with no loop labels (first-review strandings from W2 wait-timeout/`fail_no_token`/job timeout). **Never** re-adds trigger labels or attempts automated recovery. |
 
+### Manual-session review hygiene (skipped-run fan-out)
+
+Interactive/manual sessions bypass the W2/W3 gates, so their GitHub review
+activity hits the same `pull_request_review.submitted` triggers directly. Two
+rules keep manual sessions from polluting the loop (full protocol in
+`.opencode/skills/pr-review/SKILL.md`, *"Session hygiene"*):
+
+1. **Identity-collision abort:** before reviewing, compare the session identity
+   (`gh api user --jq .login`) against the PR author. On collision, abort — a
+   bare `COMMENT` fallback review still emits one `pull_request_review.submitted`
+   event that fans out into **two skipped runs** (W3 gates on
+   `changes_requested`, W4 on `approved`; both fire and both immediately skip).
+2. **No per-thread replies from manual worker sessions:** each in-thread reply
+   creates a `COMMENTED` review object and fires both W3 and W4 again. Address
+   feedback with `THUMBS_UP` reactions (no review events) plus a single
+   top-level `gh pr comment` round summary; batch genuinely-needed inline
+   replies into one atomic review submission.
+
+Protected-path work (`.github/`, `.opencode/`, `.gitleaks.toml`,
+`.agentic-ci.toml`) is intentionally kept out of the agentic loop — W1 defers
+it, and W3/W5 re-scan live PR files for protected-path diffs as a safety net —
+so those changes ship through human-reviewed PRs without `ai-pr`.
+
 ---
 
 ## 2. Deep Dive: The 10 Production Edge Cases ("Crown Jewels")
