@@ -6,10 +6,10 @@ branch_prefix = "agent/issue-"
 allow_fork_prs = false
 
 [bots]
-worker_login = "rf-ci-worker[bot]"
-reviewer_login = "rf-ci-reviewer[bot]"
-commit_author_name = "rf-ci-worker[bot]"
-commit_author_email = "rf-ci-worker[bot]@users.noreply.github.com"
+worker_login = "storytime-opencode-worker[bot]"
+reviewer_login = "storytime-reviewer[bot]"
+commit_author_name = "storytime-opencode-worker[bot]"
+commit_author_email = "storytime-opencode-worker[bot]@users.noreply.github.com"
 
 [labels]
 ready_for_work = "Ready for work"

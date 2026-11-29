@@ -443,6 +443,105 @@ def test_slack_hitl_credentials_wired_in_composite_action_and_workflows() -> Non
             )
 
 
+def test_tailscale_join_is_optional_sha_pinned_and_secret_isolated() -> None:
+    """REC-46: optional Tailscale connectivity for GitHub-hosted runners.
+
+    The composite action itself stays free of secrets.*/vars.* contexts (the
+    caller workflows pass the OAuth credentials via inputs), the join is gated
+    on non-empty OAuth inputs, happens AFTER the setup hook (setup code must
+    not get tailnet access) but BEFORE the agent step, the teardown deregisters
+    the ephemeral node on every exit path, and the agent runtime environment
+    never sees the OAuth secret.
+    """
+    action_path = ACTIONS_DIR / "run-agent" / "action.yml"
+    action_text = action_path.read_text(encoding="utf-8")
+    parsed = _load_yaml_if_available(action_path)
+    steps = _iter_steps_from_parsed(parsed)
+
+    # 1. The three optional inputs exist with empty-string defaults, so OSS
+    #    callers that configure nothing get a complete no-op.
+    inputs = parsed["inputs"]
+    for name in ("tailscale-oauth-client-id", "tailscale-oauth-secret", "tailscale-tags"):
+        assert name in inputs, f"run-agent action missing optional input {name}"
+        assert inputs[name]["default"] == "", f"{name} must default to an empty string"
+
+    # 2. The join step is gated on non-empty OAuth inputs at step level and
+    #    SHA-pinned (never a mutable tag).
+    join_step = next(s for s in steps if s.get("name") == "Join Tailscale network")
+    join_if = str(join_step.get("if") or "")
+    assert "inputs.tailscale-oauth-client-id != ''" in join_if, join_if
+    assert "inputs.tailscale-oauth-secret != ''" in join_if, join_if
+    join_uses = str(join_step.get("uses") or "")
+    assert join_uses.startswith("tailscale/github-action@"), join_uses
+    assert SHA_PIN_RE.match(join_uses), (
+        f"tailscale/github-action must be pinned to a 40-char SHA, got: {join_uses}"
+    )
+
+    # 3. Ordering: setup hook → Tailscale join → agent step → teardown.
+    step_names = [str(s.get("name") or "") for s in steps]
+    setup_idx = step_names.index("Run caller setup hook")
+    join_idx = step_names.index("Join Tailscale network")
+    agent_idx = step_names.index("Execute agent runtime")
+    teardown_idx = step_names.index("Tailscale teardown")
+    assert setup_idx < join_idx < agent_idx < teardown_idx, step_names
+
+    # 4. Teardown runs on every exit path (always()), not just on success.
+    teardown_step = steps[teardown_idx]
+    assert teardown_step.get("if") == "${{ always() }}"
+    assert "sudo tailscale logout || true" in str(teardown_step.get("run") or "")
+
+    # 5. Secret isolation: the OAuth secret never reaches the agent runtime
+    #    environment — the composite action never references the secret's env
+    #    name outside the join step's inputs.
+    agent_step = steps[agent_idx]
+    assert "tailscale" not in str(agent_step.get("env") or {}).lower()
+    assert "TAILSCALE_OAUTH_SECRET" not in action_text
+
+    # 6. The caller workflows pass all three inputs into every run-agent
+    #    invocation (W1, W2 ×2, W3, W5).
+    for wf_name in (
+        "issue-to-pr.yml",
+        "pr-auto-review.yml",
+        "address-feedback.yml",
+        "ci-review-gate.yml",
+    ):
+        wf_path = WORKFLOWS_DIR / wf_name
+        wf_parsed = _load_yaml_if_available(wf_path)
+        call_sites = [
+            s
+            for s in _iter_steps_from_parsed(wf_parsed)
+            if str(s.get("uses") or "").endswith("run-agent")
+        ]
+        assert call_sites, f"{wf_name} has no run-agent call site"
+        for step in call_sites:
+            with_cfg = step.get("with") or {}
+            assert "tailscale-oauth-client-id" in with_cfg, wf_name
+            assert "tailscale-oauth-secret" in with_cfg, wf_name
+            assert "tailscale-tags" in with_cfg, wf_name
+            assert with_cfg["tailscale-oauth-secret"] == "${{ secrets.TAILSCALE_OAUTH_SECRET }}"
+
+    # 7. No RFC1918 private IPs are committed in the action or these workflows.
+    for path in (
+        action_path,
+        *(
+            WORKFLOWS_DIR / n
+            for n in (
+                "issue-to-pr.yml",
+                "pr-auto-review.yml",
+                "address-feedback.yml",
+                "ci-review-gate.yml",
+            )
+        ),
+    ):
+        text = path.read_text(encoding="utf-8")
+        for match in RFC1918_IP_RE.finditer(text):
+            ip = match.group(0)
+            after = text[match.end() : match.end() + 3]
+            if ip in DOCUMENTED_CIDR_BASES and after.startswith("/"):
+                continue
+            pytest.fail(f"Hardcoded RFC1918 private IP {ip!r} found in {path}")
+
+
 def test_deploy_arc_yaml_manifests_parse_cleanly() -> None:
     import yaml  # type: ignore[import-untyped]
 

@@ -141,7 +141,7 @@ def test_cli_preflight_scan_checks_reviews_recovery_watchdog_prompt_and_hitl(
     fake_client.reviews[7] = [
         {
             "id": 1,
-            "user": {"login": "rf-ci-reviewer[bot]"},
+            "user": {"login": "storytime-reviewer[bot]"},
             "state": "APPROVED",
             "commit_id": "sha-7",
             "submitted_at": "2026-10-01T01:00:00Z",
@@ -260,7 +260,7 @@ def test_cli_preflight_scan_checks_reviews_recovery_watchdog_prompt_and_hitl(
             "--before-sha",
             "sha-7",
             "--reviewer",
-            "rf-ci-reviewer[bot]",
+            "storytime-reviewer[bot]",
         ],
         client=fake_client,
     )
@@ -442,7 +442,7 @@ def test_cli_w5_ci_gate_budget_and_post_run_subcommands(
     fake_client.reviews[12] = [
         {
             "id": 1,
-            "user": {"login": "rf-ci-reviewer[bot]"},
+            "user": {"login": "storytime-reviewer[bot]"},
             "state": "APPROVED",
             "commit_id": "sha-old",
             "submitted_at": "2026-10-01T01:00:00Z",
