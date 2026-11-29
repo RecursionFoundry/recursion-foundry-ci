@@ -28,6 +28,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from recursion_foundry_ci.config import Config
 from recursion_foundry_ci.github import GitHubClient, UrllibGitHubClient
+from recursion_foundry_ci.tracker import _DECIMAL_ISSUE_ID_RE
 
 DEFAULT_QUESTION_TIMEOUT_S = 5400
 TELEGRAM_POLL_CYCLE_S = 20
@@ -86,13 +87,16 @@ class HitlContext:
     target_url: str = ""
     repo: str = ""
     issue_number: int | None = None
+    # String issue identifier (`"REC-42"` for Linear); the GitHub-comment
+    # backend requires the numeric form, other backends accept either.
+    issue_id: str | None = None
 
     @classmethod
     def from_env(
         cls,
         *,
         repo: str | None = None,
-        issue_number: int | None = None,
+        issue_number: int | str | None = None,
         target_url: str | None = None,
     ) -> HitlContext:
         workflow = os.environ.get("GITHUB_WORKFLOW", "").strip()
@@ -105,12 +109,26 @@ class HitlContext:
             else ""
         )
         resolved_target = (target_url or os.environ.get("PR_URL", "")).strip()
+        normalized_number: int | None = None
+        normalized_id: str | None = None
+        if issue_number is not None:
+            if isinstance(issue_number, int):
+                normalized_number = issue_number
+            elif isinstance(issue_number, str) and issue_number.strip():
+                if _DECIMAL_ISSUE_ID_RE.fullmatch(issue_number.strip()):
+                    # Canonical decimal string ("42"): normalize to int so
+                    # GitHub-side consumers see the numeric form unchanged.
+                    normalized_number = int(issue_number.strip())
+                else:
+                    # Non-numeric identifier ("REC-42"): keep the string form.
+                    normalized_id = issue_number.strip()
         return cls(
             workflow=workflow,
             run_url=run_url,
             target_url=resolved_target,
             repo=env_repo,
-            issue_number=issue_number,
+            issue_number=normalized_number,
+            issue_id=normalized_id,
         )
 
     def format_lines(self) -> str:
@@ -170,7 +188,7 @@ class GitHubCommentBackend:
         client: GitHubClient | None = None,
         *,
         repo: str | None = None,
-        issue_number: int | None = None,
+        issue_number: int | str | None = None,
     ) -> None:
         self._client = client
         self._repo = repo
@@ -182,11 +200,32 @@ class GitHubCommentBackend:
             or (context.repo if context else "")
             or os.environ.get("GITHUB_REPOSITORY", "")
         ).strip()
-        issue_num = (
+        raw_issue = (
             self._issue_number
             if self._issue_number is not None
             else (context.issue_number if context else None)
         )
+        if raw_issue is None and context is not None and context.issue_id is not None:
+            # Context carried a string identifier (e.g. a Linear "REC-42");
+            # route it through the same strict numeric validation below so a
+            # non-GitHub ID fails closed instead of hitting a wrong endpoint.
+            raw_issue = context.issue_id
+        issue_num: int | None = None
+        if raw_issue is not None:
+            if isinstance(raw_issue, int):
+                issue_num = raw_issue
+            else:
+                stripped = str(raw_issue).strip()
+                if _DECIMAL_ISSUE_ID_RE.fullmatch(stripped):
+                    issue_num = int(stripped)
+                else:
+                    # GitHub Issues API only addresses numeric issues/PRs; a
+                    # Linear identifier ("REC-42") must not silently hit a
+                    # wrong (or nonexistent) numeric endpoint.
+                    raise HitlError(
+                        "GitHubCommentBackend requires a numeric GitHub issue or PR number, "
+                        f"got non-numeric issue identifier {stripped!r}"
+                    )
         if not repo:
             raise HitlError("GitHubCommentBackend requires a repository (owner/name)")
         if issue_num is None:
@@ -840,6 +879,7 @@ class WebhookBackend:
                 "target_url": context.target_url if context else "",
                 "repo": context.repo if context else "",
                 "issue_number": context.issue_number if context else None,
+                "issue_id": context.issue_id if context else None,
             },
         }
         try:
@@ -867,11 +907,16 @@ def create_hitl_backend(
     backend_override: str | None = None,
     github_client: GitHubClient | None = None,
     repo: str | None = None,
-    issue_number: int | None = None,
+    issue_number: int | str | None = None,
+    issue_id: str | None = None,
 ) -> HitlBackend:
     """Factory that constructs the configured HITL backend without side effects."""
     name = (backend_override or config.hitl.backend).strip()
     if name == "github_comment":
+        if issue_number is None and issue_id is not None:
+            # `issue_id` accepts string identifiers; the backend validates the
+            # numeric form itself (a Linear "REC-42" fails closed there).
+            issue_number = issue_id
         return GitHubCommentBackend(client=github_client, repo=repo, issue_number=issue_number)
     if name == "slack":
         return SlackBackend(allowed_user_ids=config.hitl.slack_allowed_user_ids)

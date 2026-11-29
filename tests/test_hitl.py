@@ -1068,3 +1068,85 @@ def test_create_hitl_backend_slack_uses_config_allowlist(sample_config: Config) 
     backend = create_hitl_backend(cfg, backend_override="slack")
     assert isinstance(backend, SlackBackend)
     assert backend._allowed_user_ids == ("U777",)
+
+
+# ---------------------------------------------------------------------------
+# String issue identifiers in HITL (REC-37 / Phase 2)
+# ---------------------------------------------------------------------------
+
+
+def test_hitl_context_from_env_normalizes_issue_identifiers() -> None:
+    # int stays int.
+    assert HitlContext.from_env(issue_number=15).issue_number == 15
+    assert HitlContext.from_env(issue_number=15).issue_id is None
+    # Canonical decimal string normalizes to int (GitHub consumers unchanged).
+    ctx_num = HitlContext.from_env(issue_number="42")
+    assert ctx_num.issue_number == 42
+    assert ctx_num.issue_id is None
+    # Non-numeric identifier keeps the string form.
+    ctx_str = HitlContext.from_env(issue_number="REC-42")
+    assert ctx_str.issue_number is None
+    assert ctx_str.issue_id == "REC-42"
+    # Empty/blank strings stay None.
+    assert HitlContext.from_env(issue_number="").issue_number is None
+    assert HitlContext.from_env(issue_number="").issue_id is None
+
+
+def test_github_comment_backend_rejects_non_numeric_issue_identifiers(
+    fake_client: FakeGitHubClient,
+) -> None:
+    # Canonical decimal string works (normalized to numeric GitHub target).
+    backend_num = GitHubCommentBackend(client=fake_client, repo="org/repo", issue_number="42")
+    backend_num.notify("Escalation")
+    assert fake_client.posted_comments[0][1] == 42
+
+    # A Linear identifier must fail closed, never silently hit a numeric endpoint.
+    backend_str = GitHubCommentBackend(client=fake_client, repo="org/repo", issue_number="REC-42")
+    with pytest.raises(HitlError, match="numeric GitHub issue or PR number"):
+        backend_str.notify("Escalation")
+    # ...including when it arrives via the context instead of the constructor.
+    with pytest.raises(HitlError, match="numeric GitHub issue or PR number"):
+        backend = GitHubCommentBackend(client=fake_client, repo="org/repo")
+        backend.notify("Escalation", context=HitlContext(issue_id="REC-42"))
+    assert len(fake_client.posted_comments) == 1
+
+
+def test_webhook_backend_payload_carries_string_issue_ids() -> None:
+    captured: list[dict[str, Any]] = []
+
+    def fake_http(url: str, *, payload: dict[str, Any], timeout_s: float) -> None:
+        captured.append(payload)
+
+    backend = WebhookBackend(webhook_url="https://hooks.example.test/abc", http_call=fake_http)
+    backend.notify(
+        "Escalated",
+        context=HitlContext(workflow="W1", issue_number=None, issue_id="REC-42"),
+    )
+    ctx = captured[0]["context"]
+    assert ctx["issue_number"] is None
+    assert ctx["issue_id"] == "REC-42"
+
+    # Numeric contexts keep emitting the int (and issue_id stays None).
+    backend.notify("Escalated", context=HitlContext(issue_number=7))
+    ctx_num = captured[1]["context"]
+    assert ctx_num["issue_number"] == 7
+    assert ctx_num["issue_id"] is None
+
+
+def test_create_hitl_backend_accepts_string_issue_numbers(sample_config: Config) -> None:
+    backend = create_hitl_backend(sample_config, backend_override="noop", issue_number="REC-42")
+    assert isinstance(backend, NoopBackend)
+    backend.notify("msg")
+    assert backend.notifications == ["msg"]
+
+
+def test_create_hitl_backend_issue_id_kwarg_github_comment(sample_config: Config) -> None:
+    # Numeric string via `issue_id` reaches the GitHub backend fine.
+    backend = create_hitl_backend(sample_config, backend_override="github_comment", issue_id="42")
+    assert isinstance(backend, GitHubCommentBackend)
+    # Non-numeric identifier still fails closed at resolve time.
+    backend_str = create_hitl_backend(
+        sample_config, backend_override="github_comment", issue_id="REC-42"
+    )
+    with pytest.raises(HitlError, match="numeric GitHub issue or PR number"):
+        backend_str.notify("Escalation")
