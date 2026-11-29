@@ -1,0 +1,17 @@
+name: ARC Route Probe
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: Probe scale-set routing
+    runs-on: storytime-agents
+    timeout-minutes: 3
+    steps:
+      - name: Report runner
+        run: |
+          echo "runner_name=${RUNNER_NAME:-unknown}"
+          echo "hello from $(uname -sr)"
