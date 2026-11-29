@@ -908,10 +908,15 @@ def create_hitl_backend(
     github_client: GitHubClient | None = None,
     repo: str | None = None,
     issue_number: int | str | None = None,
+    issue_id: str | None = None,
 ) -> HitlBackend:
     """Factory that constructs the configured HITL backend without side effects."""
     name = (backend_override or config.hitl.backend).strip()
     if name == "github_comment":
+        if issue_number is None and issue_id is not None:
+            # `issue_id` accepts string identifiers; the backend validates the
+            # numeric form itself (a Linear "REC-42" fails closed there).
+            issue_number = issue_id
         return GitHubCommentBackend(client=github_client, repo=repo, issue_number=issue_number)
     if name == "slack":
         return SlackBackend(allowed_user_ids=config.hitl.slack_allowed_user_ids)

@@ -413,3 +413,18 @@ def test_w1_pr_body_github_backward_compat_unchanged() -> None:
 def test_w1_pr_body_unknown_tracker_backend_fails_closed() -> None:
     with pytest.raises(ValueError):
         decide_pr_body(42, "success", [], "ci-worker[bot]", tracker_backend="jira")
+
+
+def test_w1_pr_body_linear_requires_canonical_identifier() -> None:
+    # Decimal string with linear backend -> rejected (ambiguous/dead link).
+    with pytest.raises(ValueError):
+        decide_pr_body("42", "success", [], "rf-ci-worker", tracker_backend="linear")
+    # Lowercase team key -> rejected (Linear identifiers are uppercase).
+    with pytest.raises(ValueError):
+        decide_pr_body("rec-42", "success", [], "rf-ci-worker", tracker_backend="linear")
+    # Zero-padded number -> rejected (canonical numbers only).
+    with pytest.raises(ValueError):
+        decide_pr_body("REC-007", "success", [], "rf-ci-worker", tracker_backend="linear")
+    # Canonical identifier still passes.
+    ok = decide_pr_body("REC-42", "success", [], "rf-ci-worker", tracker_backend="linear")
+    assert ok.body.startswith("Closes REC-42.")

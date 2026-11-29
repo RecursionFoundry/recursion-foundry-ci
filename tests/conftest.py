@@ -353,11 +353,19 @@ class FakeIssueTrackerClient:
             labels=tuple(lbl for lbl in self.issues[issue_id].labels if lbl != label),
         )
 
-    def set_workflow_state(self, issue_id: str, state_name: str) -> None:
+    def set_workflow_state(
+        self, issue_id: str, state_name: str, *, state_type: str | None = None
+    ) -> None:
         self._maybe_fail("set_workflow_state", issue_id)
         self._get_issue_or_404(issue_id)
         self.state_transitions.append((issue_id, state_name))
-        self.issues[issue_id] = replace(self.issues[issue_id], state_name=state_name)
+        updates: dict[str, Any] = {"state_name": state_name}
+        if state_type is not None:
+            # Mirror `UrllibLinearClient`: an issue in an actionable state type
+            # is open; completed/canceled types are not.
+            updates["state_type"] = state_type
+            updates["is_open"] = state_type in ("backlog", "unstarted", "started")
+        self.issues[issue_id] = replace(self.issues[issue_id], **updates)
 
 
 def make_tracker_issue(

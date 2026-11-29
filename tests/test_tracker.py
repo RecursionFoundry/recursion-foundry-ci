@@ -17,6 +17,7 @@ from recursion_foundry_ci.tracker import (
     TrackerNotFoundError,
     create_issue_tracker,
 )
+from tests.conftest import FakeIssueTrackerClient, make_tracker_issue
 
 REPO = "org/repo"
 READY_LABEL = "Ready for work"
@@ -423,3 +424,18 @@ def test_list_ready_issues_re_filters_pr_shaped_entries_defensively() -> None:
     adapter = GitHubIssueTrackerAdapter(_UnfilteredIssueClient(), REPO)  # type: ignore[arg-type]
     ready = adapter.list_ready_issues(READY_LABEL)
     assert [issue.identifier for issue in ready] == ["7"]
+
+
+def test_fake_tracker_set_workflow_state_updates_actionability(
+    fake_tracker: FakeIssueTrackerClient,
+) -> None:
+    fake_tracker.issues["REC-9"] = make_tracker_issue("REC-9")
+    fake_tracker.set_workflow_state("REC-9", "Done", state_type="completed")
+    done = fake_tracker.get_issue("REC-9")
+    assert done.state_name == "Done"
+    assert done.state_type == "completed"
+    assert done.is_open is False
+
+    fake_tracker.set_workflow_state("REC-9", "In Progress", state_type="started")
+    active = fake_tracker.get_issue("REC-9")
+    assert active.is_open is True

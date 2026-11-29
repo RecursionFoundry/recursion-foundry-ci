@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -21,6 +22,10 @@ from recursion_foundry_ci.markers import (
     extract_post_marker_section,
     latest_marker_comment,
 )
+
+# Canonical Linear issue identifier: uppercase team key (Linear team keys match
+# ^[A-Z][A-Z0-9_-]*$ per config validation) + positive canonical number.
+_LINEAR_ISSUE_ID_RE = re.compile(r"[A-Z][A-Z0-9_-]*-[1-9][0-9]*")
 
 
 @dataclass(frozen=True)
@@ -92,6 +97,14 @@ def decide_pr_body(
             ) from exc
         reference = f"#{numeric_issue}"
     else:
+        # Canonical Linear identifier only: uppercase team key + positive
+        # number. `"42"`, `"rec-42"`, and `"REC-0"` would otherwise flow
+        # verbatim into `Closes ...` and produce a dead/mis-cased link.
+        if not _LINEAR_ISSUE_ID_RE.fullmatch(issue_id_str):
+            raise ValueError(
+                "Linear tracker_backend requires a canonical TEAM-N issue "
+                f'identifier (e.g. "REC-42"), got {issue_id_str!r}'
+            )
         reference = issue_id_str
 
     deferred_comment = latest_marker_comment(

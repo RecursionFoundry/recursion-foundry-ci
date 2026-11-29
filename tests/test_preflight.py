@@ -512,3 +512,72 @@ def test_pr_preflight_github_backend_still_legacy_via_tracker_client(
     assert res.escalate is True
     assert res.linked_issue_number == 99
     assert res.linked_issue_id is None
+
+
+def test_issue_preflight_linear_backend_with_raw_github_client_fails_closed(
+    fake_client: FakeGitHubClient,
+    sample_config: Config,
+) -> None:
+    """backend=linear + raw GitHubClient must not silently run GitHub label guards."""
+    linear_config = Config(
+        repo=sample_config.repo,
+        bots=sample_config.bots,
+        labels=sample_config.labels,
+        checks=sample_config.checks,
+        limits=sample_config.limits,
+        security=sample_config.security,
+        agent=sample_config.agent,
+        hitl=sample_config.hitl,
+        tracker=TrackerConfig(backend="linear"),
+        linear=LinearConfig(team_key="REC"),
+    )
+    with pytest.raises(TrackerAPIError):
+        check_issue_preflight(fake_client, "org/repo", "REC-42", linear_config)
+
+
+def test_pr_preflight_tracker_not_found_clears_both_linked_identifiers(
+    fake_client: FakeGitHubClient,
+    fake_tracker: FakeIssueTrackerClient,
+    sample_config: Config,
+) -> None:
+    """The tracker not-found branch must clear numeric AND string IDs (parity
+    with the legacy GitHub-404 branch when GitHub-backend PRs route through
+    `tracker_client`)."""
+    fake_tracker.issues["99"] = make_tracker_issue("99", state_type="", labels=())
+    fake_client.prs[40] = {
+        "number": 40,
+        "state": "open",
+        "labels": [{"name": "ai-pr"}],
+        "head": {"ref": "agent/issue-99", "sha": "sha", "repo": {"full_name": "org/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+    }
+    res_found = check_pr_preflight(
+        fake_client, "org/repo", 40, sample_config, tracker_client=fake_tracker
+    )
+    assert res_found.proceed is True
+    assert res_found.linked_issue_number == 99
+
+    del fake_tracker.issues["99"]
+    res_deleted = check_pr_preflight(
+        fake_client, "org/repo", 40, sample_config, tracker_client=fake_tracker
+    )
+    assert res_deleted.proceed is True
+    assert res_deleted.linked_issue_number is None
+    assert res_deleted.linked_issue_id is None
+
+
+def test_extract_linked_issue_id_linear_case_insensitivity_scoped_to_team_key() -> None:
+    # The team key is case-insensitive...
+    assert (
+        extract_linked_issue_id(
+            "agent/issue-rec-42", "agent/issue-", tracker_backend="linear", linear_team_key="REC"
+        )
+        == "REC-42"
+    )
+    # ...but the branch prefix is matched case-SENSITIVELY (git refs are).
+    assert (
+        extract_linked_issue_id(
+            "AGENT/issue-rec-42", "agent/issue-", tracker_backend="linear", linear_team_key="REC"
+        )
+        is None
+    )

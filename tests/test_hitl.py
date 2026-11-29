@@ -1138,3 +1138,15 @@ def test_create_hitl_backend_accepts_string_issue_numbers(sample_config: Config)
     assert isinstance(backend, NoopBackend)
     backend.notify("msg")
     assert backend.notifications == ["msg"]
+
+
+def test_create_hitl_backend_issue_id_kwarg_github_comment(sample_config: Config) -> None:
+    # Numeric string via `issue_id` reaches the GitHub backend fine.
+    backend = create_hitl_backend(sample_config, backend_override="github_comment", issue_id="42")
+    assert isinstance(backend, GitHubCommentBackend)
+    # Non-numeric identifier still fails closed at resolve time.
+    backend_str = create_hitl_backend(
+        sample_config, backend_override="github_comment", issue_id="REC-42"
+    )
+    with pytest.raises(HitlError, match="numeric GitHub issue or PR number"):
+        backend_str.notify("Escalation")

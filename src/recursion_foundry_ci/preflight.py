@@ -9,6 +9,7 @@ from typing import Any
 from recursion_foundry_ci.config import Config
 from recursion_foundry_ci.github import GitHubAPIError, GitHubClient
 from recursion_foundry_ci.tracker import (
+    _DECIMAL_ISSUE_ID_RE,
     IssueTrackerClient,
     TrackerAPIError,
     TrackerIssue,
@@ -124,9 +125,10 @@ def extract_linked_issue_id(
             # scope the pattern to the configured team instead.
             return None
         team_key = linear_team_key.strip().upper()
+        # Case-insensitivity is scoped to the team key ONLY (`(?i:...)`): git
+        # refs are case-sensitive, so the branch prefix must match exactly.
         pattern = re.compile(
-            rf"^{re.escape(branch_prefix)}({re.escape(team_key)}-[1-9][0-9]*)(?:[-_.].*)?$",
-            re.IGNORECASE,
+            rf"^{re.escape(branch_prefix)}((?i:{re.escape(team_key)})-[1-9][0-9]*)(?:[-_.].*)?$"
         )
         match = pattern.match(head_ref)
         return match.group(1).upper() if match else None
@@ -181,8 +183,19 @@ def check_issue_preflight(
         return _issue_preflight_guards(
             issue,
             config,
-            issue_number=int(issue.identifier) if issue.identifier.isdecimal() else None,
+            issue_number=(
+                int(issue.identifier) if _DECIMAL_ISSUE_ID_RE.fullmatch(issue.identifier) else None
+            ),
             issue_id=issue.identifier if config.tracker.backend == "linear" else "",
+        )
+    if config.tracker.backend == "linear":
+        # A raw GitHubClient cannot verify Linear issues; silently running the
+        # GitHub label guards against a Linear intake would enforce the wrong
+        # state model (GitHub has no workflow states, no state-type allowlist).
+        raise TrackerAPIError(
+            "check_issue_preflight requires an IssueTrackerClient when "
+            '[tracker].backend = "linear" (a raw GitHubClient cannot verify '
+            "Linear issues)"
         )
     # Legacy raw-GitHubClient path: fetch + error propagation stay byte-for-byte
     # with the pre-Phase-2 behavior (`GitHubAPIError` leaks, payload dicts flow
@@ -361,7 +374,7 @@ def check_pr_preflight(
         linear_team_key=config.linear.team_key,
     )
     linked_issue_number: int | None = None
-    if linked_issue_id is not None and linked_issue_id.isdecimal():
+    if linked_issue_id is not None and _DECIMAL_ISSUE_ID_RE.fullmatch(linked_issue_id):
         linked_issue_number = int(linked_issue_id)
     linked_issue_labels: tuple[str, ...] = ()
     result_linked_id: str | None = linked_issue_id if tracker_backend == "linear" else None
@@ -393,6 +406,7 @@ def check_pr_preflight(
                 # The linked issue was deleted; nothing to check against it.
                 result_linked_id = None
                 linked_issue_id = None
+                linked_issue_number = None
             else:
                 linked_issue_labels = linked_issue.labels
                 linked_issue_label_set = set(linked_issue_labels)
