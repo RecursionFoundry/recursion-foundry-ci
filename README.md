@@ -216,7 +216,16 @@ protected_paths = [            # regexes: agent may never touch these paths
 ]
 ```
 
-The full schema — including `[labels]`, `[bots]`, and HITL timeouts — is documented in [`docs/architecture.md`](docs/architecture.md).
+The full schema — including `[labels]`, `[bots]`, `[tracker]`/`[linear]`, and HITL timeouts — is documented in [`docs/architecture.md`](docs/architecture.md).
+
+#### OpenCode runtime notes
+
+When `[agent].runtime = "opencode"`, the agent's OpenCode configuration is rendered from the trusted control-plane template `.opencode/opencode.ci.template.json` (`LLM_BASE_URL` / `LLM_API_KEY` supply the gateway endpoint and key). Two constraints learned during production bring-up:
+
+- **Use a non-reserved provider id.** `openai-compatible` is an OpenCode-reserved id and yields an **empty model registry**; register your OpenAI-compatible gateway under a custom id such as `litellm`.
+- **Declare gateway models explicitly.** Runtime `/models` discovery is unreliable in clean CI environments (it only works locally when your maintainer auth state masks the gap), so list every model in the template's `providers.<id>.models` block.
+
+`AGENT_MODEL` / `REVIEWER_MODEL` must then reference models provider-prefixed, e.g. `litellm/glm-5.3-flash`. Both behaviors are covered by template invariant tests in `tests/`.
 
 ---
 
@@ -348,7 +357,7 @@ Full analysis — STRIDE, App permission matrix, runner-isolation trade-offs, an
 | [`SECURITY.md`](SECURITY.md) | Vulnerability reporting, non-negotiable security invariants, and production hardening checklist. |
 | [`docs/threat-model.md`](docs/threat-model.md) | Full STRIDE analysis, trust-boundary diagram, tri-identity App permission matrix, pwn-request prevention, runner isolation trade-offs, and honest prompt-injection / secret-exposure posture. |
 | [`docs/architecture.md`](docs/architecture.md) | Deep dive on the 10 production edge cases, `.agentic-ci.toml` schema, HTML state markers, and full `rf-ci` CLI reference. |
-| [`docs/sandboxing-and-networking-lessons.md`](docs/sandboxing-and-networking-lessons.md) | Field engineering notes on Kata Containers (`kata-qemu-runtime-rs`) + privileged DinD rollback/re-adoption gates and `kube-router` post-DNAT `ECONNREFUSED` egress debugging. |
+| [`docs/sandboxing-and-networking-lessons.md`](docs/sandboxing-and-networking-lessons.md) | Field engineering notes on Kata Containers (`kata-qemu-runtime-rs`) + privileged DinD rollback/re-adoption gates, `kube-router` post-DNAT `ECONNREFUSED` egress debugging, and DNS-reliability lessons for CI runners reaching tailnet LLM gateways. |
 | [`deploy/arc/README.md`](deploy/arc/README.md) | Hardened self-hosted Kubernetes Actions Runner Controller (ARC) reference manifests. |
 
 ---

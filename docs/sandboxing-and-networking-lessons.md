@@ -1,6 +1,6 @@
 # Sandboxing & Networking Lessons from Production
 
-Running autonomous AI coding agents on self-hosted Kubernetes ARC runners exposes failure modes that rarely surface in toy demos or single-run smoke tests. This document shares two concrete production incidents we hit — one in **micro-VM container sandboxing** and one in **Kubernetes NetworkPolicy dataplane behavior** — along with the exact root causes, compensating controls, and verification patterns baked into `deploy/arc/`.
+Running autonomous AI coding agents on self-hosted Kubernetes ARC runners exposes failure modes that rarely surface in toy demos or single-run smoke tests. This document shares three concrete production incidents we hit — one in **micro-VM container sandboxing**, one in **Kubernetes NetworkPolicy dataplane behavior**, and one in **DNS resolution for tailnet gateways** — along with the exact root causes, compensating controls, and verification patterns baked into `deploy/arc/` and the agent runtime.
 
 ---
 
@@ -131,3 +131,43 @@ sudo tcpdump -ni nflog:100 -nn
 You will immediately see the **post-DNAT** destination IP and port (e.g., `10.42.0.25.51422 > 198.51.100.10.6443: Flags [S]`), confirming in seconds whether a ClusterIP/NodePort rule missed because of DNAT.
 
 > **Operational caution:** Never blindly flush `iptables` on a Kubernetes host to debug connectivity — doing so destroys `kube-proxy`, `kube-router`, and container runtime NAT chains simultaneously. Always triage via `nflog:100` or targeted chain counter diffs (`iptables -nvL`).
+
+---
+
+## Lesson 3: DNS Is Not a Reliability Substrate for Agent Runs — IP-Pin the LLM Gateway
+
+### The Symptom
+
+During the first live autonomous W1 run (`REC-51`), a healthy 5-turn agent run died mid-flight with:
+
+```
+getaddrinfo ETIMEOUT
+```
+
+No gateway outage, no certificate problem, no rate limit — the runner simply could not resolve the gateway hostname at that moment. Everything before the blip had worked; the run was unrecoverable because an agent turn that depends on the LLM API cannot tolerate even a transient resolution failure.
+
+### Root Cause: Split-DNS + Ephemeral Resolvers
+
+Our environment uses **split-horizon DNS**: the gateway hostname (`litellm.<internal-domain>`) resolves only via the tailnet's MagicDNS resolvers — on public DNS the name is `NXDOMAIN`. Any agent run reaching the gateway over Tailscale therefore depends on:
+
+1. the runner's DNS configuration pointing at a tailnet-aware resolver, **and**
+2. that resolver answering within the Go/libc `getaddrinfo` timeout on every single turn of a multi-turn agent run.
+
+A single resolver blip (in our case, a MagicDNS resolver timeout on the node) violates (2), and `getaddrinfo` has no retry semantics that fit an agent turn: the run fails.
+
+The failure was invisible locally — developer workstations with cached maintainer auth and long-lived resolver state masked the gap — and only reproduced in clean ephemeral CI environments.
+
+### The Fix Pattern: IP-Pin the Gateway Endpoint
+
+Point `LLM_BASE_URL` at the gateway's **IP:port** (`http://<node-ip>:<nodeport>/v1`) instead of its hostname:
+
+- **No DNS on the request path.** An IP literal needs no resolution, so resolver blips cannot kill an agent run.
+- **No split-DNS coupling.** The hostname only existed in split-DNS anyway (`NXDOMAIN` publicly); the IP:port is meaningful everywhere the network path exists.
+- **Compatible with default-deny egress.** A single `ipBlock` for the gateway node IP + NodePort slots straight into the NetworkPolicy egress allowlist (see Lesson 2's pre/post-DNAT pattern for host-bound endpoints — a NodePort is exactly that).
+
+### General Guidance
+
+- Treat DNS as an **availability risk, not a routing detail**, for anything an agent calls per-turn (LLM gateway, tracing collector, registry).
+- IP-pinning trades away load-balancer indirection — acceptable when the endpoint is a single node behind WireGuard with a stable NodePort; re-evaluate if you route through a load-balanced VIP.
+- If IP-pinning is impossible (e.g. SNI-required TLS endpoints), pin the resolver (run `node-local-dns`/`dnsproxy` on the node) and pin the resolved IP in a NetworkPolicy allowlist so a poisoned/blipped answer fails fast rather than timing out.
+- Keep the hostname configured alongside the IP (DNS record, cert SANs) so switching back is a one-line change; and note the choice in your runbook, since `vars.LLM_BASE_URL` with an IP literal looks like a typo to the next engineer.

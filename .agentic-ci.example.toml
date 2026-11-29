@@ -54,3 +54,23 @@ question_timeout_seconds = 5400
 # Slack sender allowlist (Slack member IDs like "U012AB3CD"). When non-empty,
 # only replies from these users are accepted by the `slack` backend.
 # slack_allowed_user_ids = ["U012AB3CD"]
+# Telegram sender allowlist (integer Telegram user IDs) for the `telegram` backend.
+# telegram_allowed_user_ids = [123456789]
+
+# Optional issue-tracker integration used by the `tracker-*` subcommands and
+# multi-trigger issue intake. Defaults to GitHub Issues when the section is absent.
+# [tracker]
+# backend = "linear"                 # github | linear
+
+# Linear configuration — required when [tracker].backend = "linear".
+# [linear]
+# team_key = "REC"                   # Linear team key, e.g. "REC"
+# worker_author_name = "…"           # Stable worker identity: app/bot name, immutable
+#                                    # email, or user UUID — never a mutable display name.
+# Optional outcome-mirroring state names (empty string = no-op):
+# state_in_progress = "In Progress"
+# state_in_review = "In Review"
+# state_needs_human = "Needs Human"
+# state_done = "Done"
+# Linear state types eligible for autonomous intake:
+# intake_allowed_state_types = ["backlog", "unstarted", "started"]

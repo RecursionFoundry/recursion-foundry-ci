@@ -115,8 +115,6 @@ Copy `.agentic-ci.example.toml` to `.agentic-ci.toml` at your repository root an
 | `[labels]` | `needs_human` | `"needs-human"` | Terminal human-escalation label |
 | `[labels]` | `workflow_changes` | `"workflow-changes"` | Control-plane change block label (checked on issues and PRs) |
 | `[labels]` | `container_labels` | `["epic", "initiative"]` | Parent/container issue labels skipped by W1 |
-
-> **Label renames — what is wired and what is constrained.** `rf-ci validate-config --github-output` emits every configured label name (`label_ai_pr`, `label_needs_human`, …), and all step-level label mutations in W1–W5 consume those outputs, so renaming a label in `[labels]` propagates. Two documented platform constraints remain: (1) job-level `if:` expressions run **before checkout** and cannot read this file, so the five job-level label filters keep the default literals — if you rename a loop label, update those job `if:` expressions too; (2) labels interpolated into REST URL paths (`DELETE …/labels/<name>`) must stay URL-safe (no spaces).
 | `[checks]` | `required` | `[]` | Exact check-run names required to pass before review / recovery |
 | `[checks]` | `green_conclusions` | `["success", "neutral", "skipped"]` | Completed check conclusions treated as green |
 | `[checks]` | `poll_interval_seconds` | `15` | Polling interval for `evaluate-checks --wait` |
@@ -133,6 +131,18 @@ Copy `.agentic-ci.example.toml` to `.agentic-ci.toml` at your repository root an
 | `[hitl]` | `backend` | `"github_comment"` | One of `github_comment`, `slack`, `telegram`, `webhook`, `noop` |
 | `[hitl]` | `question_timeout_seconds` | `5400` | Blocking reply timeout for `hitl-ask` (supported by `slack`, `telegram`) |
 | `[hitl]` | `slack_allowed_user_ids` | `[]` | Optional Slack sender allowlist (member IDs like `U012AB3CD`) enforced by the `slack` backend. When empty, `ask()` prints a stderr warning and any channel member can answer — set it for shared channels |
+| `[hitl]` | `telegram_allowed_user_ids` | `[]` | Optional Telegram sender allowlist (integer Telegram user IDs) enforced by the `telegram` backend. When empty, any user replying in the configured chat can answer |
+| `[tracker]` | `backend` | `"github"` | Issue-tracker adapter backing the `tracker-*` subcommands and multi-trigger issue intake: `github` or `linear` |
+| `[linear]` | `team_key` | `""` | Linear team key (e.g. `"REC"`, must match `^[A-Z][A-Z0-9_-]*$`). **Required** when `[tracker].backend = "linear"` |
+| `[linear]` | `api_url` | `"https://api.linear.app/graphql"` | Linear GraphQL endpoint (must use `https://`) |
+| `[linear]` | `worker_author_name` | `""` | Stable identity of the worker bot's Linear comment author — app/bot `name`, immutable user `email`, or user UUID, **never** a mutable `name`/`displayName` any workspace member could change. **Required** when `[tracker].backend = "linear"`; matched against comment authors to authenticate `<!-- ai-deferred-workflows -->` (see README Security Posture) |
+| `[linear]` | `state_in_progress` | `""` (no-op) | Linear state mirrored when the loop starts work (W1 dispatch) |
+| `[linear]` | `state_in_review` | `""` (no-op) | Linear state mirrored when a PR enters review (W2) |
+| `[linear]` | `state_needs_human` | `""` (no-op) | Linear state mirrored on `needs-human` escalation |
+| `[linear]` | `state_done` | `""` (no-op) | Linear state mirrored on merge/close completion |
+| `[linear]` | `intake_allowed_state_types` | `["backlog", "unstarted", "started"]` | Linear state *types* from which a `Ready for work` issue is eligible for autonomous intake (the label state machine stays the primary gate; this narrows further) |
+
+> **Label renames — what is wired and what is constrained.** `rf-ci validate-config --github-output` emits every configured label name (`label_ai_pr`, `label_needs_human`, …), and all step-level label mutations in W1–W5 consume those outputs, so renaming a label in `[labels]` propagates. Two documented platform constraints remain: (1) job-level `if:` expressions run **before checkout** and cannot read this file, so the five job-level label filters keep the default literals — if you rename a loop label, update those job `if:` expressions too; (2) labels interpolated into REST URL paths (`DELETE …/labels/<name>`) must stay URL-safe (no spaces).
 
 > **Slack polling scale limit:** each pending `slack` `ask()` makes 2 API calls (`conversations.replies` + `conversations.history`) per 15 s poll cycle under one bot token. Slack's tier-3 rate limits therefore support roughly 10–20 concurrent pending asks per token before 429 backoff (honored via `Retry-After`) kicks in; prefer the `telegram` backend or split channels/tokens for larger fan-out.
 
@@ -159,10 +169,18 @@ Authentication for GitHub API commands reads `GH_TOKEN` (fallback: `GITHUB_TOKEN
 | `decide-pr-body` | `--issue <N>` `[--worker-outcome <str>]` `[--repo owner/name]` | Computes W1 PR body (`Part of #N` vs `Closes #N`), authenticating `<!-- ai-deferred-workflows -->` strictly against `bots.worker_login`. |
 | `decide-no-verdict` | `--pr <N> --head-sha <sha>` `[--primary-exit-code <int>]` `[--in-job-retry-attempted]` `[--retry-token-available]` `[--repo owner/name]` | Computes W2 two-tier recovery action (`none`, `in_job_retry`, `retrigger`, `escalate`, `fail_no_token`). |
 | `decide-noop-round` | `--pr <N> --before-sha <sha> --reviewer <login>` `[--repo owner/name]` | Computes W3 no-op bot round recovery (`none`, `reclaim`, `stall_escalate`) using live PR head, labels, and check-runs. |
+| `decide-ci-gate` | `--pr <N> --preflight-proceed <bool> --preflight-head-sha <sha> --preflight-labels <json>` `[--run-sha <sha>]` `[--preflight-reason <str>]` `[--repo owner/name]` | Computes the W5 gate decision after a completed `workflow_run`: eligibility to act on this run, label flags, and `ai-approved` staleness state. |
+| `decide-ci-budget` | `--pr <N>` `[--repo owner/name]` | Decides the W5 pre-fix remediation budget (`run_fix` vs `escalate`) from `limits.ci_fix_retries` and prior `<!-- ai-test-fix-attempt -->` markers. |
+| `decide-ci-post-run` | `--pr <N> --before-sha <sha> --worker-outcome <outcome>` `[--repo owner/name]` | Decides W5 post-fix escalation when the CI-fix worker failed or pushed no commits (budget/unchanged-SHA handling). |
 | `watchdog-scan` | `[--dry-run]` `[--repo owner/name]` | Runs W6 flag-only scan over open `ai-pr` PRs; posts `needs-human`, evidence comment, and HITL notification unless `--dry-run`. Fails loudly (`exit 1`) if every PR fetch errors. |
 | `render-prompt` | `--template <path>` `[--allow VAR]...` `[--require VAR]...` `[--var KEY=VAL]...` `[--output <path>]` | Strict single-pass allowlisted `${VAR}` prompt rendering (falls back to process env for `--var`). |
 | `hitl-notify` | `<message>` `[--backend <name>]` `[--repo owner/name]` `[--issue <N>]` `[--target-url <url>]` | Sends a one-way notification via `github_comment`, `slack`, `telegram`, `webhook`, or `noop`. |
 | `hitl-ask` | `<question>` `[--timeout <sec>]` `[--backend <name>]` `[--repo owner/name]` `[--issue <N>]` `[--target-url <url>]` | Asks a human a blocking question (supported synchronously by `slack` and `telegram` using thread replies or a 4-char confirmation code; both poll non-destructively so concurrent CI jobs never steal each other's replies). |
+| `tracker-get-issue` | `--issue <id>` `[--repo owner/name]` | Fetches normalized issue metadata (title, state, labels, comments) from the configured `[tracker]` backend. Issue IDs are strings (`"42"` or `"TEAM-123"`). |
+| `tracker-comment` | `--issue <id> (--body <text> \| --body-file <path>)` `[--repo owner/name]` | Posts a Markdown comment on a tracker issue (`-` reads either mode's body from stdin). |
+| `tracker-label` | `--issue <id> [--add NAME]... [--remove NAME]...` `[--repo owner/name]` | Idempotent add/remove of tracker labels as separate mutations: re-running the same command converges after transient failures, while a deterministic failure (e.g. unknown label) fails identically on every retry. |
+| `tracker-set-state` | `--issue <id> --state <name>` `[--repo owner/name]` | Transitions a tracker issue to a workflow state (empty string is a no-op when the target state is unconfigured). |
+| `tracker-list-ready` | `[--limit <N>]` `[--repo owner/name]` | Lists open issues carrying `[labels].ready_for_work` (the multi-trigger intake input for W1). |
 
 ---
 
