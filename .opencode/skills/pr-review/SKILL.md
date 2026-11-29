@@ -29,8 +29,8 @@ The `{owner}` and `{repo}` placeholders in `gh api repos/{owner}/{repo}/...` res
 
 Read the configured bot identities from `.agentic-ci.toml` (`[bots].reviewer_login` and `[bots].worker_login`) or from the `REVIEWER_LOGIN` / `WORKER_LOGIN` prompt context. Remember that REST and GraphQL format GitHub App bot logins differently:
 
-- **REST (`user.login`):** includes the `[bot]` suffix (e.g., `rf-ci-reviewer[bot]`, `rf-ci-worker[bot]`).
-- **GraphQL (`author.login`):** omits the `[bot]` suffix (e.g., `rf-ci-reviewer`, `rf-ci-worker`).
+- **REST (`user.login`):** includes the `[bot]` suffix (e.g., `storytime-reviewer[bot]`, `storytime-opencode-worker[bot]`).
+- **GraphQL (`author.login`):** omits the `[bot]` suffix (e.g., `storytime-reviewer`, `storytime-opencode-worker`).
 
 Strip the trailing `[bot]` when comparing against GraphQL `author.login`.
 

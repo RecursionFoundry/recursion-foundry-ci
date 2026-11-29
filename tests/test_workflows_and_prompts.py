@@ -466,16 +466,27 @@ def test_tailscale_join_is_optional_sha_pinned_and_secret_isolated() -> None:
         assert inputs[name]["default"] == "", f"{name} must default to an empty string"
 
     # 2. The join step is gated on non-empty OAuth inputs at step level and
-    #    SHA-pinned (never a mutable tag).
+    #    SHA-pinned (never a mutable tag). The gate is asserted as the exact
+    #    expression: mutating `&&` into `||` (join on EITHER input — half-
+    #    configured callers would fail mid-action, not skip cleanly) must fail.
     join_step = next(s for s in steps if s.get("name") == "Join Tailscale network")
-    join_if = str(join_step.get("if") or "")
-    assert "inputs.tailscale-oauth-client-id != ''" in join_if, join_if
-    assert "inputs.tailscale-oauth-secret != ''" in join_if, join_if
+    assert str(join_step.get("if") or "") == (
+        "${{ inputs.tailscale-oauth-client-id != '' && inputs.tailscale-oauth-secret != '' }}"
+    ), join_step.get("if")
     join_uses = str(join_step.get("uses") or "")
     assert join_uses.startswith("tailscale/github-action@"), join_uses
     assert SHA_PIN_RE.match(join_uses), (
         f"tailscale/github-action must be pinned to a 40-char SHA, got: {join_uses}"
     )
+
+    # 2b. The join step's inputs are mapped exactly — no swapped or extra
+    #     bindings (e.g. oauth-secret ↔ tags must not pass).
+    join_with = join_step.get("with") or {}
+    assert join_with == {
+        "oauth-client-id": "${{ inputs.tailscale-oauth-client-id }}",
+        "oauth-secret": "${{ inputs.tailscale-oauth-secret }}",
+        "tags": "${{ inputs.tailscale-tags }}",
+    }, join_with
 
     # 3. Ordering: setup hook → Tailscale join → agent step → teardown.
     step_names = [str(s.get("name") or "") for s in steps]
@@ -515,10 +526,16 @@ def test_tailscale_join_is_optional_sha_pinned_and_secret_isolated() -> None:
         assert call_sites, f"{wf_name} has no run-agent call site"
         for step in call_sites:
             with_cfg = step.get("with") or {}
-            assert "tailscale-oauth-client-id" in with_cfg, wf_name
-            assert "tailscale-oauth-secret" in with_cfg, wf_name
-            assert "tailscale-tags" in with_cfg, wf_name
-            assert with_cfg["tailscale-oauth-secret"] == "${{ secrets.TAILSCALE_OAUTH_SECRET }}"
+            # Exact expressions per input: the OAuth client-id is secret-class
+            # (matches the upstream action's documented handling — NOT vars.*),
+            # tags are plain configuration.
+            assert (
+                with_cfg["tailscale-oauth-client-id"] == "${{ secrets.TAILSCALE_OAUTH_CLIENT_ID }}"
+            ), wf_name
+            assert with_cfg["tailscale-oauth-secret"] == "${{ secrets.TAILSCALE_OAUTH_SECRET }}", (
+                wf_name
+            )
+            assert with_cfg["tailscale-tags"] == "${{ vars.TAILSCALE_TAGS || '' }}", wf_name
 
     # 7. No RFC1918 private IPs are committed in the action or these workflows.
     for path in (
