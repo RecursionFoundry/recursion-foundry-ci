@@ -447,6 +447,45 @@ def test_w1_multi_trigger_linear_intake_invariants() -> None:
     assert "ISSUE_CONTENT" in w1_prompt
 
 
+def test_app_token_mints_never_request_none_permissions() -> None:
+    """The installation-token API only accepts 'read'/'write'/'admin'; passing
+    'none' fails the create-github-app-token step (observed live on run
+    46290649008, where the bad value skipped the Tailscale join downstream).
+    create-github-app-token drops empty-string permission inputs, so the safe
+    'do not request this permission' encoding is ''."""
+    mint_uses = "actions/create-github-app-token@"
+
+    # 1. No composite action may default a permission-* input to 'none': the
+    #    default flows straight into the mint step.
+    for action_path in ACTIONS_DIR.glob("*/action.yml"):
+        parsed = _load_yaml_if_available(action_path)
+        for name, spec in (parsed.get("inputs") or {}).items():
+            if not str(name).startswith("permission-"):
+                continue
+            assert str(spec.get("default") or "") != "none", (
+                f"{action_path}: input {name} defaults to 'none', which the "
+                "installation-token API rejects — default to '' instead"
+            )
+
+    # 2. No mint step (composite or workflow) may map a permission-* input to
+    #     the literal 'none'. Conditional expressions that neutralize an
+    #     incoming 'none' (== 'none' && '' || ...) are fine.
+    workflow_paths = list(WORKFLOWS_DIR.glob("*.yml"))
+    for path in (*ACTIONS_DIR.glob("*/action.yml"), *workflow_paths):
+        parsed = _load_yaml_if_available(path)
+        for step in _iter_steps_from_parsed(parsed):
+            if not str(step.get("uses") or "").startswith(mint_uses):
+                continue
+            with_cfg = step.get("with") or {}
+            for key, value in with_cfg.items():
+                if not str(key).startswith("permission-"):
+                    continue
+                assert str(value).strip("'\"") != "none", (
+                    f"{path.name}: step {step.get('name')!r} passes {key}={value!r}; "
+                    "'none' is rejected by the installation-token API — use '' instead"
+                )
+
+
 def test_public_oss_hygiene_in_github_opencode_and_gitleaks() -> None:
     scan_paths: list[Path] = []
     for directory in (GITHUB_DIR, OPENCODE_DIR):
