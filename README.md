@@ -328,7 +328,10 @@ If you need self-hosted runners (for an internal LLM gateway, private registry, 
 
 The design goal is that every autonomous action fails **closed**: when a guard cannot prove the action is safe, the workflow escalates to `needs-human` instead of proceeding. The threat model is honest about what remains — prompt injection is treated as a *when*, not an *if*, and the architecture is built so a compromised agent still cannot escalate itself.
 
-When `[tracker].backend = "linear"` is enabled, comment-marker authentication (`<!-- ai-deferred-workflows -->`) compares normalized Linear comment authors (`botActor.name` → `user.email` → `user.id` → `user.name` → `user.displayName`) against `[linear].worker_author_name`. Configure `[linear].worker_author_name` to a stable identity — the OAuth/app `botActor.name`, an immutable user email, or a user UUID — **never** a mutable `user.name` or `displayName` that any workspace member could change to impersonate the worker.
+When `[tracker].backend = "linear"` is enabled, comment-marker authentication (`<!-- ai-deferred-workflows -->`) compares normalized Linear comment authors (`botActor.name` → `user.email` → `user.id` → `user.name` → `user.displayName`) against `[linear].worker_author_name`. Configure `[linear].worker_author_name` to a stable identity — the OAuth/app `botActor.name`, an immutable user email, or a user UUID — **never** a mutable `user.name` or `displayName` that any workspace member could change to impersonate the worker. A user UUID is preferred over an email so PII does not land in `$GITHUB_OUTPUT`.
+
+> [!WARNING]
+> Runtime verification of `[linear].worker_author_name` (an API check that the configured value resolves to a stable identity, failing closed when it only matches a mutable `displayName`) lands with the Linear intake workflows in PR 3a. Until then, the offline config validation guarantees only format sanity — getting the identity wrong fails open toward auto-close, so double-check the configured value against the bot/app name, email, or UUID in your Linear workspace.
 
 Full analysis — STRIDE, App permission matrix, runner-isolation trade-offs, and honest residual risk — lives in [`docs/threat-model.md`](docs/threat-model.md), with the non-negotiable invariants and hardening checklist in [`SECURITY.md`](SECURITY.md).
 

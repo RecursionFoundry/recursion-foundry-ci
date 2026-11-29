@@ -9,7 +9,7 @@ from typing import Any
 from recursion_foundry_ci.config import Config
 from recursion_foundry_ci.github import GitHubAPIError, GitHubClient
 from recursion_foundry_ci.tracker import (
-    _DECIMAL_ISSUE_ID_RE,
+    DECIMAL_ISSUE_ID_RE,
     IssueTrackerClient,
     TrackerAPIError,
     TrackerIssue,
@@ -184,7 +184,7 @@ def check_issue_preflight(
             issue,
             config,
             issue_number=(
-                int(issue.identifier) if _DECIMAL_ISSUE_ID_RE.fullmatch(issue.identifier) else None
+                int(issue.identifier) if DECIMAL_ISSUE_ID_RE.fullmatch(issue.identifier) else None
             ),
             issue_id=issue.identifier if config.tracker.backend == "linear" else "",
         )
@@ -374,7 +374,7 @@ def check_pr_preflight(
         linear_team_key=config.linear.team_key,
     )
     linked_issue_number: int | None = None
-    if linked_issue_id is not None and _DECIMAL_ISSUE_ID_RE.fullmatch(linked_issue_id):
+    if linked_issue_id is not None and DECIMAL_ISSUE_ID_RE.fullmatch(linked_issue_id):
         linked_issue_number = int(linked_issue_id)
     linked_issue_labels: tuple[str, ...] = ()
     result_linked_id: str | None = linked_issue_id if tracker_backend == "linear" else None

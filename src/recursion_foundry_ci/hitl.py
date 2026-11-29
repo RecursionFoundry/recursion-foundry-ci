@@ -28,7 +28,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from recursion_foundry_ci.config import Config
 from recursion_foundry_ci.github import GitHubClient, UrllibGitHubClient
-from recursion_foundry_ci.tracker import _DECIMAL_ISSUE_ID_RE
+from recursion_foundry_ci.tracker import DECIMAL_ISSUE_ID_RE
 
 DEFAULT_QUESTION_TIMEOUT_S = 5400
 TELEGRAM_POLL_CYCLE_S = 20
@@ -115,7 +115,7 @@ class HitlContext:
             if isinstance(issue_number, int):
                 normalized_number = issue_number
             elif isinstance(issue_number, str) and issue_number.strip():
-                if _DECIMAL_ISSUE_ID_RE.fullmatch(issue_number.strip()):
+                if DECIMAL_ISSUE_ID_RE.fullmatch(issue_number.strip()):
                     # Canonical decimal string ("42"): normalize to int so
                     # GitHub-side consumers see the numeric form unchanged.
                     normalized_number = int(issue_number.strip())
@@ -216,7 +216,7 @@ class GitHubCommentBackend:
                 issue_num = raw_issue
             else:
                 stripped = str(raw_issue).strip()
-                if _DECIMAL_ISSUE_ID_RE.fullmatch(stripped):
+                if DECIMAL_ISSUE_ID_RE.fullmatch(stripped):
                     issue_num = int(stripped)
                 else:
                     # GitHub Issues API only addresses numeric issues/PRs; a

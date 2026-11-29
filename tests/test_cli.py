@@ -963,6 +963,58 @@ def test_cli_tracker_subcommands_end_to_end(
     )
     assert code == 1
 
+    # Partial-failure convergence: a mid-loop remove failure leaves a partial
+    # transition, but every add/remove is idempotent, so re-running the same
+    # invocation converges to the intended end state.
+    fake_tracker.add_labels("REC-38", ["Ready for work"])
+    fail_tracker = FakeIssueTrackerClient()
+    fail_tracker.issues["REC-38"] = make_tracker_issue(
+        "REC-38", labels=("Ready for work", "needs-human")
+    )
+    fail_tracker.errors["remove_label"] = LinearAPIError("Linear GraphQL boom")
+    code, _out, err = _invoke(
+        [
+            "--config",
+            linear_cfg,
+            "tracker-label",
+            "--issue",
+            "REC-38",
+            "--add",
+            "ai-pr",
+            "--remove",
+            "Ready for work",
+            "--remove",
+            "needs-human",
+        ],
+        tracker_client=fail_tracker,
+    )
+    assert code == 1
+    partial = fail_tracker.get_issue("REC-38")
+    assert "ai-pr" in partial.labels and "needs-human" in partial.labels
+    # Re-run without the injected error: converges.
+    fail_tracker.errors.clear()
+    code, out, err = _invoke(
+        [
+            "--config",
+            linear_cfg,
+            "tracker-label",
+            "--issue",
+            "REC-38",
+            "--add",
+            "ai-pr",
+            "--remove",
+            "Ready for work",
+            "--remove",
+            "needs-human",
+        ],
+        tracker_client=fail_tracker,
+    )
+    assert code == 0, err
+    converged = fail_tracker.get_issue("REC-38")
+    assert "ai-pr" in converged.labels
+    assert "Ready for work" not in converged.labels
+    assert "needs-human" not in converged.labels
+
     # 4. tracker-set-state (configured state and empty no-op)
     code, out, err = _invoke(
         [
@@ -1017,6 +1069,13 @@ def test_cli_tracker_subcommands_end_to_end(
     # REC-39 carries container label "epic", so poller sees eligible=False.
     assert by_id["REC-39"]["eligible"] is False
     assert "count=2\n" in ready_out.read_text(encoding="utf-8")
+    # $GITHUB_OUTPUT excludes unbounded attacker-writable descriptions (the
+    # 2500-item pagination cap times an unbounded body could blow past
+    # GitHub's ~1 MB step-output budget); stdout JSON keeps them.
+    gh_ready_content = ready_out.read_text(encoding="utf-8")
+    assert "issues=" in gh_ready_content
+    assert "description" not in gh_ready_content
+    assert '"description"' in out
 
     # 6. tracker-* subcommands also work seamlessly against the GitHub backend via FakeGitHubClient
     gh_fake = FakeGitHubClient()
@@ -1083,7 +1142,7 @@ def test_cli_tracker_and_linear_api_errors_fail_closed_exit_1(
     assert "ERROR:" in err
     assert "Traceback" not in err
 
-    # 2.Injeected LinearAPIError across all 5 tracker-* subcommands + preflight-issue + decide-pr-body -> exit 1
+    # 2. Injected LinearAPIError across all 5 tracker-* subcommands + preflight-issue + decide-pr-body -> exit 1
     for method, argv in (
         ("get_issue", ["tracker-get-issue", "--issue", "REC-1"]),
         ("get_issue", ["preflight-issue", "--issue", "REC-1"]),

@@ -11,13 +11,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from recursion_foundry_ci.checks import evaluate_checks_live, wait_for_checks
-from recursion_foundry_ci.config import (
-    DEFAULT_CONFIG_FILENAME,
-    Config,
-    ConfigError,
-    has_unsafe_author_chars,
-    load_config,
-)
+from recursion_foundry_ci.config import DEFAULT_CONFIG_FILENAME, Config, ConfigError, load_config
 from recursion_foundry_ci.github import GitHubAPIError, GitHubClient, UrllibGitHubClient
 from recursion_foundry_ci.hitl import HitlContext, HitlError, create_hitl_backend
 from recursion_foundry_ci.linear import LinearAPIError
@@ -32,7 +26,7 @@ from recursion_foundry_ci.protected_paths import (
     scan_pr_protected_paths,
 )
 from recursion_foundry_ci.recovery import (
-    _LINEAR_ISSUE_ID_RE,
+    LINEAR_ISSUE_ID_RE,
     decide_ci_remediation_budget,
     decide_ci_remediation_post_run,
     decide_no_verdict_recovery,
@@ -48,7 +42,7 @@ from recursion_foundry_ci.reviews import (
     validate_approval_freshness,
 )
 from recursion_foundry_ci.tracker import (
-    _DECIMAL_ISSUE_ID_RE,
+    DECIMAL_ISSUE_ID_RE,
     READY_ISSUES_DEFAULT_LIMIT,
     IssueTrackerClient,
     TrackerAPIError,
@@ -136,27 +130,28 @@ def _validate_issue_id(
       leading/trailing whitespace or leading zeros (`" 42"`, `"007"`, `"0"`
       are rejected to preserve exact identifier round-trip identity).
     - `backend == "linear"`: canonical uppercase `<TEAM>-<N>` scoped to
-      `config.linear.team_key` (or also canonical decimal when `hitl-notify` /
-      `hitl-ask` targets a numeric GitHub PR number in W2/W3/W5).
+      `config.linear.team_key` (or also any positive canonical decimal when
+      `hitl-notify` / `hitl-ask` targets a GitHub issue or PR number — the
+      `github_comment` backend addresses both through the same numeric space).
     """
     if not isinstance(raw_issue, str):
         raise ValueError(f"--issue must be a string identifier, got {raw_issue!r}")
     backend = config.tracker.backend
     if backend == "github":
-        if not _DECIMAL_ISSUE_ID_RE.fullmatch(raw_issue) or int(raw_issue) <= 0:
+        if not DECIMAL_ISSUE_ID_RE.fullmatch(raw_issue) or int(raw_issue) <= 0:
             raise ValueError(
                 "--issue must be a positive numeric GitHub issue number when "
                 f'[tracker].backend = "github", got {raw_issue!r}'
             )
         return int(raw_issue)
     if backend == "linear":
-        if allow_numeric_pr_on_linear and _DECIMAL_ISSUE_ID_RE.fullmatch(raw_issue):
+        if allow_numeric_pr_on_linear and DECIMAL_ISSUE_ID_RE.fullmatch(raw_issue):
             if int(raw_issue) <= 0:
                 raise ValueError(
                     f"--issue numeric PR/issue number must be positive, got {raw_issue!r}"
                 )
             return int(raw_issue)
-        if not _LINEAR_ISSUE_ID_RE.fullmatch(raw_issue):
+        if not LINEAR_ISSUE_ID_RE.fullmatch(raw_issue):
             raise ValueError(
                 "--issue must be a canonical uppercase TEAM-N Linear identifier "
                 f'(e.g. "REC-42") when [tracker].backend = "linear", got {raw_issue!r}'
@@ -472,7 +467,7 @@ def _build_parser() -> argparse.ArgumentParser:
         action="append",
         nargs="+",
         default=[],
-        help="Label name(s) to add (repeatable).",
+        help="Label name(s) to add (repeatable). Add/remove are separate idempotent mutations; re-run the same command to converge after a partial failure.",
     )
     p_t_label.add_argument(
         "--remove",
@@ -738,6 +733,13 @@ def run_cli(
                 repo = (args.repo or "").strip()
                 result = check_issue_preflight(tracker, repo, issue_id, config)
             else:
+                # Legacy raw-GitHubClient path (byte-for-byte per REC-37's
+                # grooming): it runs the issue label guards against whatever
+                # the Issues API returns, including a PR-shaped payload — so
+                # `--issue <PR#>` behaves differently here than via a tracker
+                # client, which fails closed (`_ensure_issue`). This asymmetry
+                # is intentional backwards compatibility, not a guard bypass:
+                # all shipped workflows pass issue numbers on this path.
                 repo = _resolve_repo(args.repo)
                 result = check_issue_preflight(get_client(), repo, issue_id, config)
             _emit_json(result.to_dict(), stdout=out, github_output=args.github_output)
@@ -835,16 +837,10 @@ def run_cli(
         if args.command == "decide-pr-body":
             issue_id = _validate_issue_id(args.issue, config)
             if config.tracker.backend == "linear":
+                # `worker_author_name` non-empty/trimmed/control-free is already
+                # enforced by parse_config (run_cli's only Config source); do not
+                # duplicate that invariant here.
                 worker_author = config.linear.worker_author_name
-                if (
-                    not worker_author
-                    or worker_author != worker_author.strip()
-                    or has_unsafe_author_chars(worker_author)
-                ):
-                    raise ConfigError(
-                        "[linear].worker_author_name must be a trimmed, control-char-free "
-                        'non-empty string when [tracker].backend = "linear"'
-                    )
                 tracker = get_tracker(config, args.repo)
                 comments = tracker.list_issue_comments(str(issue_id))
                 decision = decide_pr_body(
@@ -1111,6 +1107,14 @@ def run_cli(
                     f"{', '.join(sorted(overlap))}"
                 )
             tracker = get_tracker(config, args.repo)
+            # Atomicity note: the IssueTrackerClient protocol exposes add and
+            # remove separately, so a combined invocation is NOT a single
+            # transaction — a failure mid-loop exits 1 with a partial
+            # transition. Both operations are idempotent on every backend
+            # (Linear `addedLabelIds`/`removedLabelIds`, GitHub add/remove are
+            # set semantics), so re-running the SAME invocation converges to
+            # the intended end state. A single-mutation add+remove belongs to
+            # the Phase-3 mirroring consolidation (REC-39/REC-41).
             if to_add:
                 tracker.add_labels(str(issue_id), to_add)
             for label_name in to_remove:
@@ -1180,6 +1184,16 @@ def run_cli(
                 "count": len(items),
                 "issues": items,
             }
+            # $GITHUB_OUTPUT carries the poller-relevant fields only. Issue
+            # descriptions are attacker-writable free text; listing up to
+            # `MAX_PAGES * 50 = 2500` of them unbounded could blow past
+            # GitHub's ~1 MB step-output budget and truncate the JSON the
+            # Phase-3 poller parses. The stdout JSON keeps full descriptions
+            # for human inspection and single-issue prompt building.
+            output_items = [
+                {key: value for key, value in item.items() if key != "description"}
+                for item in items
+            ]
             _emit_json(
                 payload,
                 stdout=out,
@@ -1187,7 +1201,7 @@ def run_cli(
                 output_fields={
                     "tracker_backend": config.tracker.backend,
                     "count": len(items),
-                    "issues": items,
+                    "issues": output_items,
                 },
             )
             return 0

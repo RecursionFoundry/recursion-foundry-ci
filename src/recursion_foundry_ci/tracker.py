@@ -20,7 +20,7 @@ READY_ISSUES_DEFAULT_LIMIT = 50
 # Canonical decimal only: rejects leading zeros ("007" would silently resolve
 # to issue 7, breaking identifier round-trip identity), signs, whitespace,
 # underscores, and non-ASCII digits that bare int() would accept.
-_DECIMAL_ISSUE_ID_RE = re.compile(r"(?:0|[1-9][0-9]*)")
+DECIMAL_ISSUE_ID_RE = re.compile(r"(?:0|[1-9][0-9]*)")
 
 
 class TrackerAPIError(RuntimeError):
@@ -112,7 +112,7 @@ def _coerce_issue_number(issue_id: str) -> int:
     *different* issue instead of rejecting them, breaking identifier
     round-trip identity.
     """
-    if not isinstance(issue_id, str) or not _DECIMAL_ISSUE_ID_RE.fullmatch(issue_id):
+    if not isinstance(issue_id, str) or not DECIMAL_ISSUE_ID_RE.fullmatch(issue_id):
         raise TrackerNotFoundError(
             f"GitHub issue identifiers must be decimal digits, got {issue_id!r}"
         )
