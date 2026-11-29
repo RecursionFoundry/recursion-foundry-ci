@@ -7,6 +7,11 @@
       "settings": {
         "baseURL": "{env:LLM_BASE_URL}",
         "apiKey": "{env:LLM_API_KEY}"
+      },
+      "models": {
+        "glm-5.3-flash": {
+          "name": "GLM 5.3 Flash"
+        }
       }
     }
   },

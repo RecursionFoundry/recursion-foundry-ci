@@ -303,6 +303,14 @@ def test_opencode_ci_template_renders_to_valid_json() -> None:
         "provider id 'openai-compatible' breaks model discovery — use a "
         "non-reserved id (e.g. 'litellm')"
     )
+    # Models must be declared explicitly: runtime discovery from {baseURL}/models
+    # is unreliable in clean environments (observed live on runs 46293130568 /
+    # 46293416409, where identical configs resolved fine locally but produced an
+    # empty model registry on the runner, failing with "Model unavailable").
+    for pid, spec in parsed["providers"].items():
+        models = spec.get("models") or {}
+        assert models, f"provider {pid!r} must declare its models explicitly in the CI template"
+        assert "glm-5.3-flash" in models, "expected glm-5.3-flash in the template's model list"
 
 
 @pytest.mark.parametrize("filename", sorted(EXPECTED_PROMPTS.keys()))
