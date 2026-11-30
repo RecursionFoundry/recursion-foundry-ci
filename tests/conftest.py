@@ -277,6 +277,11 @@ class FakeIssueTrackerClient:
 
     issues: dict[str, TrackerIssue] = field(default_factory=dict)
     comments: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    # Optional state-name -> state-*type* mapping, used by `set_workflow_state`
+    # when no explicit `state_type` kwarg is passed. Lets tests model a real
+    # Linear workspace (setting a state moves its type) and catch
+    # misconfigurations like `state_ready` naming a non-intake-type state.
+    state_types: dict[str, str] = field(default_factory=dict)
 
     # Error injection maps: method_name -> exception, and issue_id -> exception
     errors: dict[str, Exception] = field(default_factory=dict)
@@ -360,11 +365,13 @@ class FakeIssueTrackerClient:
         self._get_issue_or_404(issue_id)
         self.state_transitions.append((issue_id, state_name))
         updates: dict[str, Any] = {"state_name": state_name}
-        if state_type is not None:
-            # Mirror `UrllibLinearClient`: an issue in an actionable state type
-            # is open; completed/canceled types are not.
-            updates["state_type"] = state_type
-            updates["is_open"] = state_type in ("backlog", "unstarted", "started")
+        resolved_type = state_type if state_type is not None else self.state_types.get(state_name)
+        if resolved_type is not None:
+            # Mirror `UrllibLinearClient`: setting a state moves its type (an
+            # issue in an actionable state type is open; completed/canceled
+            # types are not).
+            updates["state_type"] = resolved_type
+            updates["is_open"] = resolved_type in ("backlog", "unstarted", "started")
         self.issues[issue_id] = replace(self.issues[issue_id], **updates)
 
 

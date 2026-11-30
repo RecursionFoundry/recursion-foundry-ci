@@ -1030,6 +1030,41 @@ def run_orphan_sweep(
                 try:
                     if state_reset_needed:
                         tracker.set_workflow_state(issue_id, config.linear.state_ready)
+                        # Runtime verification (adversarial-review N1): the
+                        # state named by `state_ready` must actually map to a
+                        # dispatchable *type*, or a copy-paste
+                        # misconfiguration (e.g. naming the in-progress state)
+                        # would silently reintroduce the H1 strand — reset
+                        # "succeeds", poller still filters the issue out, and
+                        # the sweep removes its own visibility (ai_pr).
+                        rechecked = tracker.get_issue(issue_id)
+                        if rechecked.state_type not in allowed_state_types:
+                            error = _orphan_escalate(
+                                tracker,
+                                config,
+                                issue_id=issue_id,
+                                branch=branch,
+                                reason=(
+                                    "`[linear].state_ready` is configured but names a "
+                                    "state whose *type* is outside "
+                                    "`intake_allowed_state_types`, so the reset did not "
+                                    "make the issue dispatchable. Fix the configuration."
+                                ),
+                                needs_human_marker_count=needs_human_count,
+                                dry_run=False,
+                            )
+                            candidates.append(
+                                OrphanCandidate(
+                                    issue_id=issue_id,
+                                    branch=branch,
+                                    requeue_marker_count=requeue_count,
+                                    action=(
+                                        "error" if error else "escalate_state_reset_ineffective"
+                                    ),
+                                    error=error,
+                                )
+                            )
+                            continue
                     # Add-first ordering (adversarial-review M1): the
                     # intermediate `ready + ai_pr` state is poller-BLOCKED
                     # (ai_pr is in the poller's blocking set) but still

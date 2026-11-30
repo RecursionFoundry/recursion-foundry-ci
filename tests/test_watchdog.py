@@ -451,6 +451,9 @@ def test_orphan_sweep_requeues_stranded_claim_once(
     config = _linear_config(sample_config)
     tracker = FakeIssueTrackerClient()
     tracker.issues["REC-42"] = make_tracker_issue("REC-42", labels=("ai-pr",))
+    # Model a real Linear workspace: setting "Backlog" moves the issue to a
+    # backlog-type (dispatchable) state (adversarial-review N4 fidelity).
+    tracker.state_types = {"Backlog": "backlog"}
     fake_client.graphql_responses = [_orphan_response(0, 0)]
 
     report = run_orphan_sweep(fake_client, tracker, "org/repo", config, dry_run=False, now=NOW)
@@ -462,7 +465,9 @@ def test_orphan_sweep_requeues_stranded_claim_once(
     # Adversarial-review H1: the claim lives in a *started* state (W1's claim
     # mirror) that the poller will never dispatch — re-qualification MUST
     # restore a dispatchable state, or the issue strands permanently,
-    # poller-invisible and sweep-blind.
+    # poller-invisible and sweep-blind. Assert the real invariant: the issue
+    # is dispatchable again after the sweep.
+    assert tracker.issues["REC-42"].state_type == "backlog"
     assert tracker.state_transitions == [("REC-42", "Backlog")]
     # Adversarial-review M1/M2 ordering (fake records one list per mutation
     # type, so ordering is asserted by the count of each): ready label added,
@@ -607,6 +612,34 @@ def test_orphan_sweep_escalates_when_no_dispatchable_state_is_configured(
     assert tracker.state_transitions == [("REC-42", "Needs Human")]
 
 
+def test_orphan_sweep_escalates_when_state_reset_is_ineffective(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    """Adversarial-review N1: `state_ready` naming a state whose *type* is
+    still non-intake (a plausible copy-paste of the in-progress state) must
+    not silently reintroduce the H1 strand — the sweep verifies the reset at
+    runtime and escalates, never removing `ai_pr`."""
+    config = _linear_config(sample_config)
+    tracker = FakeIssueTrackerClient()
+    tracker.issues["REC-42"] = make_tracker_issue("REC-42", labels=("ai-pr",))
+    # Misconfiguration: "Backlog" actually maps to a started-type state.
+    tracker.state_types = {"Backlog": "started"}
+    fake_client.graphql_responses = [_orphan_response(0, 0)]
+
+    report = run_orphan_sweep(fake_client, tracker, "org/repo", config, dry_run=False, now=NOW)
+
+    assert report.candidates[0].action == "escalate_state_reset_ineffective"
+    assert tracker.state_transitions == [
+        ("REC-42", "Backlog"),
+        ("REC-42", "Needs Human"),
+    ]
+    # The claim marker stays (sweep keeps visibility) and the intake label is
+    # never applied to an issue the poller would filter out anyway.
+    assert tracker.added_labels == [("REC-42", ["needs-human"])]
+    assert tracker.removed_labels == []
+    assert tracker.posted_comments[0][1].startswith(MARKER_MIRROR_NEEDS_HUMAN)
+
+
 def test_orphan_sweep_continues_after_mid_sweep_mutation_failure(
     fake_client: FakeGitHubClient, sample_config: Config
 ) -> None:
@@ -618,6 +651,7 @@ def test_orphan_sweep_continues_after_mid_sweep_mutation_failure(
     tracker.issues["REC-43"] = make_tracker_issue("REC-43", labels=("ai-pr",))
     # REC-42's tracker mutations fail (issue-keyed); REC-43 requeues fine.
     tracker.issue_errors["REC-42"] = LinearAPIError("Linear 429 rate limited")
+    tracker.state_types = {"Backlog": "backlog"}
     fake_client.graphql_responses = [_orphan_response(0, 0)] * 2
 
     report = run_orphan_sweep(fake_client, tracker, "org/repo", config, dry_run=False, now=NOW)

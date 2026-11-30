@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
 import json
 import os
 import secrets
@@ -1112,8 +1111,20 @@ def run_cli(
                 # mutations are marker-gated/idempotent, and the next healthy
                 # tick reports them.
                 if scan_tracker is not None:
-                    with contextlib.suppress(Exception):
-                        run_orphan_sweep(gh, scan_tracker, repo, config, dry_run=args.dry_run)
+                    try:
+                        sweep = run_orphan_sweep(
+                            gh, scan_tracker, repo, config, dry_run=args.dry_run
+                        )
+                        err.write(
+                            "WARNING: the orphan sweep ran during a failed watchdog scan "
+                            f"(actions this tick: {sum(1 for c in sweep.candidates if c.action in ('requeue', 'escalate', 'escalate_no_dispatchable_state', 'escalate_state_reset_ineffective'))}; "
+                            "full report discarded — the next healthy tick reports it)\n"
+                        )
+                    except Exception:
+                        err.write(
+                            "WARNING: the orphan sweep could not run during the failed "
+                            "watchdog scan; it will retry on the next tick\n"
+                        )
                 raise
             if scan_tracker is not None:
                 try:
