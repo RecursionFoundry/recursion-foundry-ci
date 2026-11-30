@@ -82,9 +82,9 @@ def test_cli_validate_config_and_github_output(tmp_path: Path) -> None:
     assert data["config"]["repo"]["default_branch"] == "main"
     gh_content = gh_out.read_text(encoding="utf-8")
     assert "valid=true" in gh_content
-    # Default (omitted [tracker]) emits the github backend additively.
-    assert "tracker_backend=github" in gh_content
-    assert "linear_team_key=" in gh_content
+    # Dogfood config (REC-53) ships the Linear intake backend explicitly.
+    assert "tracker_backend=linear" in gh_content
+    assert "linear_team_key=REC" in gh_content
 
 
 def test_cli_validate_config_emits_tracker_backend_and_linear_team_key(tmp_path: Path) -> None:
@@ -114,6 +114,9 @@ def test_cli_preflight_scan_checks_reviews_recovery_watchdog_prompt_and_hitl(
     fake_client: FakeGitHubClient,
     tmp_path: Path,
 ) -> None:
+    # Numeric GitHub-issue CLI behavior is pinned against the github-backend
+    # control config (the live dogfood config now ships Linear intake).
+    github_cfg = str(_write_github_cfg(tmp_path))
     # Setup fake repository state
     fake_client.issues[7] = {"number": 7, "state": "open", "labels": [{"name": "Ready for work"}]}
     fake_client.prs[7] = {
@@ -152,7 +155,7 @@ def test_cli_preflight_scan_checks_reviews_recovery_watchdog_prompt_and_hitl(
 
     # preflight-issue
     code, out, err = _invoke(
-        ["--config", DOGFOOD_CFG, "preflight-issue", "--repo", "org/repo", "--issue", "7"],
+        ["--config", github_cfg, "preflight-issue", "--repo", "org/repo", "--issue", "7"],
         client=fake_client,
     )
     assert code == 0, err
@@ -162,7 +165,7 @@ def test_cli_preflight_scan_checks_reviews_recovery_watchdog_prompt_and_hitl(
     code, out, err = _invoke(
         [
             "--config",
-            DOGFOOD_CFG,
+            github_cfg,
             "preflight-pr",
             "--repo",
             "org/repo",
@@ -177,7 +180,7 @@ def test_cli_preflight_scan_checks_reviews_recovery_watchdog_prompt_and_hitl(
 
     # scan-protected-paths (clean -> 0, violation -> 2)
     code, out, err = _invoke(
-        ["--config", DOGFOOD_CFG, "scan-protected-paths", "--repo", "org/repo", "--pr", "7"],
+        ["--config", github_cfg, "scan-protected-paths", "--repo", "org/repo", "--pr", "7"],
         client=fake_client,
     )
     assert code == 0, err
@@ -185,7 +188,7 @@ def test_cli_preflight_scan_checks_reviews_recovery_watchdog_prompt_and_hitl(
 
     fake_client.pr_files[7] = [{"filename": ".github/workflows/ci.yml"}]
     code, out, _ = _invoke(
-        ["--config", DOGFOOD_CFG, "scan-protected-paths", "--repo", "org/repo", "--pr", "7"],
+        ["--config", github_cfg, "scan-protected-paths", "--repo", "org/repo", "--pr", "7"],
         client=fake_client,
     )
     assert code == 2
@@ -193,7 +196,7 @@ def test_cli_preflight_scan_checks_reviews_recovery_watchdog_prompt_and_hitl(
 
     # evaluate-checks
     code, out, err = _invoke(
-        ["--config", DOGFOOD_CFG, "evaluate-checks", "--repo", "org/repo", "--ref", "sha-7"],
+        ["--config", github_cfg, "evaluate-checks", "--repo", "org/repo", "--ref", "sha-7"],
         client=fake_client,
     )
     assert code == 0, err
@@ -203,7 +206,7 @@ def test_cli_preflight_scan_checks_reviews_recovery_watchdog_prompt_and_hitl(
     code, out, err = _invoke(
         [
             "--config",
-            DOGFOOD_CFG,
+            github_cfg,
             "review-state",
             "--repo",
             "org/repo",
@@ -223,7 +226,7 @@ def test_cli_preflight_scan_checks_reviews_recovery_watchdog_prompt_and_hitl(
 
     # decide-pr-body
     code, out, err = _invoke(
-        ["--config", DOGFOOD_CFG, "decide-pr-body", "--repo", "org/repo", "--issue", "7"],
+        ["--config", github_cfg, "decide-pr-body", "--repo", "org/repo", "--issue", "7"],
         client=fake_client,
     )
     assert code == 0, err
@@ -233,7 +236,7 @@ def test_cli_preflight_scan_checks_reviews_recovery_watchdog_prompt_and_hitl(
     code, out, err = _invoke(
         [
             "--config",
-            DOGFOOD_CFG,
+            github_cfg,
             "decide-no-verdict",
             "--repo",
             "org/repo",
@@ -251,7 +254,7 @@ def test_cli_preflight_scan_checks_reviews_recovery_watchdog_prompt_and_hitl(
     code, out, err = _invoke(
         [
             "--config",
-            DOGFOOD_CFG,
+            github_cfg,
             "decide-noop-round",
             "--repo",
             "org/repo",
@@ -269,7 +272,7 @@ def test_cli_preflight_scan_checks_reviews_recovery_watchdog_prompt_and_hitl(
 
     # watchdog-scan (dry-run)
     code, out, err = _invoke(
-        ["--config", DOGFOOD_CFG, "watchdog-scan", "--repo", "org/repo", "--dry-run"],
+        ["--config", github_cfg, "watchdog-scan", "--repo", "org/repo", "--dry-run"],
         client=fake_client,
     )
     assert code == 0, err
@@ -296,7 +299,7 @@ def test_cli_preflight_scan_checks_reviews_recovery_watchdog_prompt_and_hitl(
 
     # hitl-notify (noop)
     code, out, err = _invoke(
-        ["--config", DOGFOOD_CFG, "hitl-notify", "--backend", "noop", "Hello operator"]
+        ["--config", github_cfg, "hitl-notify", "--backend", "noop", "Hello operator"]
     )
     assert code == 0, err
     assert json.loads(out)["delivered"] is True
@@ -392,6 +395,7 @@ def test_cli_hitl_backend_env_override_empty_fallback_and_flag_precedence(
 
 def test_watchdog_scan_does_not_double_post_with_github_comment_backend(
     fake_client: FakeGitHubClient,
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The watchdog's flag comment and the github_comment HITL notification land
@@ -415,7 +419,7 @@ def test_watchdog_scan_does_not_double_post_with_github_comment_backend(
     monkeypatch.setattr(cli_mod, "create_hitl_backend", spy)
 
     code, out, err = _invoke(
-        ["--config", DOGFOOD_CFG, "watchdog-scan", "--repo", "org/repo"],
+        ["--config", str(_write_github_cfg(tmp_path)), "watchdog-scan", "--repo", "org/repo"],
         client=fake_client,
     )
     assert code == 0, err
@@ -577,6 +581,34 @@ def test_cli_w5_ci_gate_budget_and_post_run_subcommands(
     assert json.loads(out)["escalate"] is False
 
 
+def _write_github_cfg(tmp_path: Path) -> Path:
+    """GitHub-backend control config mirroring the pre-REC-53 dogfood defaults.
+
+    Tests exercising `github`/`github_comment`-specific behavior pin this
+    fixture instead of the live `.agentic-ci.toml`, which now ships Linear
+    intake (`[tracker].backend = "linear"`) and Slack HITL per REC-53.
+    """
+    cfg = tmp_path / "github.toml"
+    cfg.write_text(
+        '[repo]\ndefault_branch = "main"\nbranch_prefix = "agent/issue-"\n'
+        '[bots]\nworker_login = "storytime-opencode-worker[bot]"\n'
+        'reviewer_login = "storytime-reviewer[bot]"\n'
+        '[labels]\nready_for_work = "Ready for work"\nai_pr = "ai-pr"\n'
+        'review_requested = "ai-review-requested"\nreview_pending = "ai-review-pending"\n'
+        'approved = "ai-approved"\nneeds_human = "needs-human"\n'
+        'workflow_changes = "workflow-changes"\ncontainer_labels = ["epic", "initiative"]\n'
+        '[checks]\nrequired = ["Guardrails", "Secret Scan"]\n'
+        'green_conclusions = ["success", "neutral", "skipped"]\n'
+        "poll_interval_seconds = 15\npoll_timeout_seconds = 1800\n"
+        "[limits]\nreview_no_verdict_retries = 2\nci_fix_retries = 2\n"
+        "review_round_limit = 7\nwatchdog_grace_minutes = 180\nwatchdog_max_prs = 25\n"
+        '[security]\nprotected_paths = ["^\\\\.github/", "^\\\\.agentic-ci\\\\.toml$"]\n'
+        '[hitl]\nbackend = "github_comment"\nquestion_timeout_seconds = 5400\n',
+        encoding="utf-8",
+    )
+    return cfg
+
+
 def _write_linear_cfg(tmp_path: Path, *, team_key: str = "REC") -> Path:
     cfg = tmp_path / "linear.toml"
     cfg.write_text(
@@ -600,6 +632,7 @@ def test_cli_issue_id_validation_per_backend(
     linear_cfg = str(_write_linear_cfg(tmp_path))
 
     # GitHub backend rejects Linear/non-canonical identifiers across all --issue commands.
+    github_cfg = str(_write_github_cfg(tmp_path))
     for cmd_args in (
         ["preflight-issue", "--repo", "org/repo", "--issue", "REC-42"],
         ["preflight-issue", "--repo", "org/repo", "--issue", "007"],
@@ -610,7 +643,7 @@ def test_cli_issue_id_validation_per_backend(
         ["hitl-ask", "--backend", "noop", "--issue", "REC-42", "q?"],
         ["tracker-get-issue", "--repo", "org/repo", "--issue", "REC-42"],
     ):
-        code, _out, err = _invoke(["--config", DOGFOOD_CFG, *cmd_args], client=fake_client)
+        code, _out, err = _invoke(["--config", github_cfg, *cmd_args], client=fake_client)
         assert code == 1
         assert "numeric GitHub issue number" in err
 
@@ -1128,15 +1161,16 @@ def test_cli_tracker_subcommands_end_to_end(
         "html_url": "https://github.com/org/repo/issues/42",
         "labels": [{"name": "Ready for work"}],
     }
+    github_cfg = str(_write_github_cfg(tmp_path))
     code, out, err = _invoke(
-        ["--config", DOGFOOD_CFG, "tracker-get-issue", "--repo", "org/repo", "--issue", "42"],
+        ["--config", github_cfg, "tracker-get-issue", "--repo", "org/repo", "--issue", "42"],
         client=gh_fake,
     )
     assert code == 0, err
     assert json.loads(out)["identifier"] == "42"
 
     code, out, err = _invoke(
-        ["--config", DOGFOOD_CFG, "tracker-list-ready", "--repo", "org/repo"],
+        ["--config", github_cfg, "tracker-list-ready", "--repo", "org/repo"],
         client=gh_fake,
     )
     assert code == 0, err
@@ -1148,7 +1182,7 @@ def test_cli_tracker_subcommands_end_to_end(
     code, out, err = _invoke(
         [
             "--config",
-            DOGFOOD_CFG,
+            github_cfg,
             "tracker-label",
             "--repo",
             "org/repo",
@@ -1370,12 +1404,12 @@ def test_cli_tracker_mirror_outcome_noop_and_fail_closed(
     assert payload["ok"] is True
     assert fake_tracker.posted_comments == []
 
-    # 2. GitHub-backed dogfood config: backend no-op, no tracker touched.
+    # 2. GitHub-backend control config: backend no-op, no tracker touched.
     gh_fake = FakeGitHubClient()
     code, out, err = _invoke(
         [
             "--config",
-            DOGFOOD_CFG,
+            str(_write_github_cfg(tmp_path)),
             "tracker-mirror-outcome",
             "--issue",
             "42",
@@ -1478,7 +1512,14 @@ def test_cli_watchdog_scan_linear_backend_runs_orphan_sweep(
 
     # GitHub backend keeps the legacy report shape (orphan_sweep=None, no sweep).
     code, out, err = _invoke(
-        ["--config", DOGFOOD_CFG, "watchdog-scan", "--repo", "org/repo", "--dry-run"],
+        [
+            "--config",
+            str(_write_github_cfg(tmp_path)),
+            "watchdog-scan",
+            "--repo",
+            "org/repo",
+            "--dry-run",
+        ],
         client=fake_client,
     )
     assert code == 0, err
