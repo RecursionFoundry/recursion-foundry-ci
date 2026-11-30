@@ -5,6 +5,24 @@ default_branch = "main"
 branch_prefix = "agent/issue-"
 allow_fork_prs = false
 
+[tracker]
+# Linear intake (REC-53): Milestone 1-3 autonomous issues are driven from the
+# Linear project (team REC); the scheduled poller (linear-intake-poll.yml)
+# dispatches W1 for issues carrying the ready-for-work label.
+backend = "linear"
+
+[linear]
+team_key = "REC"
+# Stable worker identity for comment-authorship checks: the personal API key
+# backing LINEAR_API_KEY resolves to this user UUID (verified via
+# `viewer.id`), so agent-posted comments authored through the key are
+# recognized as the worker's.
+worker_author_name = "200f3410-c7ff-4770-ae5f-113518fbc059"
+state_in_progress = "In Progress"
+state_in_review = "In Review"
+state_needs_human = ""
+state_ready = "Todo"
+
 [bots]
 worker_login = "storytime-opencode-worker[bot]"
 reviewer_login = "storytime-reviewer[bot]"
@@ -48,5 +66,9 @@ model = ""
 timeout_minutes = 120
 
 [hitl]
-backend = "github_comment"
+# Slack HITL (REC-53): questions are asked in #foundry-hitl on the Recursion
+# Foundry workspace (recursionfoundry.slack.com); replies are accepted only
+# from the workspace owner's member ID.
+backend = "slack"
+slack_allowed_user_ids = ["U0CN4NYL2H4"]
 question_timeout_seconds = 5400
