@@ -67,7 +67,9 @@ question_timeout_seconds = 5400
 # team_key = "REC"                   # Linear team key, e.g. "REC"
 # worker_author_name = "…"           # Stable worker identity: app/bot name, immutable
 #                                    # email, or user UUID — never a mutable display name.
-# Optional outcome-mirroring state names (empty string = no-op):
+# Optional outcome-mirroring state names (empty string = no-op). Needs-human
+# escalations (W2/W3/W5, W6 watchdog) mirror `state_needs_human`, and the W4
+# `ai-approved` outcome mirrors `state_in_review`:
 # state_in_progress = "In Progress"
 # state_in_review = "In Review"
 # state_needs_human = "Needs Human"

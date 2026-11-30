@@ -66,6 +66,10 @@ jobs:
         if: steps.cfg.outputs.is_bot_reviewer == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Needed when the tracker backend is 'linear': preflight-pr verifies
+          # the linked Linear issue (workflow-changes / needs-human guards)
+          # through the tracker client and fails closed without credentials.
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
@@ -201,6 +205,12 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           REVIEW_COMMIT_ID: ${{ github.event.review.commit_id }}
+          # REC-41 outcome mirroring: the ai-approved success path mirrors to
+          # the linked tracker issue (needs-human paths are handled by the
+          # other workflows; W4's blocked path dismisses and exits 0).
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          LINKED_ISSUE_ID: ${{ steps.preflight.outputs.linked_issue_id }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
         run: |
           set -euo pipefail
           # Re-verify at apply time: the freshness/CI snapshot was taken earlier in
@@ -225,6 +235,10 @@ jobs:
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_pending }}" --method DELETE 2>/dev/null || true
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_approved }}"
           gh pr comment "$PR_NUMBER" --body "Automated reviewer approved and required checks are green. Ready for human review and merge."
+          rf-ci --config _control_plane/.agentic-ci.toml tracker-mirror-outcome \
+            --issue "$LINKED_ISSUE_ID" --outcome approved \
+            --pr "$PR_NUMBER" --pr-url "$PR_URL" \
+            --reason "Automated reviewer approved and required checks are green" >/dev/null || true
 
       - name: Reject approval when CI is not green
         if: >-

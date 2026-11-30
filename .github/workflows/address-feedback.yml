@@ -96,6 +96,10 @@ jobs:
         id: preflight
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Needed when the tracker backend is 'linear': preflight-pr verifies
+          # the linked Linear issue (workflow-changes / needs-human guards)
+          # through the tracker client and fails closed without credentials.
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
@@ -121,6 +125,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           REASON: ${{ steps.preflight.outputs.reason }}
+          # REC-41 outcome mirroring: needs-human escalations are mirrored to
+          # the linked tracker issue. The CLI no-ops on an empty linked issue
+          # or a non-Linear backend, so the call is unconditional here.
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          LINKED_ISSUE_ID: ${{ steps.preflight.outputs.linked_issue_id }}
           RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
           SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
@@ -133,6 +142,9 @@ jobs:
           gh pr comment "$PR_NUMBER" \
             --body "W3 blocked (${REASON}): this PR or its linked issue requires protected-path / workflow changes and must be completed manually. Marked \`needs-human\`."
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_needs_human }}"
+          rf-ci --config _control_plane/.agentic-ci.toml tracker-mirror-outcome \
+            --issue "$LINKED_ISSUE_ID" --outcome needs-human \
+            --pr "$PR_NUMBER" --pr-url "$PR_URL" --reason "W3 blocked (${REASON})" >/dev/null || true
           rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
             "W3 blocked on PR #${PR_NUMBER} (${REASON}). Human implementation required." \
             --repo "$GH_REPO" --issue "$PR_NUMBER" || true
@@ -160,6 +172,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           ROUNDS: ${{ steps.review-state.outputs.bot_changes_requested_rounds }}
+          # REC-41 outcome mirroring (see the workflow-changes escalation).
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          LINKED_ISSUE_ID: ${{ steps.preflight.outputs.linked_issue_id }}
           RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
           SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
@@ -172,6 +187,10 @@ jobs:
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_needs_human }}"
           gh pr comment "$PR_NUMBER" \
             --body "The automated review loop reached its round limit (${ROUNDS} bot changes-requested rounds). Human review required."
+          rf-ci --config _control_plane/.agentic-ci.toml tracker-mirror-outcome \
+            --issue "$LINKED_ISSUE_ID" --outcome needs-human \
+            --pr "$PR_NUMBER" --pr-url "$PR_URL" \
+            --reason "The automated review loop reached its round limit (${ROUNDS} bot changes-requested rounds)" >/dev/null || true
           rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
             "PR #${PR_NUMBER} escalated after ${ROUNDS} bot review rounds. Human review required." \
             --repo "$GH_REPO" --issue "$PR_NUMBER" || true
@@ -294,6 +313,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          # REC-41 outcome mirroring (see the workflow-changes escalation).
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          LINKED_ISSUE_ID: ${{ steps.preflight.outputs.linked_issue_id }}
           RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
           SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
@@ -320,6 +342,10 @@ jobs:
           EOF
             gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_needs_human }}"
             gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_pending }}" --method DELETE 2>/dev/null || true
+            rf-ci --config _control_plane/.agentic-ci.toml tracker-mirror-outcome \
+              --issue "$LINKED_ISSUE_ID" --outcome needs-human \
+              --pr "$PR_NUMBER" --pr-url "$PR_URL" \
+              --reason "Protected-path changes detected during W3" >/dev/null || true
             rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
               "W3 blocked on PR #${PR_NUMBER}: protected-path diff detected. Human attention required." \
               --repo "$GH_REPO" --issue "$PR_NUMBER" || true
@@ -385,6 +411,9 @@ jobs:
           CHECK_DETAILS: ${{ steps.noop.outputs.check_details }}
           MARKER: ${{ steps.noop.outputs.marker }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          # REC-41 outcome mirroring (see the workflow-changes escalation).
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          LINKED_ISSUE_ID: ${{ steps.preflight.outputs.linked_issue_id }}
           RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
           SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
@@ -402,6 +431,10 @@ jobs:
 
           Run: ${RUN_URL}"
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_needs_human }}"
+          rf-ci --config _control_plane/.agentic-ci.toml tracker-mirror-outcome \
+            --issue "$LINKED_ISSUE_ID" --outcome needs-human \
+            --pr "$PR_NUMBER" --pr-url "$PR_URL" \
+            --reason "Bot review round stalled: required checks are not green at head" >/dev/null || true
           rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
             "PR #${PR_NUMBER}: no-op bot review round stalled because required checks are not green. Human attention required." \
             --repo "$GH_REPO" --issue "$PR_NUMBER" || true
@@ -418,6 +451,9 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           BRANCH: ${{ github.event.pull_request.head.ref }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          # REC-41 outcome mirroring (see the workflow-changes escalation).
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          LINKED_ISSUE_ID: ${{ steps.preflight.outputs.linked_issue_id }}
           RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
           SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
@@ -430,6 +466,10 @@ jobs:
           gh pr comment "$PR_NUMBER" \
             --body "W3 worker failed while addressing feedback on branch \`${BRANCH}\` (run: ${RUN_URL}). Marked \`needs-human\`."
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_needs_human }}"
+          rf-ci --config _control_plane/.agentic-ci.toml tracker-mirror-outcome \
+            --issue "$LINKED_ISSUE_ID" --outcome needs-human \
+            --pr "$PR_NUMBER" --pr-url "$PR_URL" \
+            --reason "W3 worker failed while addressing feedback" >/dev/null || true
           rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
             "W3 worker failed on PR #${PR_NUMBER}. Human triage required." \
             --repo "$GH_REPO" --issue "$PR_NUMBER" || true

@@ -23,6 +23,22 @@ MARKER_NOOP_ROUND_RECOVERY = "<!-- ai-noop-round-recovery -->"
 MARKER_NOOP_ROUND_STALLED = "<!-- ai-noop-round-stalled -->"
 MARKER_WATCHDOG_FLAGGED = "<!-- ai-watchdog-flagged -->"
 
+# Linear-side outcome-mirror markers (REC-41). Deliberately DISTINCT from the
+# GitHub-side escalation markers above: the GitHub marker lives on the PR and
+# is author-filtered to `github-actions[bot]`, while mirror markers live on the
+# linked tracker issue — mirroring the GitHub markers blindly would both leak
+# GitHub semantics into the tracker and let marker counts from unrelated
+# escalations silence a fresh mirror. Counted WITHOUT author filtering on the
+# tracker (see mirroring.py): posting requires tracker write access, which is
+# already a stronger trust boundary than the marker itself.
+MARKER_MIRROR_NEEDS_HUMAN = "<!-- rf-ci-mirror-needs-human -->"
+MARKER_MIRROR_APPROVED = "<!-- rf-ci-mirror-approved -->"
+# Orphan-sweep (W6) markers on the linked tracker issue: the re-queue marker
+# gates the one-shot auto re-qualification (a second detection escalates to
+# needs-human instead of looping), and the escalation reuses the needs-human
+# mirror marker so re-runs stay idempotent.
+MARKER_MIRROR_REQUEUED = "<!-- rf-ci-mirror-requeued -->"
+
 
 def _comment_author(comment: dict[str, Any]) -> str:
     user = comment.get("user")

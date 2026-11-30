@@ -2,19 +2,26 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
 
-from recursion_foundry_ci.config import Config
+from recursion_foundry_ci.config import Config, LinearConfig, TrackerConfig
 from recursion_foundry_ci.github import GitHubAPIError
-from recursion_foundry_ci.markers import MARKER_WATCHDOG_FLAGGED
+from recursion_foundry_ci.linear import LinearAPIError
+from recursion_foundry_ci.markers import (
+    MARKER_MIRROR_NEEDS_HUMAN,
+    MARKER_MIRROR_REQUEUED,
+    MARKER_WATCHDOG_FLAGGED,
+)
 from recursion_foundry_ci.watchdog import (
     WatchdogAllFetchesFailedError,
     evaluate_watchdog_candidate,
+    run_orphan_sweep,
     run_watchdog_scan,
 )
-from tests.conftest import FakeGitHubClient
+from tests.conftest import FakeGitHubClient, FakeIssueTrackerClient, make_tracker_issue
 
 NOW = datetime(2026, 10, 10, 12, 0, 0, tzinfo=UTC)
 OLD_TS = "2026-10-10T06:00:00Z"  # 6h ago (> 180 min grace window)
@@ -248,3 +255,279 @@ def test_watchdog_scan_fails_loudly_on_mutation_errors(
 
     with pytest.raises(WatchdogAllFetchesFailedError, match="mutation"):
         run_watchdog_scan(fake_client, "org/repo", sample_config, dry_run=False, now=NOW)
+
+
+# ---------------------------------------------------------------------------
+# REC-41: Linear mirror of the needs-human outcome + orphan sweep
+# ---------------------------------------------------------------------------
+
+
+def _linear_config(sample_config: Config) -> Config:
+    return replace(
+        sample_config,
+        tracker=TrackerConfig(backend="linear"),
+        linear=LinearConfig(
+            team_key="REC",
+            worker_author_name="rf-ci-worker",
+            state_needs_human="Needs Human",
+        ),
+    )
+
+
+def _stuck_pr_linear(pr_number: int, ident: str = "REC-42") -> dict[str, object]:
+    return {
+        "number": pr_number,
+        "state": "OPEN",
+        "head": {"ref": f"agent/issue-{ident}", "sha": f"sha-{pr_number}"},
+        "labels": [{"name": "ai-pr"}],
+    }
+
+
+def _seed_stuck(fake_client: FakeGitHubClient, pr_number: int, ident: str) -> None:
+    fake_client.prs[pr_number] = _stuck_pr_linear(pr_number, ident)
+    fake_client.reviews[pr_number] = _cr_reviews(OLD_TS)
+    fake_client.workflow_runs_by_sha[f"sha-{pr_number}"] = []
+    fake_client.workflow_runs_by_branch[f"agent/issue-{ident}"] = []
+    fake_client.check_runs[f"sha-{pr_number}"] = []
+    fake_client.issue_events[pr_number] = []
+    fake_client.comments[pr_number] = []
+
+
+def test_watchdog_linear_sync_mirrors_stuck_pr_to_tracker_issue(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    config = _linear_config(sample_config)
+    tracker = FakeIssueTrackerClient()
+    tracker.issues["REC-42"] = make_tracker_issue("REC-42", labels=("ai-pr",))
+    _seed_stuck(fake_client, 10, "REC-42")
+
+    report = run_watchdog_scan(
+        fake_client,
+        "org/repo",
+        config,
+        dry_run=False,
+        now=NOW,
+        tracker_client=tracker,
+    )
+
+    cand = next(c for c in report.candidates if c.pr_number == 10)
+    assert cand.linked_issue_id == "REC-42"
+    assert cand.linear_mirror_error is None
+    # GitHub-side escalation happened as before...
+    assert fake_client.added_labels == [("org/repo", 10, ["needs-human"])]
+    # ...and the outcome was mirrored add-only to the tracker issue.
+    assert tracker.added_labels == [("REC-42", ["needs-human"])]
+    assert tracker.state_transitions == [("REC-42", "Needs Human")]
+    assert len(tracker.posted_comments) == 1
+    assert tracker.posted_comments[0][1].startswith(MARKER_MIRROR_NEEDS_HUMAN)
+    assert "PR [#10](https://github.com/org/repo/pull/10)" in tracker.posted_comments[0][1]
+
+
+def test_watchdog_linear_sync_rerun_does_not_duplicate_tracker_comment(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    config = _linear_config(sample_config)
+    tracker = FakeIssueTrackerClient()
+    tracker.issues["REC-42"] = make_tracker_issue("REC-42", labels=("ai-pr",))
+    _seed_stuck(fake_client, 10, "REC-42")
+
+    for _ in range(2):
+        run_watchdog_scan(
+            fake_client, "org/repo", config, dry_run=False, now=NOW, tracker_client=tracker
+        )
+    # The mirror comment is marker-gated; the label re-assertion is idempotent.
+    assert len(tracker.posted_comments) == 1
+    assert tracker.added_labels == [("REC-42", ["needs-human"])] * 2
+
+
+def test_watchdog_linear_sync_dry_run_performs_zero_tracker_mutations(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    config = _linear_config(sample_config)
+    tracker = FakeIssueTrackerClient()
+    tracker.issues["REC-42"] = make_tracker_issue("REC-42", labels=("ai-pr",))
+    _seed_stuck(fake_client, 10, "REC-42")
+
+    report = run_watchdog_scan(
+        fake_client, "org/repo", config, dry_run=True, now=NOW, tracker_client=tracker
+    )
+    cand = next(c for c in report.candidates if c.pr_number == 10)
+    assert cand.stuck is True
+    assert cand.linked_issue_id == "REC-42"
+    assert tracker.posted_comments == []
+    assert tracker.added_labels == []
+    assert tracker.state_transitions == []
+    assert fake_client.added_labels == []
+
+
+def test_watchdog_linear_sync_failure_is_fail_loud(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    config = _linear_config(sample_config)
+    tracker = FakeIssueTrackerClient()
+    tracker.issues["REC-42"] = make_tracker_issue("REC-42", labels=("ai-pr",))
+    _seed_stuck(fake_client, 10, "REC-42")
+    tracker.errors["add_labels"] = LinearAPIError("Linear rate limited", errors=[])
+
+    with pytest.raises(WatchdogAllFetchesFailedError, match="mutation"):
+        run_watchdog_scan(
+            fake_client, "org/repo", config, dry_run=False, now=NOW, tracker_client=tracker
+        )
+
+
+def test_watchdog_linear_sync_skipped_without_linked_issue(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    """A stuck PR whose branch does not match <prefix><TEAM-N> (e.g. a manual
+    PR carrying ai-pr) has no mirror target — the scan escalates on GitHub
+    and skips the tracker mirror without erroring."""
+    config = _linear_config(sample_config)
+    tracker = FakeIssueTrackerClient()
+    pr = dict(_stuck_pr_linear(11))
+    pr["head"] = {"ref": "maintainer/manual-fix", "sha": "sha-11"}  # type: ignore[assignment]
+    fake_client.prs[11] = pr  # type: ignore[arg-type]
+    fake_client.reviews[11] = _cr_reviews(OLD_TS)
+    fake_client.workflow_runs_by_sha["sha-11"] = []
+    fake_client.workflow_runs_by_branch["maintainer/manual-fix"] = []
+    fake_client.check_runs["sha-11"] = []
+    fake_client.issue_events[11] = []
+    fake_client.comments[11] = []
+
+    report = run_watchdog_scan(
+        fake_client, "org/repo", config, dry_run=False, now=NOW, tracker_client=tracker
+    )
+    cand = next(c for c in report.candidates if c.pr_number == 11)
+    assert cand.stuck is True
+    assert cand.linked_issue_id is None
+    assert cand.linear_mirror_error is None
+    assert tracker.added_labels == []
+
+
+def _orphan_response(open_count: int, merged_count: int) -> dict[str, object]:
+    return {
+        "data": {
+            "repository": {
+                "openPrs": {"totalCount": open_count},
+                "mergedPrs": {"totalCount": merged_count},
+            }
+        }
+    }
+
+
+def test_orphan_sweep_requeues_stranded_claim_once(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    config = _linear_config(sample_config)
+    tracker = FakeIssueTrackerClient()
+    tracker.issues["REC-42"] = make_tracker_issue("REC-42", labels=("ai-pr",))
+    fake_client.graphql_responses = [_orphan_response(0, 0)]
+
+    report = run_orphan_sweep(fake_client, tracker, "org/repo", config, dry_run=False, now=NOW)
+
+    assert report.skipped_reason == ""
+    cand = report.candidates[0]
+    assert cand.action == "requeue"
+    # Remove the claim marker FIRST, then re-apply the intake label.
+    assert tracker.removed_labels == [("REC-42", "ai-pr")]
+    assert tracker.added_labels == [("REC-42", ["Ready for work"])]
+    assert len(tracker.posted_comments) == 1
+    assert tracker.posted_comments[0][1].startswith(MARKER_MIRROR_REQUEUED)
+
+
+def test_orphan_sweep_second_detection_escalates_not_loops(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    config = _linear_config(sample_config)
+    tracker = FakeIssueTrackerClient()
+    tracker.issues["REC-42"] = make_tracker_issue("REC-42", labels=("ai-pr",))
+    tracker.comments["REC-42"] = [
+        {
+            "id": 1,
+            "body": f"{MARKER_MIRROR_REQUEUED}\nprevious requeue",
+            "user": {"login": "rf-ci-worker"},
+        }
+    ]
+    fake_client.graphql_responses = [_orphan_response(0, 0)]
+
+    report = run_orphan_sweep(fake_client, tracker, "org/repo", config, dry_run=False, now=NOW)
+
+    assert report.candidates[0].action == "escalate"
+    assert report.candidates[0].requeue_marker_count == 1
+    # The intake label is NEVER re-applied on a repeat detection.
+    assert tracker.added_labels == [("REC-42", ["needs-human"])]
+    assert tracker.state_transitions == [("REC-42", "Needs Human")]
+    assert tracker.posted_comments[0][1].startswith(MARKER_MIRROR_NEEDS_HUMAN)
+
+
+def test_orphan_sweep_skips_open_and_merged_prs(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    config = _linear_config(sample_config)
+    tracker = FakeIssueTrackerClient()
+    tracker.issues["REC-42"] = make_tracker_issue("REC-42", labels=("ai-pr",))
+    tracker.issues["REC-43"] = make_tracker_issue("REC-43", labels=("ai-pr",))
+    fake_client.graphql_responses = [
+        _orphan_response(1, 0),  # REC-42: healthy open PR
+        _orphan_response(0, 1),  # REC-43: merged PR
+    ]
+
+    report = run_orphan_sweep(fake_client, tracker, "org/repo", config, dry_run=False, now=NOW)
+
+    assert [c.action for c in report.candidates] == ["skip_open_pr", "skip_merged_pr"]
+    assert tracker.added_labels == []
+    assert tracker.removed_labels == []
+
+
+def test_orphan_sweep_skipped_on_recent_w1_activity(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    config = _linear_config(sample_config)
+    tracker = FakeIssueTrackerClient()
+    tracker.issues["REC-42"] = make_tracker_issue("REC-42", labels=("ai-pr",))
+    # An in-flight W1 run on the default branch pauses the sweep conservatively:
+    # its PR may not exist yet for this very issue.
+    fake_client.workflow_runs_by_branch[config.repo.default_branch] = [
+        {
+            "path": ".github/workflows/issue-to-pr.yml",
+            "status": "in_progress",
+            "conclusion": None,
+            "created_at": OLD_TS,
+        }
+    ]
+
+    report = run_orphan_sweep(fake_client, tracker, "org/repo", config, dry_run=False, now=NOW)
+
+    assert report.skipped_reason == "recent_w1_activity"
+    assert report.candidates == ()
+    assert tracker.added_labels == []
+
+
+def test_orphan_sweep_dry_run_reports_without_mutations(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    config = _linear_config(sample_config)
+    tracker = FakeIssueTrackerClient()
+    tracker.issues["REC-42"] = make_tracker_issue("REC-42", labels=("ai-pr",))
+    fake_client.graphql_responses = [_orphan_response(0, 0)]
+
+    report = run_orphan_sweep(fake_client, tracker, "org/repo", config, dry_run=True, now=NOW)
+
+    assert report.candidates[0].action == "requeue"
+    assert report.dry_run is True
+    assert tracker.added_labels == []
+    assert tracker.removed_labels == []
+    assert tracker.posted_comments == []
+
+
+def test_orphan_sweep_fail_closed_on_non_canonical_identifier(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    config = _linear_config(sample_config)
+    tracker = FakeIssueTrackerClient()
+    tracker.issues["weird id"] = make_tracker_issue("weird id", labels=("ai-pr",))
+
+    report = run_orphan_sweep(fake_client, tracker, "org/repo", config, dry_run=False, now=NOW)
+
+    assert report.candidates[0].action == "skip_non_canonical"
+    # Fail-closed: no GraphQL lookup was queued or consumed.
+    assert fake_client.graphql_responses == []

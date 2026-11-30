@@ -580,6 +580,134 @@ def test_poller_scheduled_intake_invariants() -> None:
     assert "actions: write" not in str(job.get("permissions") or {})
 
 
+_REC41_MIRROR_SITES: dict[str, list[tuple[str, str]]] = {
+    # workflow file -> list of (unique run-block snippet identifying the step,
+    # expected mirror outcome). Each entry is an escalation point that applies
+    # needs-human on GitHub (W2 x2, W3 x5, W5 x4) or ai-approved (W4 x1).
+    "pr-auto-review.yml": [
+        ("W2 blocked (${REASON})", "needs-human"),
+        ("Automated review produced no verdict for", "needs-human"),
+    ],
+    "address-feedback.yml": [
+        ("W3 blocked (${REASON})", "needs-human"),
+        ("The automated review loop reached its round limit", "needs-human"),
+        ("Protected-path changes were detected on PR #${PR_NUMBER}", "needs-human"),
+        ("re-review cannot be re-requested automatically", "needs-human"),
+        ("W3 worker failed while addressing feedback", "needs-human"),
+    ],
+    "ci-review-gate.yml": [
+        ("W5 blocked (${REASON})", "needs-human"),
+        ("Automated CI remediation reached its limit", "needs-human"),
+        (
+            "Protected-path changes were detected on PR #${PR_NUMBER} during CI remediation",
+            "needs-human",
+        ),
+        ("Automated CI remediation could not push a fix", "needs-human"),
+    ],
+    "pr-approved.yml": [
+        ("Ready for human review and merge.", "approved"),
+    ],
+}
+
+
+def test_outcome_mirroring_wiring_invariants() -> None:
+    """PR 3c (REC-41): every escalation/approval site calls
+    `tracker-mirror-outcome` unconditionally (the CLI no-ops on an empty
+    linked issue or a non-Linear backend), carries only the tracker
+    credentials a trusted rf-ci step needs, and never wires LINEAR_API_KEY
+    into run-agent or third-party actions. The preflight-pr guards also get
+    the key so a Linear backend can verify linked-issue state."""
+    for filename, sites in _REC41_MIRROR_SITES.items():
+        doc = _load_yaml_if_available(WORKFLOWS_DIR / filename)
+        steps = _iter_steps_from_parsed(doc)
+        for snippet, outcome in sites:
+            step = next(
+                (s for s in steps if snippet in str(s.get("run") or "")),
+                None,
+            )
+            assert step is not None, f"{filename}: no step matches snippet {snippet!r}"
+            run_cmd = str(step["run"])
+            assert f"--outcome {outcome}" in run_cmd, (
+                f"{filename} step {step.get('name')!r}: expected --outcome {outcome}"
+            )
+            assert "tracker-mirror-outcome" in run_cmd
+            assert '--issue "$LINKED_ISSUE_ID"' in run_cmd
+            # Best-effort mirroring: a Linear outage must never block the
+            # GitHub-side escalation or the step's own exit semantics, so the
+            # (multi-line) mirror call is always `|| true`-suppressed.
+            lines = run_cmd.splitlines()
+            start = next(i for i, line in enumerate(lines) if "tracker-mirror-outcome" in line)
+            window = lines[start : start + 6]
+            assert any(line.rstrip().endswith("|| true") for line in window), (
+                f"{filename} step {step.get('name')!r}: mirror call must be best-effort (|| true)"
+            )
+            env = step.get("env") or {}
+            assert env.get("LINKED_ISSUE_ID") == "${{ steps.preflight.outputs.linked_issue_id }}", (
+                f"{filename} step {step.get('name')!r}: LINKED_ISSUE_ID must come from preflight"
+            )
+            assert env.get("LINEAR_API_KEY") == "${{ secrets.LINEAR_API_KEY }}"
+
+        # Credential scoping: LINEAR_API_KEY may appear ONLY in `run:` steps
+        # (trusted rf-ci invocations) — never in a third-party action or the
+        # run-agent composite.
+        for step in steps:
+            env = step.get("env") or {}
+            if "LINEAR_API_KEY" not in env:
+                continue
+            uses = str(step.get("uses") or "")
+            assert not uses.startswith("actions/"), (
+                f"{filename} step {step.get('name')!r} wires LINEAR_API_KEY into a third-party action"
+            )
+            assert not uses.endswith("run-agent"), (
+                f"{filename} step {step.get('name')!r} wires LINEAR_API_KEY into run-agent"
+            )
+            assert uses == "", f"{filename} step {step.get('name')!r} must be a run: step"
+        # Every preflight-pr step carries the key (Linear backend linked-issue
+        # guard) — it fails closed without credentials on a linear backend.
+        preflight_steps = [
+            s for s in steps if re.search(r"\bpreflight-pr\b", str(s.get("run") or ""))
+        ]
+        assert preflight_steps, f"{filename}: expected at least one preflight-pr step"
+        for step in preflight_steps:
+            assert "LINEAR_API_KEY" in (step.get("env") or {}), (
+                f"{filename} preflight step {step.get('name')!r} must wire LINEAR_API_KEY"
+            )
+
+    # W4 never mirrors needs-human (its blocked path dismisses + exits 0).
+    w4 = _load_yaml_if_available(WORKFLOWS_DIR / "pr-approved.yml")
+    for step in _iter_steps_from_parsed(w4):
+        run_cmd = str(step.get("run") or "")
+        if "tracker-mirror-outcome" in run_cmd:
+            assert "--outcome approved" in run_cmd
+            assert "--outcome needs-human" not in run_cmd
+
+
+def test_watchdog_workflow_linear_sync_and_orphan_sweep_invariants() -> None:
+    """PR 3c (REC-41): W6's scan step carries the tracker credentials, and its
+    step summary surfaces mirror targets/paths plus the orphan sweep report."""
+    doc = _load_yaml_if_available(WORKFLOWS_DIR / "ai-review-watchdog.yml")
+    scan = next(
+        s for s in _iter_steps_from_parsed(doc) if "watchdog-scan" in str(s.get("run") or "")
+    )
+    env = scan.get("env") or {}
+    assert env.get("LINEAR_API_KEY") == "${{ secrets.LINEAR_API_KEY }}"
+    assert not str(scan.get("uses") or ""), "The scan must stay a trusted run: step"
+
+    summary = str(scan["run"])
+    # Mirroring visibility: would-be/live mirror targets and mirror failures.
+    assert "linked_issue_id" in summary
+    assert "linear_mirror_error" in summary
+    # Orphan sweep surfacing with the documented skip reason and actions.
+    assert "orphan_sweep" in summary
+    assert "skipped_reason" in summary
+    assert "action" in summary
+    assert "issue_id" in summary
+    # Dry-run discipline is asserted in the report, not the summary: zero
+    # tracker mutations are covered by unit tests; the summary only labels
+    # actions as "Would ...".
+    assert "Would" in summary
+
+
 def test_w1_claims_issue_before_worker() -> None:
     """PR 3b cross-workflow invariant: W1 removes the ready label (claim)
     BEFORE the worker, so the scheduled poller cannot re-dispatch an in-flight

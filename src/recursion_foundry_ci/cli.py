@@ -7,6 +7,7 @@ import json
 import os
 import secrets
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -15,6 +16,11 @@ from recursion_foundry_ci.config import DEFAULT_CONFIG_FILENAME, Config, ConfigE
 from recursion_foundry_ci.github import GitHubAPIError, GitHubClient, UrllibGitHubClient
 from recursion_foundry_ci.hitl import HitlContext, HitlError, create_hitl_backend
 from recursion_foundry_ci.linear import LinearAPIError
+from recursion_foundry_ci.mirroring import (
+    MIRROR_OUTCOMES,
+    MirrorOutcomeResult,
+    mirror_tracker_outcome,
+)
 from recursion_foundry_ci.preflight import (
     check_issue_preflight,
     check_pr_preflight,
@@ -48,7 +54,12 @@ from recursion_foundry_ci.tracker import (
     TrackerAPIError,
     create_issue_tracker,
 )
-from recursion_foundry_ci.watchdog import WatchdogAllFetchesFailedError, run_watchdog_scan
+from recursion_foundry_ci.watchdog import (
+    OrphanSweepReport,
+    WatchdogAllFetchesFailedError,
+    run_orphan_sweep,
+    run_watchdog_scan,
+)
 
 
 def write_github_outputs(path: str | Path, values: dict[str, Any]) -> None:
@@ -509,6 +520,56 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=READY_ISSUES_DEFAULT_LIMIT,
         help=f"Maximum ready issues to return (default: {READY_ISSUES_DEFAULT_LIMIT}).",
+    )
+
+    # 19. tracker-mirror-outcome (REC-41)
+    p_mirror = sub.add_parser(
+        "tracker-mirror-outcome",
+        help=(
+            "Mirror a PR outcome (needs-human / approved) to the linked tracker "
+            "issue. Documented no-op unless the backend is 'linear'."
+        ),
+    )
+    p_mirror.add_argument(
+        "--repo",
+        default=None,
+        help="Repository owner/name (accepted for parity; unused by the Linear backend).",
+    )
+    p_mirror.add_argument(
+        "--issue",
+        type=str,
+        default="",
+        help=(
+            "Linked tracker issue identifier (e.g. 'REC-42'). Empty disables "
+            "mirroring (documented no-op): the GitHub-side escalation already "
+            "happened in the calling workflow."
+        ),
+    )
+    p_mirror.add_argument(
+        "--outcome",
+        required=True,
+        choices=list(MIRROR_OUTCOMES),
+        help=(
+            "Outcome to mirror: 'needs-human' (needs_human label + optional "
+            "state_needs_human) or 'approved' (approved label + optional "
+            "state_in_review)."
+        ),
+    )
+    p_mirror.add_argument(
+        "--pr",
+        type=int,
+        required=True,
+        help="Pull request number the outcome belongs to.",
+    )
+    p_mirror.add_argument(
+        "--pr-url",
+        default="",
+        help="Optional PR URL rendered into the mirrored comment.",
+    )
+    p_mirror.add_argument(
+        "--reason",
+        default="",
+        help="Optional short reason rendered into the mirrored comment.",
     )
 
     return parser
@@ -1016,6 +1077,19 @@ def run_cli(
             # so only non-comment backends (slack/telegram/webhook) get the extra
             # notify.
             backend_name = _resolve_hitl_backend_override(None) or config.hitl.backend
+            # REC-41 Linear sync: on a Linear-backed repo the stuck-PR
+            # needs-human outcome mirrors to the linked tracker issue and the
+            # orphan sweep recovers stranded claims. The tracker client is
+            # constructed lazily (via the proxy) so dry runs and scans with no
+            # stuck candidates never touch Linear; github-backed repos pass
+            # None and keep the legacy behavior byte-for-byte.
+            scan_tracker: IssueTrackerClient | None = None
+            if config.tracker.backend == "linear":
+                scan_tracker = (
+                    tracker_client
+                    if tracker_client is not None
+                    else _LazyIssueTrackerClient(lambda: create_issue_tracker(config))
+                )
             report = run_watchdog_scan(
                 gh,
                 repo,
@@ -1024,7 +1098,28 @@ def run_cli(
                 notify_callback=(
                     None if (args.dry_run or backend_name == "github_comment") else _notify
                 ),
+                tracker_client=scan_tracker,
             )
+            if scan_tracker is not None:
+                try:
+                    sweep = run_orphan_sweep(
+                        gh,
+                        scan_tracker,
+                        repo,
+                        config,
+                        dry_run=args.dry_run,
+                    )
+                except TrackerAPIError as exc:
+                    # The sweep is a recovery backstop: tracker unavailability
+                    # must not mask the PR scan above, but it must be visible
+                    # in the report (and step summary) rather than silent.
+                    sweep = OrphanSweepReport(
+                        dry_run=args.dry_run,
+                        scanned=0,
+                        candidates=(),
+                        skipped_reason=f"tracker_unavailable: {exc}",
+                    )
+                report = replace(report, orphan_sweep=sweep)
             _emit_json(report.to_dict(), stdout=out, github_output=args.github_output)
             return 0
 
@@ -1236,6 +1331,46 @@ def run_cli(
                     "issues": output_items,
                 },
             )
+            return 0
+
+        if args.command == "tracker-mirror-outcome":
+            # Documented no-op contract (REC-41): the calling workflow's
+            # GitHub-side escalation already happened unconditionally, so the
+            # mirror is invoked at every escalation point without backend
+            # branching in shell. An empty linked issue (unmatched branch
+            # prefix, fork PR, GitHub-numeric link) or a non-Linear tracker
+            # backend is a SUCCESSFUL no-op, never an error.
+            linked_issue = (args.issue or "").strip()
+            if not linked_issue:
+                payload = MirrorOutcomeResult(
+                    ok=True,
+                    issue_id="",
+                    outcome=args.outcome,
+                    noop="no_linked_issue",
+                ).to_dict()
+                _emit_json(payload, stdout=out, github_output=args.github_output)
+                return 0
+            if config.tracker.backend != "linear":
+                payload = MirrorOutcomeResult(
+                    ok=True,
+                    issue_id=linked_issue,
+                    outcome=args.outcome,
+                    noop="backend_not_linear",
+                ).to_dict()
+                _emit_json(payload, stdout=out, github_output=args.github_output)
+                return 0
+            issue_id = _validate_issue_id(linked_issue, config)
+            tracker = get_tracker(config, args.repo)
+            result = mirror_tracker_outcome(
+                tracker,
+                config,
+                issue_id=str(issue_id),
+                outcome=args.outcome,
+                pr_number=args.pr,
+                pr_url=args.pr_url,
+                reason=args.reason,
+            )
+            _emit_json(result.to_dict(), stdout=out, github_output=args.github_output)
             return 0
 
         raise ValueError(f"Unknown command: {args.command}")

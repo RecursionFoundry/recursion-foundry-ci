@@ -168,7 +168,7 @@ Every guard below is implemented in `src/recursion_foundry_ci/`, verified offlin
 - **Pwn-request hardening** — trusted default-branch control-plane checkout, explicit composite-action inputs (never raw `secrets.*`/`vars.*` interpolation), single-pass allowlisted `${VAR}` prompt substitution, post-agent tamper sweeps, and process-group `timeout -k` bounds on every agent run.
 
 <details>
-<summary><strong>All 10 edge cases — the full table</strong></summary>
+<summary><strong>All 11 edge cases — the full table</strong></summary>
 
 | # | Production Edge Case | How `recursion-foundry-ci` Solves It |
 | --- | --- | --- |
@@ -182,6 +182,7 @@ Every guard below is implemented in `src/recursion_foundry_ci/`, verified offlin
 | **8** | **Partial-PR `Part of #N` with spoofing protection (W1)** | `rf-ci decide-pr-body` prevents premature issue closure on crashes or deferred protected-path work by switching to `Part of #N` (`Part of TEAM-N` on Linear) — trusting `<!-- ai-deferred-workflows -->` strictly when authored by `bots.worker_login` (GitHub) or `[linear].worker_author_name` (Linear). |
 | **9** | **Composite-action `vars`/`secrets` load-time guard & safe prompt rendering** | Composite actions receive explicit inputs (never referencing `secrets.*`/`vars.*` directly), and `rf-ci render-prompt` performs single-pass allowlisted `${VAR}` substitution so shell `$VAR`, GraphQL `$owner`, and untrusted text cannot expand arbitrary variables. |
 | **10** | **Process-group `timeout -k 30s` & trusted control-plane checkout** | Bounded process-group timeouts prevent orphaned agent subshells from skipping post-run recovery, while orchestration scripts, `.agentic-ci.toml`, and prompts always execute from `repo.default_branch` — never an untrusted PR checkout. |
+| **11** | **Linear outcome mirroring & stranded-claim orphan sweep (W2–W6)** | Every `needs-human` escalation and the `ai-approved` path mirrors an add-only label, optional workflow state, and a marker-gated PR-link comment to the linked tracker issue (`rf-ci tracker-mirror-outcome`, unconditional call with a documented no-op off Linear); the W6 watchdog re-qualifies `ai-pr`-claimed tracker issues whose branch lost its PR — once, then escalates instead of looping — and never re-applies the intake label on an outcome mirror. |
 
 </details>
 
