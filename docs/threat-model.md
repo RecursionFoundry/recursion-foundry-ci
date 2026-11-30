@@ -8,7 +8,7 @@ It is written for security engineers, infrastructure reviewers, and platform mai
 
 ## 1. System Overview & Assets
 
-`recursion-foundry-ci` runs a 6-workflow (`W1`–`W6`) autonomous issue-to-PR-to-review loop backed by a zero-dependency Python 3.11+ state-machine engine (`rf-ci`).
+`recursion-foundry-ci` is a fail-closed foundry harness (outer loop) that runs a 6-workflow (`W1`–`W6`) autonomous issue-to-PR-to-review loop around your inner-loop agent harness, backed by a deterministic, zero-dependency Python 3.11+ state-machine engine (`rf-ci`).
 
 ### Protected Assets
 

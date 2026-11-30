@@ -1,4 +1,4 @@
-"""recursion-foundry-ci: zero-dependency autonomous PR loop engine."""
+"""recursion-foundry-ci: fail-closed foundry harness engine for autonomous software factories."""
 
 from recursion_foundry_ci.config import Config, ConfigError, load_config
 

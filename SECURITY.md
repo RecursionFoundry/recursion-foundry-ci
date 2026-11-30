@@ -1,6 +1,6 @@
 # Security Policy
 
-`recursion-foundry-ci` orchestrates autonomous AI coding and review agents inside GitHub Actions with repository write access. Because agent runs execute untrusted text (issues, PR diffs, review comments, third-party dependencies) alongside privileged repository tokens and LLM credentials, this project treats **fail-closed security boundaries** as a primary architectural invariant rather than an afterthought.
+`recursion-foundry-ci` is a fail-closed foundry harness (outer loop) that orchestrates autonomous AI coding and review agents (inner-loop agent harnesses) inside GitHub Actions with repository write access. Because agent runs execute untrusted text (issues, PR diffs, review comments, third-party dependencies) alongside privileged repository tokens and LLM credentials, this project treats **fail-closed security boundaries** as a primary architectural invariant rather than an afterthought.
 
 For the full STRIDE analysis, trust-boundary matrix, runner isolation trade-offs, and secret exposure model, read [`docs/threat-model.md`](docs/threat-model.md).
 

@@ -1,6 +1,6 @@
 # Architecture, Production Edge Cases & `rf-ci` CLI Reference
 
-`recursion-foundry-ci` separates **orchestration plumbing** (thin, SHA-pinned GitHub Actions workflows `W1`–`W6`) from **deterministic state-machine logic** (the zero-dependency Python 3.11+ engine `rf-ci`).
+`recursion-foundry-ci` is a **fail-closed foundry harness** (outer loop) for autonomous software factories. It separates **orchestration plumbing** (thin, SHA-pinned GitHub Actions workflows `W1`–`W6` that invoke your inner-loop agent harness) from **deterministic state-machine logic** (the zero-dependency Python 3.11+ engine `rf-ci`).
 
 Every complex condition — pagination, timestamp staleness, review-round counting, protected-path diff scanning, recovery budgets, and watchdog silence detection — lives in pure, unit-tested Python modules (`src/recursion_foundry_ci/`) rather than brittle inline `jq`/`bash` snippets.
 

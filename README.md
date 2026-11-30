@@ -1,12 +1,12 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg" />
-    <img alt="recursion-foundry-ci — fail-closed state machine for software factories on your existing stack" src="docs/assets/banner-light.svg" width="880">
+    <img alt="recursion-foundry-ci — fail-closed foundry harness for autonomous software factories on your existing stack" src="docs/assets/banner-light.svg" width="880">
   </picture>
 </p>
 
 <p align="center">
-  <strong>Turn your existing stack into a fail-closed software factory.<br>
+  <strong>The fail-closed foundry harness for autonomous software factories on your existing stack.<br>
   Autonomous from <code>Ready for work</code> to <code>ai-approved</code> — failing closed to a human whenever safety can't be proved.</strong>
 </p>
 
@@ -40,27 +40,31 @@
 
 ## What It Is
 
-`recursion-foundry-ci` is a **deterministic, fail-closed state machine** — not another proprietary platform or hosted control plane. The state machine (`rf-ci` + workflows `W1`–`W6`) is the product: it sits in the middle of the tools your team already uses, driven by your issue tracker, routing questions and escalations through your chat tool, running your chosen agent harness and models, and landing CI-green, independently reviewed PRs in GitHub.
+`recursion-foundry-ci` is a **fail-closed foundry harness** for autonomous software factories — not a hosted control plane and not another coding agent. Powered by a **deterministic, fail-closed state machine** (`rf-ci` + workflows `W1`–`W6`), it runs directly on your existing stack: driven by your issue tracker, routing questions and escalations through your chat tool, invoking your chosen coding agent, and landing CI-green, independently reviewed PRs in GitHub.
+
+It deliberately separates two harness layers:
+
+- **Foundry harness (outer loop):** `recursion-foundry-ci` (`rf-ci` + `W1`–`W6`) — turns issues into CI-green, independently reviewed, merge-ready PRs, deterministically and fail-closed.
+- **Agent harness (inner loop):** your coding agent runtime (`OpenCode`, `Claude Code`, `Codex`, or a custom CLI) — turns a prompt and repository checkout into code edits.
 
 ```text
-┌────────────────────────┐      ┌───────────────────────────┐      ┌─────────────────────────┐
-│     Issue Tracker      │      │ Fail-Closed State Machine │      │    Human-in-the-Loop    │
-│ GitHub Issues · Linear │─────▶│    rf-ci + W1–W6 Loops    │◀────▶│ Slack · Telegram · Hook │
-│  (Intake & Mirroring)  │◀ sync│  Dual-App non-recursive & │ Q&A &│  GitHub Comments · Noop │
-└────────────────────────┘      │   fail-closed escalation  │alerts└─────────────────────────┘
-                                └─────────────┬─────────────┘
-                                              │
-                                              ▼
-                  ┌───────────────────────────────────────────────────────┐
-                  │              GitHub PRs & GitHub Actions              │
-                  │   github-hosted ubuntu-latest · self-hosted K8s ARC   │
-                  │                                                       │
-                  │  Agent Harness: OpenCode · Claude Code · Codex · CLI  │
-                  │  Models: OpenAI-compat gateway (OpenCode) · CLI auth  │
-                  └───────────────────────────────────────────────────────┘
+┌────────────────────────┐      ┌─────────────────────────────────┐      ┌─────────────────────────┐
+│     Issue Tracker      │      │  Foundry Harness (Outer Loop)   │      │    Human-in-the-Loop    │
+│ GitHub Issues · Linear │─────▶│   Deterministic, fail-closed    │◀────▶│ Slack · Telegram · Hook │
+│  (Intake & Mirroring)  │◀ sync│  state machine (rf-ci + W1–W6)  │ Q&A &│  GitHub Comments · Noop │
+└────────────────────────┘      └────────────────┬────────────────┘alerts└─────────────────────────┘
+                                                 │
+                                                 ▼
+                ┌──────────────────────────────────────────────────────────────────┐
+                │                   GitHub PRs & GitHub Actions                    │
+                │        github-hosted ubuntu-latest · self-hosted K8s ARC         │
+                │                                                                  │
+                │ Agent Harness (Inner Loop): OpenCode · Claude Code · Codex · CLI │
+                │ Models: OpenAI-compat gateway (OpenCode) · CLI auth              │
+                └──────────────────────────────────────────────────────────────────┘
 ```
 
-**The 30-second lifecycle:** an issue is labeled `Ready for work` in your tracker (by a human, triage rule, or upstream agent), and the state machine takes over:
+**The 30-second lifecycle:** an issue is labeled `Ready for work` in your tracker (by a human, triage rule, or upstream agent), and the foundry harness takes over:
 
 1. **Implement (`W1`)** — a worker agent implements the issue on `agent/issue-N` (or `agent/issue-TEAM-N` for Linear) and opens an `ai-pr` pull request.
 2. **Verify (`W5`)** — required CI checks must be green; red CI gets an automated fix within a bounded retry budget before review is requested.
@@ -74,13 +78,13 @@
 
 ## Plugs Into Your Stack
 
-Keep your issue tracker, your chat tool, your agent harness, and your models. Swap pieces via `.agentic-ci.toml` and repository variables without rewriting the orchestration loop:
+Keep your issue tracker, your chat tool, your inner-loop agent harness, and your models. Swap pieces via `.agentic-ci.toml` and repository variables without rewriting the outer-loop foundry harness:
 
 | Layer | Supported Today | Planned / Adapter-Ready | Notes |
 | --- | --- | --- | --- |
 | **Issue Trackers** *(Intake & Mirroring)* | **GitHub Issues**, **Linear** | **Jira** | Clean `IssueTrackerClient` protocol in [`src/recursion_foundry_ci/tracker.py`](src/recursion_foundry_ci/tracker.py). See [Optional: Linear Issue-Tracker Intake](#optional-linear-issue-tracker-intake). |
 | **Human-in-the-Loop** *(Questions & Escalations)* | **Slack** *(interactive)*, **Telegram** *(interactive)*, **GitHub Comments**, **Generic Webhook** *(notify — works with Discord webhooks today)*, **Noop** | Native interactive **Discord** adapter | Configured via `[hitl].backend` in [Configuration](#configuration). |
-| **Agent Harnesses / Runtimes** | **OpenCode**, **Claude Code**, **Codex**, **`custom-command`** *(built into `run-agent`; wire `custom-command:` in your workflow step to invoke any CLI harness today, including `pi` and `agy` / Antigravity CLI)* | Native runtime adapters for **`pi`** and **`agy`** *(Antigravity CLI)* | Built into [`.github/actions/run-agent/action.yml`](.github/actions/run-agent/action.yml). Shipped `W1`–`W5` select runtime/model via `AGENT_RUNTIME` / `AGENT_MODEL` / `REVIEWER_MODEL` repo variables (`claude-code` and `codex` expect their CLIs on `PATH`). |
+| **Agent Harnesses (Inner Loop)** | **OpenCode**, **Claude Code**, **Codex**, **`custom-command`** *(built into `run-agent`; wire `custom-command:` in your workflow step to invoke any CLI harness today, including `pi` and `agy` / Antigravity CLI)* | Native runtime adapters for **`pi`** and **`agy`** *(Antigravity CLI)* | Built into [`.github/actions/run-agent/action.yml`](.github/actions/run-agent/action.yml). Shipped `W1`–`W5` select runtime/model via `AGENT_RUNTIME` / `AGENT_MODEL` / `REVIEWER_MODEL` repo variables (`claude-code` and `codex` expect their CLIs on `PATH`). |
 | **Models & Gateways** | **OpenAI-compatible gateways** (LiteLLM, direct providers, self-hosted) via `LLM_BASE_URL` / `LLM_API_KEY` on **OpenCode** (and `custom-command`); **CLI-native provider/auth** on **Claude Code** & **Codex** | — | Configured via `LLM_BASE_URL`, `LLM_API_KEY`, `AGENT_MODEL`, and `REVIEWER_MODEL` (or each CLI's own provider/auth config). |
 | **Code Forge & CI Execution** | **GitHub PRs + GitHub Actions** (`ubuntu-latest` or self-hosted Kubernetes ARC) | — | The forge/CI layer is GitHub-native today while the decision engine (`rf-ci`) is decoupled. |
 
@@ -184,7 +188,7 @@ Each node in the diagram maps to a concrete, self-contained GitHub Actions workf
 
 Most software factory demos work in screenshots and fall over in production. The failure modes are well known and unglamorous: `GITHUB_TOKEN` non-recursion deadlocks, silent LLM stream drops that exit `0` without a verdict, stale `APPROVED` reviews landing after new commits, `workflow_run` blind spots in watchdogs, TOCTOU webhook races, and "pwn request" supply-chain exposure.
 
-`recursion-foundry-ci` is engineered against exactly those failure modes — fail-closed by construction, not patched on after the fact — in two clean layers:
+`recursion-foundry-ci` is engineered against exactly those failure modes — a fail-closed foundry harness by construction, not patched on after the fact — across two clean components:
 
 1. **A zero-dependency Python 3.11+ state-machine engine (`rf-ci`)** built strictly on the standard library (`tomllib`, `urllib`, `json`, `re`, `argparse`, `dataclasses`, `datetime`) with automatic `Link: rel="next"` pagination, fail-closed error handling, and 100% offline-testable pure decision functions.
 2. **A 6-workflow (`W1`–`W6`) dual-App GitHub Actions architecture** that runs out of the box on GitHub-hosted `ubuntu-latest` VMs — plus a battle-tested self-hosted Kubernetes ARC reference (`deploy/arc/`) hardened with default-deny NetworkPolicies and Pod Security Admission.
