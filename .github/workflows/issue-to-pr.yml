@@ -258,7 +258,7 @@ jobs:
           # transition (empty config = documented no-op) is the belt-and-
           # braces signal: the poller's intake filter excludes started states.
           if ! rf_ci tracker-label --repo "$GH_REPO" --issue "$ISSUE_ID" --remove "$READY_LABEL" >/dev/null; then
-            echo "::warning::Could not remove '${READY_LABEL}' from tracker issue ${ISSUE_ID} (the poller's started-state intake filter and the idempotency guard still prevent duplicate work)" >&2
+            echo "::warning::Could not remove '${READY_LABEL}' from tracker issue ${ISSUE_ID} — duplicate-work protection is degraded: the started-state intake filter only engages when [linear].state_in_progress is configured, and the idempotency guard only covers post-PR re-dispatch" >&2
           fi
           if [ "$TRACKER_BACKEND" = "linear" ]; then
             rf_ci tracker-set-state --issue "$ISSUE_ID" --state "$STATE_IN_PROGRESS" >/dev/null
@@ -630,7 +630,7 @@ jobs:
       - name: Notify human on worker failure
         if: >-
           failure() &&
-          steps.worker.outcome == 'failure' &&
+          (steps.worker.outcome == 'failure' || steps.claim.outcome == 'failure') &&
           steps.preflight.outputs.proceed == 'true' &&
           steps.idempotency.outputs.skip != 'true'
         env:
@@ -640,6 +640,7 @@ jobs:
           ISSUE_ID: ${{ steps.issue.outputs.issue_id }}
           TARGET_BRANCH: ${{ steps.idempotency.outputs.branch }}
           NEEDS_HUMAN_LABEL: ${{ steps.cfg.outputs.label_needs_human }}
+          CLAIM_OUTCOME: ${{ steps.claim.outcome }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
@@ -650,7 +651,14 @@ jobs:
           PR_URL: ${{ steps.issue.outputs.issue_url }}
         run: |
           set -euo pipefail
-          FAILURE_BODY="W1 implementation worker failed on branch \`${TARGET_BRANCH}\` (run: ${RUN_URL}). Marked \`needs-human\`."
+          # A claim failure (label already removed, state mirror failed) must
+          # escalate too: the issue has left the intake pool and the worker
+          # was skipped, so without this the issue strands silently.
+          if [ "$CLAIM_OUTCOME" = "failure" ]; then
+            FAILURE_BODY="W1 failed while claiming tracker issue (ready-label removal / in-progress state mirror) for \`${TARGET_BRANCH}\` (run: ${RUN_URL}). Marked \`needs-human\`."
+          else
+            FAILURE_BODY="W1 implementation worker failed on branch \`${TARGET_BRANCH}\` (run: ${RUN_URL}). Marked \`needs-human\`."
+          fi
           if [ "$TRACKER_BACKEND" = "linear" ]; then
             rf-ci --config _control_plane/.agentic-ci.toml tracker-comment \
               --issue "$ISSUE_ID" --body "$FAILURE_BODY" >/dev/null

@@ -144,7 +144,7 @@ jobs:
 
           # Numeric form aligned with W1's identifier grammar (no leading
           # zeros); Linear identifiers are system-generated `TEAM-<N>`.
-          IDENT_RE = re.compile(r"^(?:[1-9][0-9]*|[A-Z][A-Z0-9_-]*-[0-9]+)$")
+          IDENT_RE = re.compile(r"^(?:[1-9][0-9]*|[A-Z][A-Z0-9_-]*-[1-9][0-9]*)$")
           CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
           issues = json.loads(os.environ.get("ISSUES_JSON") or "[]")

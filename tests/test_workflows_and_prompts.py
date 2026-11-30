@@ -520,7 +520,7 @@ def test_poller_scheduled_intake_invariants() -> None:
     #     fullmatch anchoring and control-character rejection for both the
     #     identifier and the branch.
     assert "fullmatch(identifier)" in select_run
-    assert 're.compile(r"^(?:[1-9][0-9]*|[A-Z][A-Z0-9_-]*-[0-9]+)$")' in select_run
+    assert 're.compile(r"^(?:[1-9][0-9]*|[A-Z][A-Z0-9_-]*-[1-9][0-9]*)$")' in select_run
     assert "CONTROL_RE" in select_run
 
     # 4c. Cap enforcement, not just cap plumbing: the loop stops selecting at
@@ -612,6 +612,18 @@ def test_w1_claims_issue_before_worker() -> None:
     # and still never re-applies the ready label.
     mirror = next(s for s in steps if s.get("id") == "mirror")
     assert '--remove "$READY_LABEL"' in str(mirror["run"])
+
+    # A claim failure must escalate: the label is already gone and the worker
+    # is skipped (`steps.worker.outcome == 'skipped'`), so the escalation
+    # step must also fire on the claim outcome or the issue strands silently.
+    escalate = next(
+        s for s in steps if "Notify human on worker failure" in str(s.get("name") or "")
+    )
+    escalate_if = str(escalate.get("if") or "")
+    assert "steps.claim.outcome == 'failure'" in escalate_if
+    assert "steps.worker.outcome == 'failure'" in escalate_if
+    # And its body branch covers the claim-failure wording.
+    assert "CLAIM_OUTCOME" in str(escalate.get("run") or "")
 
 
 def test_app_token_mints_never_request_none_permissions() -> None:
