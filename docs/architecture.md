@@ -40,6 +40,56 @@ Protected-path work (`.github/`, `.opencode/`, `.gitleaks.toml`,
 it, and W3/W5 re-scan live PR files for protected-path diffs as a safety net —
 so those changes ship through human-reviewed PRs without `ai-pr`.
 
+### Linear issue-tracker intake (multi-trigger)
+
+When `[tracker].backend = "linear"`, W1 accepts three intake triggers and every
+tracker-facing mutation (issue content fetch, labels, comments, workflow
+states, outcome mirroring) is routed through the configured tracker client
+instead of GitHub Issues:
+
+1. **`issues: [labeled]`** — GitHub-issue intake remains wired, but on a
+   `linear` backend the event's numeric issue number fails closed at `rf-ci`'s
+   identifier-grammar gate (`_validate_issue_id` in `cli.py` requires a
+   canonical `TEAM-N` identifier, so no tracker API call is ever made). The
+   `preflight.py` raise for a raw `GitHubClient` on a `linear` backend is the
+   programmatic-caller guard behind the same rule.
+2. **`repository_dispatch: [linear-issue-ready]`** — an external webhook
+   bridge fans Linear's `IssueLabel` webhooks into GitHub. The payload carries
+   **only** the issue identifier; everything else is re-fetched live:
+
+   ```json
+   {
+     "event_type": "linear-issue-ready",
+     "client_payload": { "issue_id": "REC-42" }
+   }
+   ```
+
+   `rf-ci preflight-issue` re-validates the identifier against
+   `linear.team_key` and enforces the same label/state guards as the GitHub
+   path, so a spoofed dispatch wastes at most one failed run. Trust-boundary
+   requirements for the bridge (HMAC validation, replay rejection) are in
+   [`threat-model.md` §8](threat-model.md).
+3. **`workflow_dispatch` / scheduled poller** — `linear-intake-poll.yml` runs
+   on a best-effort 15-minute schedule (hosted-runner crons can be delayed or
+   dropped) under a shared cancel-in-progress concurrency slot,
+   re-checks open/merged-PR idempotency per candidate before dispatching, and
+   dispatches W1 through a GitHub App token (GitHub silently suppresses
+   `GITHUB_TOKEN` dispatches), capped by `[linear].poller_max_dispatch`. A tick
+   on a non-`linear` backend — or with `LINEAR_API_KEY` unset — is a
+   **successful no-op** that writes a step summary, never a page.
+
+**Branch naming:** workers branch as `<branch_prefix><TEAM>-<N>` (e.g.
+`agent/issue-REC-42`); `extract_linked_issue_id` matches the team key
+case-insensitively, normalizes it uppercase, and rejects other teams'
+branches and non-canonical numbers (`REC-0`, `REC-007`) so unrelated branches
+never trigger tracker lookups.
+
+**Poller checkout trust:** the poller is not a PR workflow, so the fork gate
+and `_control_plane` checkout of the PR workflows do not apply — its checkout
+is trusted by construction (scheduled runs execute on the default branch, no
+`ref:` override, `persist-credentials: false`), pinned as a structural-test
+invariant (`test_poller_scheduled_intake_invariants`).
+
 ---
 
 ## 2. Deep Dive: The 10 Production Edge Cases ("Crown Jewels")
