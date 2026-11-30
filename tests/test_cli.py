@@ -582,17 +582,18 @@ def test_cli_w5_ci_gate_budget_and_post_run_subcommands(
 
 
 def _write_github_cfg(tmp_path: Path) -> Path:
-    """GitHub-backend control config mirroring the pre-REC-53 dogfood defaults.
-
-    Tests exercising `github`/`github_comment`-specific behavior pin this
-    fixture instead of the live `.agentic-ci.toml`, which now ships Linear
-    intake (`[tracker].backend = "linear"`) and Slack HITL per REC-53.
-    """
+    """GitHub-backend control config capturing the pre-REC-53 dogfood defaults
+    that github-behavioral tests exercise (branch prefix, bots logins, labels,
+    checks, limits, protected paths, github_comment HITL). Faithful subset for
+    those tests, not a byte-for-byte copy of the old config: the `[agent]`
+    section is omitted (identical defaults, nothing reads it here)."""
     cfg = tmp_path / "github.toml"
     cfg.write_text(
         '[repo]\ndefault_branch = "main"\nbranch_prefix = "agent/issue-"\n'
         '[bots]\nworker_login = "storytime-opencode-worker[bot]"\n'
         'reviewer_login = "storytime-reviewer[bot]"\n'
+        'commit_author_name = "storytime-opencode-worker[bot]"\n'
+        'commit_author_email = "storytime-opencode-worker[bot]@users.noreply.github.com"\n'
         '[labels]\nready_for_work = "Ready for work"\nai_pr = "ai-pr"\n'
         'review_requested = "ai-review-requested"\nreview_pending = "ai-review-pending"\n'
         'approved = "ai-approved"\nneeds_human = "needs-human"\n'
@@ -602,7 +603,8 @@ def _write_github_cfg(tmp_path: Path) -> Path:
         "poll_interval_seconds = 15\npoll_timeout_seconds = 1800\n"
         "[limits]\nreview_no_verdict_retries = 2\nci_fix_retries = 2\n"
         "review_round_limit = 7\nwatchdog_grace_minutes = 180\nwatchdog_max_prs = 25\n"
-        '[security]\nprotected_paths = ["^\\\\.github/", "^\\\\.agentic-ci\\\\.toml$"]\n'
+        '[security]\nprotected_paths = ["^\\\\.github/", "^\\\\.opencode/", '
+        '"^\\\\.gitleaks\\\\.toml$", "^\\\\.agentic-ci\\\\.toml$"]\n'
         '[hitl]\nbackend = "github_comment"\nquestion_timeout_seconds = 5400\n',
         encoding="utf-8",
     )
