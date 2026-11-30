@@ -353,11 +353,11 @@ state_needs_human = "Needs Human"
 state_ready = "Backlog"            # state the W6 orphan sweep restores on re-queue
 ```
 
-**Secret:** set `LINEAR_API_KEY` (a Linear API key scoped to the team; issues, labels, comments, and state write scopes). It is wired **only** to trusted `rf-ci` steps — the agent runtime never receives it, so a prompt-injected agent cannot read or mutate the tracker (see [`docs/threat-model.md`](docs/threat-model.md) §8).
+**Secret:** set `LINEAR_API_KEY` (a Linear API key — these are **workspace**-scoped: `rf-ci` enforces the `[linear].team_key` scope client-side, but the credential itself can read/write any team in the workspace, so store and rotate it accordingly). It is wired **only** to trusted `rf-ci` steps — the agent runtime never receives it, so a prompt-injected agent cannot read or mutate the tracker (see [`docs/threat-model.md`](docs/threat-model.md) §8).
 
 **Intake trigger — pick one:**
 
-- **Scheduled poller (recommended, zero infra).** [`linear-intake-poll.yml`](.github/workflows/linear-intake-poll.yml) runs every 15 minutes, lists `Ready for work` issues in dispatchable state types via `rf-ci tracker-list-ready`, skips issues that already have an open/merged PR, and dispatches W1 (capped by `[linear].poller_max_dispatch`, default 5 per tick). On a backend other than `linear` — or with `LINEAR_API_KEY` unset — the tick is a documented no-op that writes a step summary, never a page.
+- **Scheduled poller (recommended, zero infra).** [`linear-intake-poll.yml`](.github/workflows/linear-intake-poll.yml) runs on a best-effort 15-minute schedule (hosted-runner crons can be delayed or dropped — treat the cadence as "at most every 15 minutes"), lists `Ready for work` issues in dispatchable state types via `rf-ci tracker-list-ready`, skips issues that already have an open/merged PR, and dispatches W1 (capped by `[linear].poller_max_dispatch`, default 5 per tick). On a backend other than `linear` — or with `LINEAR_API_KEY` unset — the tick is a documented no-op that writes a step summary, never a page.
 - **Webhook bridge.** A small external service fans Linear's `IssueLabel` webhooks into GitHub `repository_dispatch`. The bridge must validate the `Linear-Signature` HMAC, reject replays, and pass **only** the issue identifier — Linear never sends titles/descriptions through the payload:
 
   ```json
@@ -373,7 +373,7 @@ state_ready = "Backlog"            # state the W6 orphan sweep restores on re-qu
 
 **Magic keywords:** the worker opens the PR with `Closes REC-42.` (Linear's GitHub integration auto-closes the issue on merge) or `Part of REC-42.` when work is partial — decided by `rf-ci decide-pr-body`, which switches to `Part of` when a `<!-- ai-deferred-workflows -->` marker comment authored by `worker_author_name` exists (posted through a sentinel file by a trusted step; the agent itself holds no tracker credentials) or when the worker run failed.
 
-Every `needs-human` escalation and the `ai-approved` outcome mirrors back to the linked Linear issue (add-only label + optional workflow state + PR-link comment), and the W6 watchdog re-qualifies or escalates stranded claims. `github_comment` HITL notifications cannot deliver on Linear intake — configure a chat/webhook HITL backend (`[hitl].backend = slack|telegram|webhook`).
+W2–W6 escalation and approval outcomes mirror back to the linked Linear issue through `rf-ci tracker-mirror-outcome` (add-only label + optional workflow state + marker-gated PR-link comment); W1's own failure escalations post a plain needs-human label + comment directly, and the W6 watchdog re-qualifies or escalates stranded claims. Tracker-side `ai-approved` is informational — the PR-side label is the authoritative terminal guard (W4 stamps the PR before mirroring, so the inverse state is unreachable via W4). `github_comment` HITL notifications cannot deliver on Linear intake — configure a chat/webhook HITL backend (`[hitl].backend = slack|telegram|webhook`).
 
 ### Optional: Self-Hosted Kubernetes ARC Runners
 

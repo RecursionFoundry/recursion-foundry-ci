@@ -586,12 +586,16 @@ def test_poller_scheduled_intake_invariants() -> None:
     #    and must keep `persist-credentials: false`. A dedicated
     #    `_control_plane` checkout like the PR workflows use is therefore NOT
     #    required; this assertion pins the property instead.
-    checkout = next(
+    checkouts = [
         s for s in _iter_steps_from_parsed(poll) if "actions/checkout" in str(s.get("uses") or "")
-    )
-    checkout_with = checkout.get("with") or {}
-    assert "ref" not in checkout_with, "Poller checkout must not override ref (default branch only)"
-    assert checkout_with.get("persist-credentials") is False
+    ]
+    assert checkouts, "Poller must contain at least one checkout step"
+    for checkout in checkouts:
+        checkout_with = checkout.get("with") or {}
+        assert "ref" not in checkout_with, (
+            "Poller checkout must not override ref (default branch only)"
+        )
+        assert checkout_with.get("persist-credentials") is False
 
 
 _REC41_MIRROR_SITES: dict[str, list[tuple[str, str]]] = {
@@ -1038,9 +1042,10 @@ def test_tailscale_join_is_optional_sha_pinned_and_secret_isolated() -> None:
 
 def test_zero_dep_smoke_install_covers_tracker_modules() -> None:
     """REC-34: the ci.yml `--no-deps` smoke install must import-probe the
-    tracker seam (`tracker.py` + `linear.py`) — `validate-config` only imports
-    `config.py`, so a third-party runtime dependency sneaking into a tracker
-    module would ship undetected without this probe."""
+    tracker seam (`tracker.py` + `linear.py`). Defense-in-depth: `rf-ci`'s
+    module-scope imports (`cli.py`) already load both modules today, but this
+    explicit probe keeps the zero-dep guarantee pinned even if those imports
+    ever become lazy."""
     ci = _load_yaml_if_available(WORKFLOWS_DIR / "ci.yml")
     smoke_steps = [s for s in _iter_steps_from_parsed(ci) if "--no-deps" in str(s.get("run") or "")]
     assert len(smoke_steps) == 1, "Expected exactly one zero-deps smoke-test step in ci.yml"

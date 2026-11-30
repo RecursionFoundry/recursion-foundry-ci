@@ -48,10 +48,11 @@ states, outcome mirroring) is routed through the configured tracker client
 instead of GitHub Issues:
 
 1. **`issues: [labeled]`** — GitHub-issue intake remains wired, but on a
-   `linear` backend the event's numeric issue number is re-validated against
-   the Linear client and fails closed (a GitHub issue number is not a Linear
-   identifier, and a raw `GitHubClient` cannot verify a Linear issue's state
-   model — `preflight.py` raises rather than enforcing the wrong guards).
+   `linear` backend the event's numeric issue number fails closed at `rf-ci`'s
+   identifier-grammar gate (`_validate_issue_id` in `cli.py` requires a
+   canonical `TEAM-N` identifier, so no tracker API call is ever made). The
+   `preflight.py` raise for a raw `GitHubClient` on a `linear` backend is the
+   programmatic-caller guard behind the same rule.
 2. **`repository_dispatch: [linear-issue-ready]`** — an external webhook
    bridge fans Linear's `IssueLabel` webhooks into GitHub. The payload carries
    **only** the issue identifier; everything else is re-fetched live:
@@ -69,7 +70,8 @@ instead of GitHub Issues:
    requirements for the bridge (HMAC validation, replay rejection) are in
    [`threat-model.md` §8](threat-model.md).
 3. **`workflow_dispatch` / scheduled poller** — `linear-intake-poll.yml` runs
-   every 15 minutes under a shared cancel-in-progress concurrency slot,
+   on a best-effort 15-minute schedule (hosted-runner crons can be delayed or
+   dropped) under a shared cancel-in-progress concurrency slot,
    re-checks open/merged-PR idempotency per candidate before dispatching, and
    dispatches W1 through a GitHub App token (GitHub silently suppresses
    `GITHUB_TOKEN` dispatches), capped by `[linear].poller_max_dispatch`. A tick

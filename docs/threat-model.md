@@ -20,7 +20,7 @@ It is written for security engineers, infrastructure reviewers, and platform mai
 | **ARC Runner App private key (self-hosted only)** | **Critical** | High | High | Rogue runner registration capable of intercepting repository secrets |
 | **LLM API / Gateway keys** | **High** | Medium | Medium | Unbounded inference spend or upstream data exfiltration |
 | **HITL credentials (`SLACK_BOT_TOKEN`, `SLACK_CHANNEL_ID`, `TELEGRAM_BOT_TOKEN`, `HITL_WEBHOOK_URL`)** | High | Medium | Low | Spoofed human approvals or alert suppression |
-| **`LINEAR_API_KEY` (Linear tracker backend)** | High | High | Medium | Tracker read/write on the whole team: issue content exfiltration, escalation-label/state tampering, comment spoofing under the worker identity — but **no code execution and no GitHub access** (never wired into `run-agent`) |
+| **`LINEAR_API_KEY` (Linear tracker backend)** | High | High | Medium | Workspace-scoped credential: issue content exfiltration, escalation-label/state tampering, and comment spoofing across **any team in the workspace** the key can reach (`rf-ci` enforces `[linear].team_key` client-side, but the key itself is not team-scoped) — **no code execution and no GitHub access** (never wired into `run-agent`) |
 | **Self-hosted Kubernetes node & internal services (ARC only)** | **Critical** | **Critical** | **Critical** | Lateral movement to cluster secrets, databases, or host kernel |
 
 ---
