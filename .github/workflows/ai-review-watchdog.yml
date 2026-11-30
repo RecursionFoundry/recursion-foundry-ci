@@ -58,6 +58,10 @@ jobs:
         timeout-minutes: 15
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # REC-41: on a Linear-backed repo the scan mirrors stuck-PR
+          # needs-human outcomes to the linked tracker issue and runs the
+          # orphan sweep. Trusted rf-ci step only — never passed to run-agent.
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
           RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
           SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
@@ -88,6 +92,34 @@ jobs:
               print(f"- {verb}: {prs}")
           else:
               print("- No PR matched the stuck signature.")
+          mirror_targets = [
+              c.get("linked_issue_id")
+              for c in report.get("candidates") or []
+              if c.get("stuck") and c.get("linked_issue_id")
+          ]
+          if mirror_targets:
+              verb = "Would mirror needs-human to tracker issues" if report.get("dry_run") else "Mirrored needs-human to tracker issues"
+              print(f"- {verb}: {', '.join(f'`{i}`' for i in mirror_targets)}")
+          mirror_errors = [
+              c for c in report.get("candidates") or [] if c.get("linear_mirror_error")
+          ]
+          for c in mirror_errors:
+              print(f"- :warning: Tracker mirror failed for PR #{c.get('pr_number')} (`{c.get('linked_issue_id')}`): {c.get('linear_mirror_error')}")
+          sweep = report.get("orphan_sweep")
+          if sweep:
+              print("")
+              print("### Orphan sweep (REC-41)")
+              print("")
+              if sweep.get("skipped_reason"):
+                  print(f"- Skipped: `{sweep.get('skipped_reason')}`")
+              else:
+                  print(f"- Claimed tracker issues scanned: {sweep.get('scanned')}")
+                  for c in sweep.get("candidates") or []:
+                      action = c.get("action") or "none"
+                      detail = f" (open_prs={c.get('open_prs')}, merged_prs={c.get('merged_prs')}, closed_prs={c.get('closed_prs')})" if action in ("skip_open_pr", "skip_merged_pr", "skip_closed_pr") else ""
+                      error = f" — :warning: {c.get('error')}" if c.get("error") else ""
+                      verb = "Would " + action.replace("_", " ") if report.get("dry_run") else action.replace("_", " ")
+                      print(f"- `{c.get('issue_id')}` ({c.get('branch')}): {verb}{detail}{error}")
           PY
 
       - name: Notify on watchdog scan failure

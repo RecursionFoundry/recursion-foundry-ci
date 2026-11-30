@@ -163,6 +163,7 @@ def test_tracker_and_linear_defaults_when_omitted() -> None:
     assert cfg.linear.state_in_review == ""
     assert cfg.linear.state_needs_human == ""
     assert cfg.linear.state_done == ""
+    assert cfg.linear.state_ready == ""
     assert cfg.linear.intake_allowed_state_types == ("backlog", "unstarted")
     assert cfg.linear.poller_max_dispatch == 5
     raw = cfg.to_dict()
@@ -186,6 +187,7 @@ def test_tracker_and_linear_sections_parse() -> None:
                 "state_in_review": "In Review",
                 "state_needs_human": "Needs Human",
                 "state_done": "Done",
+                "state_ready": "Backlog",
                 "intake_allowed_state_types": ["started"],
             },
         }
@@ -198,6 +200,7 @@ def test_tracker_and_linear_sections_parse() -> None:
     assert cfg.linear.state_in_review == "In Review"
     assert cfg.linear.state_needs_human == "Needs Human"
     assert cfg.linear.state_done == "Done"
+    assert cfg.linear.state_ready == "Backlog"
     assert cfg.linear.intake_allowed_state_types == ("started",)
     assert cfg.linear.poller_max_dispatch == 5
     assert cfg.to_dict()["linear"]["team_key"] == "REC"

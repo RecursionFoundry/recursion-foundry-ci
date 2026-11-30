@@ -67,11 +67,20 @@ question_timeout_seconds = 5400
 # team_key = "REC"                   # Linear team key, e.g. "REC"
 # worker_author_name = "…"           # Stable worker identity: app/bot name, immutable
 #                                    # email, or user UUID — never a mutable display name.
-# Optional outcome-mirroring state names (empty string = no-op):
+# Optional outcome-mirroring state names (empty string = no-op). Needs-human
+# escalations (W2/W3/W5, W6 watchdog) mirror `state_needs_human`, and the W4
+# `ai-approved` outcome mirrors `state_in_review`:
 # state_in_progress = "In Progress"
 # state_in_review = "In Review"
 # state_needs_human = "Needs Human"
 # state_done = "Done"
+# Dispatchable state the W6 orphan sweep restores when re-qualifying a
+# stranded claim (set it when you configure state_in_progress, or the sweep
+# escalates instead of re-queuing started-state issues). The named state's
+# *type* must be inside intake_allowed_state_types (e.g. a Backlog state,
+# never the In Progress state) — the sweep verifies this at runtime and
+# escalates when the reset would not make the issue dispatchable:
+# state_ready = "Backlog"
 # Linear state types eligible for autonomous intake ("started" is excluded by
 # default: W1 claims an issue at dispatch, and a started issue must not
 # re-qualify for the scheduled poller):

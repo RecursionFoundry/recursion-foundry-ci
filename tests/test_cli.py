@@ -584,7 +584,9 @@ def _write_linear_cfg(tmp_path: Path, *, team_key: str = "REC") -> Path:
         '[checks]\nrequired = ["Guardrails"]\n'
         '[hitl]\nbackend = "noop"\n'
         '[tracker]\nbackend = "linear"\n'
-        f'[linear]\nteam_key = "{team_key}"\nworker_author_name = "rf-ci-worker"\n',
+        f'[linear]\nteam_key = "{team_key}"\nworker_author_name = "rf-ci-worker"\n'
+        'state_needs_human = "Needs Human"\nstate_in_review = "In Review"\n'
+        'state_ready = "Backlog"\n',
         encoding="utf-8",
     )
     return cfg
@@ -1267,3 +1269,217 @@ def test_cli_tracker_and_linear_api_errors_fail_closed_exit_1(
     )
     assert code == 0, err
     assert fake_tracker.posted_comments[-1][1] == "Via body-file stdin"
+
+
+def test_cli_tracker_mirror_outcome_end_to_end(
+    fake_tracker: FakeIssueTrackerClient,
+    tmp_path: Path,
+) -> None:
+    """REC-41: the mirror subcommand writes label/state/comment to the linked
+    tracker issue, is marker-idempotent, and emits compact $GITHUB_OUTPUT."""
+    linear_cfg = str(_write_linear_cfg(tmp_path))
+    fake_tracker.issues["REC-42"] = make_tracker_issue(
+        "REC-42", labels=("ai-pr",), state_type="started"
+    )
+
+    gh_out = tmp_path / "mirror_out.txt"
+    code, out, err = _invoke(
+        [
+            "--config",
+            linear_cfg,
+            "--github-output",
+            str(gh_out),
+            "tracker-mirror-outcome",
+            "--issue",
+            "REC-42",
+            "--outcome",
+            "needs-human",
+            "--pr",
+            "18",
+            "--pr-url",
+            "https://github.com/org/repo/pull/18",
+            "--reason",
+            "W3 round limit",
+        ],
+        tracker_client=fake_tracker,
+    )
+    assert code == 0, err
+    payload = json.loads(out)
+    assert payload["ok"] is True and payload["noop"] == ""
+    assert payload["added_labels"] == ["needs-human"]
+    assert payload["commented"] is True
+    gh_text = gh_out.read_text(encoding="utf-8")
+    assert "ok=true\n" in gh_text
+    assert "issue_id=REC-42\n" in gh_text
+    assert "commented=true\n" in gh_text
+
+    # Re-run converges: no duplicate mirror comment.
+    code, out, err = _invoke(
+        [
+            "--config",
+            linear_cfg,
+            "tracker-mirror-outcome",
+            "--issue",
+            "REC-42",
+            "--outcome",
+            "needs-human",
+            "--pr",
+            "18",
+        ],
+        tracker_client=fake_tracker,
+    )
+    assert code == 0, err
+    assert json.loads(out)["commented"] is False
+    assert len(fake_tracker.posted_comments) == 1
+
+    # Invalid outcome -> argparse usage error (nonzero, clean).
+    code, _out, err = _invoke(
+        [
+            "--config",
+            linear_cfg,
+            "tracker-mirror-outcome",
+            "--issue",
+            "REC-42",
+            "--outcome",
+            "merged",
+            "--pr",
+            "18",
+        ],
+        tracker_client=fake_tracker,
+    )
+    assert code != 0
+    assert "Traceback" not in err
+
+
+def test_cli_tracker_mirror_outcome_noop_and_fail_closed(
+    fake_tracker: FakeIssueTrackerClient,
+    fake_client: FakeGitHubClient,
+    tmp_path: Path,
+) -> None:
+    linear_cfg = str(_write_linear_cfg(tmp_path))
+
+    # 1. Empty --issue (unmatched branch / fork PR) is a SUCCESSFUL no-op —
+    #    the workflows call the mirror unconditionally.
+    code, out, err = _invoke(
+        ["--config", linear_cfg, "tracker-mirror-outcome", "--outcome", "needs-human", "--pr", "5"],
+        tracker_client=fake_tracker,
+    )
+    assert code == 0, err
+    payload = json.loads(out)
+    assert payload["noop"] == "no_linked_issue"
+    assert payload["ok"] is True
+    assert fake_tracker.posted_comments == []
+
+    # 2. GitHub-backed dogfood config: backend no-op, no tracker touched.
+    gh_fake = FakeGitHubClient()
+    code, out, err = _invoke(
+        [
+            "--config",
+            DOGFOOD_CFG,
+            "tracker-mirror-outcome",
+            "--issue",
+            "42",
+            "--outcome",
+            "needs-human",
+            "--pr",
+            "5",
+        ],
+        client=gh_fake,
+    )
+    assert code == 0, err
+    assert json.loads(out)["noop"] == "backend_not_linear"
+    assert gh_fake.added_labels == []
+
+    # 3. Tracker API failure -> fail-closed exit 1 with the API error surfaced.
+    err_tracker = FakeIssueTrackerClient()
+    err_tracker.issues["REC-1"] = make_tracker_issue("REC-1", labels=("ai-pr",))
+    err_tracker.errors["add_labels"] = LinearAPIError("Linear GraphQL boom in add_labels")
+    code, _out, err = _invoke(
+        [
+            "--config",
+            linear_cfg,
+            "tracker-mirror-outcome",
+            "--issue",
+            "REC-1",
+            "--outcome",
+            "needs-human",
+            "--pr",
+            "5",
+        ],
+        tracker_client=err_tracker,
+    )
+    assert code == 1
+    assert "Linear GraphQL boom" in err
+    assert "Traceback" not in err
+
+    # 4. Unknown issue identifier -> TrackerNotFoundError -> exit 1.
+    code, _out, err = _invoke(
+        [
+            "--config",
+            linear_cfg,
+            "tracker-mirror-outcome",
+            "--issue",
+            "REC-404",
+            "--outcome",
+            "needs-human",
+            "--pr",
+            "5",
+        ],
+        tracker_client=fake_tracker,
+    )
+    assert code == 1
+    assert "not found" in err or "ERROR:" in err
+
+    # 5. Out-of-team identifier is rejected by the shared validator.
+    code, _out, err = _invoke(
+        [
+            "--config",
+            linear_cfg,
+            "tracker-mirror-outcome",
+            "--issue",
+            "OTHER-7",
+            "--outcome",
+            "needs-human",
+            "--pr",
+            "5",
+        ],
+        tracker_client=fake_tracker,
+    )
+    assert code == 1
+    assert "team_key" in err
+
+
+def test_cli_watchdog_scan_linear_backend_runs_orphan_sweep(
+    fake_client: FakeGitHubClient,
+    fake_tracker: FakeIssueTrackerClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REC-41: watchdog-scan on a Linear backend runs the orphan sweep and
+    reports it alongside the PR scan; github-backed output shape is unchanged."""
+    linear_cfg = str(_write_linear_cfg(tmp_path))
+    fake_tracker.issues["REC-7"] = make_tracker_issue("REC-7", labels=("ai-pr",))
+    fake_client.graphql_responses = [
+        {"data": {"repository": {"openPrs": {"totalCount": 0}, "mergedPrs": {"totalCount": 0}}}}
+    ]
+
+    code, out, err = _invoke(
+        ["--config", linear_cfg, "watchdog-scan", "--repo", "org/repo", "--dry-run"],
+        client=fake_client,
+        tracker_client=fake_tracker,
+    )
+    assert code == 0, err
+    report = json.loads(out)
+    assert report["orphan_sweep"]["dry_run"] is True
+    assert report["orphan_sweep"]["candidates"][0]["action"] == "requeue"
+    # Dry run: no tracker mutations from either the sweep or the PR scan.
+    assert fake_tracker.added_labels == []
+    assert fake_tracker.removed_labels == []
+
+    # GitHub backend keeps the legacy report shape (orphan_sweep=None, no sweep).
+    code, out, err = _invoke(
+        ["--config", DOGFOOD_CFG, "watchdog-scan", "--repo", "org/repo", "--dry-run"],
+        client=fake_client,
+    )
+    assert code == 0, err
+    assert json.loads(out)["orphan_sweep"] is None
