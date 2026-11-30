@@ -290,6 +290,7 @@ Create and install two dedicated GitHub Apps on your repository (exact permissio
 | `SLACK_BOT_TOKEN`, `SLACK_CHANNEL_ID` | Secrets | — | Slack HITL notifications + interactive `hitl-ask` (bot scopes: `chat:write`, `channels:history` / `groups:history`) |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | Secrets | — | Telegram HITL notifications |
 | `HITL_WEBHOOK_URL` | Secret | — | Webhook HITL notifications |
+| `LINEAR_API_KEY` | Secret | — | Linear API key (`[tracker].backend = "linear"` only; see [Optional: Linear Issue-Tracker Intake](#optional-linear-issue-tracker-intake)). Wired only to trusted `rf-ci` steps — never to the agent runtime |
 | `LLM_BASE_URL` | Variable | — | OpenAI-compatible LLM gateway |
 | `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_BASE_URL` | Vars/Secrets | — | LLM tracing (Langfuse) |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | Variable | — | OTel tracing export |
@@ -332,6 +333,48 @@ ruff check src tests
 
 Then label an issue `Ready for work` and watch the loop take over.
 
+### Optional: Linear Issue-Tracker Intake
+
+By default the loop is driven by GitHub Issues. To instead drive intake from Linear (issues, labels, and workflow states live in Linear; the PR loop still runs on GitHub), enable the tracker backend in `.agentic-ci.toml`:
+
+```toml
+[tracker]
+backend = "linear"                 # github (default) | linear
+
+[linear]
+team_key = "REC"                   # your Linear team key, e.g. "REC"
+worker_author_name = "…"           # stable identity of the worker's comment author:
+                                   # app/bot name, immutable email, or user UUID —
+                                   # never a mutable display name
+# Optional outcome-mirroring state names ("" = no-op):
+state_in_progress = "In Progress"
+state_in_review = "In Review"
+state_needs_human = "Needs Human"
+state_ready = "Backlog"            # state the W6 orphan sweep restores on re-queue
+```
+
+**Secret:** set `LINEAR_API_KEY` (a Linear API key scoped to the team; issues, labels, comments, and state write scopes). It is wired **only** to trusted `rf-ci` steps — the agent runtime never receives it, so a prompt-injected agent cannot read or mutate the tracker (see [`docs/threat-model.md`](docs/threat-model.md) §8).
+
+**Intake trigger — pick one:**
+
+- **Scheduled poller (recommended, zero infra).** [`linear-intake-poll.yml`](.github/workflows/linear-intake-poll.yml) runs every 15 minutes, lists `Ready for work` issues in dispatchable state types via `rf-ci tracker-list-ready`, skips issues that already have an open/merged PR, and dispatches W1 (capped by `[linear].poller_max_dispatch`, default 5 per tick). On a backend other than `linear` — or with `LINEAR_API_KEY` unset — the tick is a documented no-op that writes a step summary, never a page.
+- **Webhook bridge.** A small external service fans Linear's `IssueLabel` webhooks into GitHub `repository_dispatch`. The bridge must validate the `Linear-Signature` HMAC, reject replays, and pass **only** the issue identifier — Linear never sends titles/descriptions through the payload:
+
+  ```json
+  {
+    "event_type": "linear-issue-ready",
+    "client_payload": { "issue_id": "REC-42" }
+  }
+  ```
+
+  W1 re-validates the identifier and re-fetches everything else live from Linear, so a spoofed dispatch can at most waste a run that fails preflight.
+
+**Branch naming:** workers branch as `<branch_prefix><TEAM>-<N>` — e.g. `agent/issue-REC-42` with the default `branch_prefix`. The `TEAM-N` identifier is parsed case-insensitively for the team key and scoped to `team_key`, so other teams' branches never trigger bogus lookups.
+
+**Magic keywords:** the worker opens the PR with `Closes REC-42.` (Linear's GitHub integration auto-closes the issue on merge) or `Part of REC-42.` when work is partial — decided by `rf-ci decide-pr-body`, which switches to `Part of` when a `<!-- ai-deferred-workflows -->` marker comment authored by `worker_author_name` exists (posted through a sentinel file by a trusted step; the agent itself holds no tracker credentials) or when the worker run failed.
+
+Every `needs-human` escalation and the `ai-approved` outcome mirrors back to the linked Linear issue (add-only label + optional workflow state + PR-link comment), and the W6 watchdog re-qualifies or escalates stranded claims. `github_comment` HITL notifications cannot deliver on Linear intake — configure a chat/webhook HITL backend (`[hitl].backend = slack|telegram|webhook`).
+
 ### Optional: Self-Hosted Kubernetes ARC Runners
 
 If you need self-hosted runners (for an internal LLM gateway, private registry, or high-RAM test jobs), see the hardened reference deployment in [`deploy/arc/README.md`](deploy/arc/README.md) — including `values-runner-scale-set.example.yaml`, default-deny `networkpolicy-runners.yaml`, and `psa-labels.sh`.
@@ -345,7 +388,7 @@ The design goal is that every autonomous action fails **closed**: when a guard c
 When `[tracker].backend = "linear"` is enabled, comment-marker authentication (`<!-- ai-deferred-workflows -->`) compares normalized Linear comment authors (`botActor.name` → `user.email` → `user.id` → `user.name` → `user.displayName`) against `[linear].worker_author_name`. Configure `[linear].worker_author_name` to a stable identity — the OAuth/app `botActor.name`, an immutable user email, or a user UUID — **never** a mutable `user.name` or `displayName` that any workspace member could change to impersonate the worker. A user UUID is preferred over an email so PII does not land in `$GITHUB_OUTPUT`.
 
 > [!WARNING]
-> Runtime verification of `[linear].worker_author_name` (an API check that the configured value resolves to a stable identity, failing closed when it only matches a mutable `displayName`) lands with the Linear intake workflows in PR 3a. Until then, the offline config validation guarantees only format sanity — getting the identity wrong fails open toward auto-close, so double-check the configured value against the bot/app name, email, or UUID in your Linear workspace.
+> Runtime verification of `[linear].worker_author_name` (an API check that the configured value resolves to a stable identity, failing closed when it only matches a mutable `displayName`) is **not implemented**. The offline config validation guarantees only format sanity — getting the identity wrong fails open toward auto-close (the worker's own marker fails authentication, flipping the PR body to `Closes TEAM-N` and closing issues with pending protected-path work). Double-check the configured value against the bot/app name, email, or UUID in your Linear workspace, and prefer a user UUID over an email so PII does not land in `$GITHUB_OUTPUT`.
 
 Full analysis — STRIDE, App permission matrix, runner-isolation trade-offs, and honest residual risk — lives in [`docs/threat-model.md`](docs/threat-model.md), with the non-negotiable invariants and hardening checklist in [`SECURITY.md`](SECURITY.md).
 

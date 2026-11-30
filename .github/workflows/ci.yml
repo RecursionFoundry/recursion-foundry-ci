@@ -68,6 +68,11 @@ jobs:
           SMOKE_VENV="$(mktemp -d /tmp/rf-ci-smoke-XXXXXXXX)"
           python3 -m venv "$SMOKE_VENV"
           "$SMOKE_VENV/bin/python" -m pip install --no-cache-dir --no-deps .
+          # The zero-dependency guarantee covers the tracker seam too:
+          # `validate-config` only imports config.py, so both tracker modules
+          # must be import-probed here (catches accidental runtime imports of
+          # dev or third-party deps in tracker.py/linear.py).
+          "$SMOKE_VENV/bin/python" -c "import recursion_foundry_ci.tracker, recursion_foundry_ci.linear"
           "$SMOKE_VENV/bin/rf-ci" --config .agentic-ci.toml validate-config >/dev/null
           "$SMOKE_VENV/bin/rf-ci" render-prompt \
             --template .github/prompts/w1-implement.md \
