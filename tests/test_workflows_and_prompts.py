@@ -26,6 +26,7 @@ EXPECTED_WORKFLOWS = (
     "pr-approved.yml",
     "ci-review-gate.yml",
     "ai-review-watchdog.yml",
+    "linear-intake-poll.yml",
 )
 
 EXPECTED_PROMPTS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
@@ -464,6 +465,90 @@ def test_w1_multi_trigger_linear_intake_invariants() -> None:
     # Tracker-aware issue reading: no `gh issue view` assumption.
     assert "gh issue view" not in w1_prompt
     assert "ISSUE_CONTENT" in w1_prompt
+
+
+def test_poller_scheduled_intake_invariants() -> None:
+    """PR 3b (REC-40): the scheduled Linear intake poller no-ops safely on an
+    unconfigured-but-intentional setup, re-checks open/merged-PR idempotency
+    before every dispatch, and dispatches W1 ONLY through a GitHub App token
+    (GitHub suppresses `workflow_dispatch` created with `secrets.GITHUB_TOKEN`,
+    which would silently break the whole poller)."""
+    poll = _load_yaml_if_available(WORKFLOWS_DIR / "linear-intake-poll.yml")
+
+    # 1. Scheduled + manual triggers.
+    on = poll[True] if True in poll else poll["on"]
+    assert any(str(entry.get("cron")) == "*/15 * * * *" for entry in (on["schedule"] or [])), (
+        "Poller must run on the 15-minute schedule"
+    )
+    assert "workflow_dispatch" in on
+
+    # 2. Single shared slot per tick with cancel-in-progress: overlapping
+    #    scheduled runs would double-count the per-tick dispatch cap.
+    job = poll["jobs"]["poll-and-dispatch"]
+    concurrency = poll.get("concurrency") or job.get("concurrency") or {}
+    assert str(concurrency["group"]) == "linear-intake-poll"
+    assert concurrency["cancel-in-progress"] is True
+
+    # 3. No-op contract: backend != "linear" or missing LINEAR_API_KEY is a
+    #    SUCCESSFUL tick (exit 0) with a step-summary note — never a page.
+    gate = next(s for s in _iter_steps_from_parsed(poll) if s.get("id") == "gate")
+    gate_run = str(gate["run"])
+    assert '!= "linear"' in gate_run
+    assert '-z "$LINEAR_API_KEY"' in gate_run
+    assert "GITHUB_STEP_SUMMARY" in gate_run
+    # Downstream steps are gated on the no-op decision, not on a hard exit.
+    for step in _iter_steps_from_parsed(poll):
+        if step.get("id") in (None, "cfg", "gate"):
+            continue
+        step_if = str(step.get("if") or "")
+        assert "steps.gate.outputs.noop" in step_if or "steps.select.outputs" in step_if, (
+            f"Step {step.get('name')!r} must be gated on the no-op decision"
+        )
+
+    # 4. Idempotency re-check before dispatch: skip issues that already have
+    #    an open OR merged PR on <branch_prefix><ISSUE_ID> (W1 re-verifies
+    #    in-job, but the poller must not re-dispatch every tick).
+    select = next(s for s in _iter_steps_from_parsed(poll) if s.get("id") == "select")
+    select_run = str(select["run"])
+    assert "states:[OPEN]" in select_run and "states:[MERGED]" in select_run
+    # Eligibility comes from tracker-list-ready (blocking labels / state types).
+    assert 'get("eligible")' in select_run
+
+    # 5. Per-tick cap is consumed from the parsed config, not hardcoded.
+    assert "linear_poller_max_dispatch" in str(select.get("env") or {})
+
+    # 6. App-token-only dispatch: GITHUB_TOKEN dispatches are silently
+    #    suppressed by GitHub.
+    mint = next(
+        s
+        for s in _iter_steps_from_parsed(poll)
+        if "create-github-app-token" in str(s.get("uses") or "")
+    )
+    mint_with = mint.get("with") or {}
+    assert mint_with["client-id"] == "${{ vars.WORKER_APP_CLIENT_ID }}"
+    assert mint_with["private-key"] == "${{ secrets.WORKER_APP_PRIVATE_KEY }}"
+    assert mint_with["permission-actions"] == "write"
+
+    def _dispatch_steps() -> list[dict[str, Any]]:
+        """Steps that create a `workflow_dispatch` event (`gh workflow run` in
+        shell or as a Python subprocess argv list)."""
+        return [
+            s
+            for s in _iter_steps_from_parsed(poll)
+            if "workflow run" in str(s.get("run") or "").replace('", "', " ")
+        ]
+
+    dispatch = next(iter(_dispatch_steps()))
+    assert dispatch.get("env", {}).get("GH_TOKEN") == (
+        "${{ steps.orchestration-token.outputs.token }}"
+    )
+    # The job's own read-scoped GITHUB_TOKEN never dispatches.
+    for step in _dispatch_steps():
+        assert step.get("env", {}).get("GH_TOKEN") != "${{ secrets.GITHUB_TOKEN }}"
+
+    # 7. The poller dispatches W1 (issue-to-pr.yml) with the required input.
+    assert dispatch.get("env", {}).get("WORKFLOW_FILE") == "issue-to-pr.yml"
+    assert "issue_id=" in str(dispatch.get("run") or "")
 
 
 def test_app_token_mints_never_request_none_permissions() -> None:

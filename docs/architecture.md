@@ -164,6 +164,7 @@ Copy `.agentic-ci.example.toml` to `.agentic-ci.toml` at your repository root an
 | `[linear]` | `state_needs_human` | `""` (no-op) | Linear state mirrored on `needs-human` escalation |
 | `[linear]` | `state_done` | `""` (no-op) | Linear state mirrored on merge/close completion |
 | `[linear]` | `intake_allowed_state_types` | `["backlog", "unstarted", "started"]` | Linear state *types* from which a `Ready for work` issue is eligible for autonomous intake (the label state machine stays the primary gate; this narrows further) |
+| `[linear]` | `poller_max_dispatch` | `5` | Max W1 dispatches per scheduled Linear intake poller tick (integer ≥ 1); bounds agent fan-out per 15-minute cycle |
 
 > **Label renames — what is wired and what is constrained.** `rf-ci validate-config --github-output` emits every configured label name (`label_ai_pr`, `label_needs_human`, …), and all step-level label mutations in W1–W5 consume those outputs, so renaming a label in `[labels]` propagates. Two documented platform constraints remain: (1) job-level `if:` expressions run **before checkout** and cannot read this file, so the five job-level label filters keep the default literals — if you rename a loop label, update those job `if:` expressions too; (2) labels interpolated into REST URL paths (`DELETE …/labels/<name>`) must stay URL-safe (no spaces).
 

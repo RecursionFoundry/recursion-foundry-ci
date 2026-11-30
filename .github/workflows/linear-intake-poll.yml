@@ -1,0 +1,242 @@
+name: Linear Intake Poll (W1 scheduler)
+
+# Scheduled poller (PR 3b): discovers Linear issues carrying the configured
+# ready-for-work label and dispatches W1 (`issue-to-pr.yml`) for the top
+# eligible candidates. This workflow runs no agents and touches no HITL
+# secrets; it only re-checks idempotency and fans out bounded dispatches.
+#
+# No-op contract: when `[tracker].backend != "linear"` or `LINEAR_API_KEY` is
+# unset, the poller exits 0 with a step-summary note — a misconfigured-but-
+# intentional no-op is a successful tick, never a page.
+#
+# App-token dispatch is mandatory: GitHub suppresses `workflow_dispatch`
+# events created with `secrets.GITHUB_TOKEN`, which would silently break the
+# whole poller.
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One shared slot per tick: overlapping scheduled runs would double-count the
+# per-tick dispatch cap. `cancel-in-progress` keeps manual re-runs from
+# queueing behind stale ticks; W1 itself re-verifies eligibility in-job.
+concurrency:
+  group: linear-intake-poll
+  cancel-in-progress: true
+
+env:
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  poll-and-dispatch:
+    name: Poll ready issues and dispatch W1
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      # Only the minted App token dispatches (workflow_dispatch via the REST
+      # path needs `actions: write` on the installation); this job's own
+      # GITHUB_TOKEN stays read-scoped and never dispatches.
+      actions: write
+    steps:
+      - name: Checkout default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.11 and rf-ci
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.11'
+
+      - name: Install rf-ci CLI
+        run: |
+          set -euo pipefail
+          python3 -m pip install --no-cache-dir --no-deps .
+
+      # Event-agnostic repository facts: `schedule` events carry no usable
+      # `github.event.repository`, so everything downstream derives from
+      # `github.repository` / the parsed config instead.
+      - name: Validate config and load repository defaults
+        id: cfg
+        env:
+          REPO_FULL: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          rf-ci --config .agentic-ci.toml --github-output "$GITHUB_OUTPUT" validate-config >/dev/null
+          echo "repo_name=${REPO_FULL#*/}" >> "$GITHUB_OUTPUT"
+
+      # Explicit no-op gate: an intentionally-unconfigured poller is a
+      # SUCCESSFUL tick. Never `exit 1` here — a misconfigured-but-intentional
+      # no-op must not page anyone.
+      - name: No-op gate (backend and credentials)
+        id: gate
+        env:
+          TRACKER_BACKEND: ${{ steps.cfg.outputs.tracker_backend }}
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [ "$TRACKER_BACKEND" != "linear" ]; then
+            REASON="[tracker].backend = '${TRACKER_BACKEND}' (poller requires 'linear')"
+          elif [ -z "$LINEAR_API_KEY" ]; then
+            REASON="LINEAR_API_KEY is not configured"
+          else
+            echo "noop=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          {
+            echo "## Linear Intake Poll (W1 scheduler)"
+            echo ""
+            echo "**No-op tick:** ${REASON}. Nothing was dispatched."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "noop=true" >> "$GITHUB_OUTPUT"
+      - name: List ready tracker issues
+        id: ready
+        if: steps.gate.outputs.noop != 'true'
+        env:
+          # tracker-* commands read GH_TOKEN/GITHUB_TOKEN from the environment
+          # and fail closed on an empty token (adapter contract).
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+        run: |
+          set -euo pipefail
+          rf-ci --config .agentic-ci.toml --github-output "$GITHUB_OUTPUT" \
+            tracker-list-ready --repo "$GH_REPO" >/dev/null
+
+      # Eligibility + idempotency re-check BEFORE dispatching: `tracker-list-ready`
+      # already filtered blocking labels and state types (`eligible`), and this
+      # step additionally skips any issue that already has an open or merged PR
+      # on `<branch_prefix><ISSUE_ID>`. W1 re-verifies in-job, but skipping here
+      # keeps the poller from re-dispatching on every tick and burning App-token
+      # dispatches.
+      - name: Select candidates (idempotency re-check + per-tick cap)
+        id: select
+        if: steps.gate.outputs.noop != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # `issues` is rf-ci's compact JSON array (descriptions stripped);
+          # passed opaquely via env and parsed in Python, never interpolated
+          # into shell.
+          ISSUES_JSON: ${{ steps.ready.outputs.issues }}
+          MAX_DISPATCH: ${{ steps.cfg.outputs.linear_poller_max_dispatch }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO_FULL: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          REPO_NAME="${REPO_FULL#*/}"
+          IDS_FILE="$(mktemp "${RUNNER_TEMP:-/tmp/opencode}/poll-dispatch-XXXXXXXX.ids")"
+          # Fail-closed identifier gate: only canonical GitHub-issue numbers or
+          # `<TEAM_KEY>-<N>` Linear identifiers reach the GraphQL lookup.
+          IDENT_RE='^([0-9]+|[A-Z][A-Z0-9_-]*-[0-9]+)$'
+          CANDIDATES=$(python3 - <<'PY'
+          import json, os, sys
+
+          issues = json.loads(os.environ.get("ISSUES_JSON") or "[]")
+          if not isinstance(issues, list):
+              sys.exit("tracker-list-ready `issues` output is not a list")
+          for item in issues:
+              if not isinstance(item, dict) or item.get("eligible") is not True:
+                  continue
+              identifier = str(item.get("identifier") or "")
+              branch = str(item.get("branch") or "")
+              if not identifier or not branch:
+                  continue
+              print(f"{identifier}\t{branch}")
+          PY
+          ) || exit 1
+
+          SELECTED=0
+          SKIPPED=0
+          while IFS=$'\t' read -r IDENT BRANCH; do
+            [ -z "$IDENT" ] && continue
+            if ! printf '%s' "$IDENT" | grep -Eq "$IDENT_RE"; then
+              echo "::warning::Skipping non-canonical issue identifier ${IDENT}" >&2
+              continue
+            fi
+            if [ "$SELECTED" -ge "${MAX_DISPATCH:-5}" ]; then
+              break
+            fi
+            # shellcheck disable=SC2016
+            COUNTS=$(gh api graphql \
+              -f owner="$REPO_OWNER" \
+              -f name="$REPO_NAME" \
+              -f headRefName="$BRANCH" \
+              -f query='query($owner:String!, $name:String!, $headRefName:String!) { repository(owner:$owner, name:$name) { openPrs: pullRequests(headRefName:$headRefName, states:[OPEN], first:1) { totalCount } mergedPrs: pullRequests(headRefName:$headRefName, states:[MERGED], first:1) { totalCount } } }' \
+              --jq '[.data.repository.openPrs.totalCount, .data.repository.mergedPrs.totalCount] | @tsv')
+            IFS=$'\t' read -r OPEN_COUNT MERGED_COUNT <<< "$COUNTS"
+            if [ "$OPEN_COUNT" -gt 0 ] || [ "$MERGED_COUNT" -gt 0 ]; then
+              echo "Skip ${IDENT}: PR already exists for ${BRANCH} (open=${OPEN_COUNT}, merged=${MERGED_COUNT})"
+              SKIPPED=$((SKIPPED + 1))
+              continue
+            fi
+            printf '%s\n' "$IDENT" >> "$IDS_FILE"
+            SELECTED=$((SELECTED + 1))
+          done < <(printf '%s\n' "$CANDIDATES")
+
+          IDS_JSON=$(python3 - "$IDS_FILE" <<'PY'
+          import json, sys
+
+          with open(sys.argv[1], encoding="utf-8") as fh:
+              ids = [line.strip() for line in fh if line.strip()]
+          print(json.dumps(ids))
+          PY
+          )
+          {
+            echo "count=${SELECTED}"
+            echo "skipped=${SKIPPED}"
+            echo "issue_ids=${IDS_JSON}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Mint scoped orchestration token for W1 dispatch
+        id: orchestration-token
+        if: steps.select.outputs.count != '0'
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ vars.WORKER_APP_CLIENT_ID }}
+          private-key: ${{ secrets.WORKER_APP_PRIVATE_KEY }}
+          repositories: ${{ steps.cfg.outputs.repo_name }}
+          permission-contents: read
+          permission-actions: write
+
+      # App-token dispatch ONLY: GitHub suppresses `workflow_dispatch` events
+      # created with `secrets.GITHUB_TOKEN`, which would silently break the
+      # poller (no W1 run would ever start).
+      - name: Dispatch W1 for selected issues
+        id: dispatch
+        if: steps.select.outputs.count != '0'
+        env:
+          GH_TOKEN: ${{ steps.orchestration-token.outputs.token }}
+          ISSUE_IDS: ${{ steps.select.outputs.issue_ids }}
+          WORKFLOW_FILE: issue-to-pr.yml
+          DEFAULT_BRANCH: ${{ steps.cfg.outputs.default_branch }}
+          DISPATCH_COUNT: ${{ steps.select.outputs.count }}
+          SKIP_COUNT: ${{ steps.select.outputs.skipped }}
+        run: |
+          set -euo pipefail
+          DISPATCHED=$(python3 - "$ISSUE_IDS" "$WORKFLOW_FILE" "$DEFAULT_BRANCH" <<'PY'
+          import json, subprocess, sys
+
+          issue_ids, workflow_file, default_branch = sys.argv[1], sys.argv[2], sys.argv[3]
+          ids = json.loads(issue_ids or "[]")
+          for issue_id in ids:
+              subprocess.run(
+                  [
+                      "gh", "workflow", "run", workflow_file,
+                      "--ref", default_branch,
+                      "-f", f"issue_id={issue_id}",
+                  ],
+                  check=True,
+              )
+          print(", ".join(f"`{i}`" for i in ids) or "(none)")
+          PY
+          )
+          {
+            echo "## Linear Intake Poll (W1 scheduler)"
+            echo ""
+            echo "Dispatched W1 for ${DISPATCH_COUNT} issue(s): ${DISPATCHED}"
+            echo "Idempotency skips this tick: ${SKIP_COUNT}"
+          } >> "$GITHUB_STEP_SUMMARY"

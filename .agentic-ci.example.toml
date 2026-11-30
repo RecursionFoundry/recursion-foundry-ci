@@ -74,3 +74,5 @@ question_timeout_seconds = 5400
 # state_done = "Done"
 # Linear state types eligible for autonomous intake:
 # intake_allowed_state_types = ["backlog", "unstarted", "started"]
+# Max W1 dispatches per scheduled Linear intake poller tick (integer >= 1):
+# poller_max_dispatch = 5

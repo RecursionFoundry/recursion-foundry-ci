@@ -728,6 +728,8 @@ def run_cli(
                     "linear_state_in_review": config.linear.state_in_review,
                     "linear_state_needs_human": config.linear.state_needs_human,
                     "linear_state_done": config.linear.state_done,
+                    # Scheduled poller per-tick W1 dispatch cap (PR 3b).
+                    "linear_poller_max_dispatch": config.linear.poller_max_dispatch,
                 },
             )
             return 0
