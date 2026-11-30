@@ -202,7 +202,7 @@ The trusted step validates the sentinel's first line is exactly `<!-- ai-deferre
 
 ### Scheduled poller checkout trust decision (REC-34)
 
-The scheduled poller (`linear-intake-poll.yml`, PR 3b) is **not** a PR workflow: the same-repo fork gate and the PR workflows' dedicated `_control_plane` checkout do not apply. Its checkout is trusted **by construction** — a scheduled run always executes against the default branch, the checkout step never overrides `ref:`, and it keeps `persist-credentials: false`. Pinning this property as a structural-test invariant (rather than adding a `_control_plane` copy) keeps the poller minimal without weakening the control-plane guarantee; if the workflow is ever re-triggered from a mutable context, the invariant fails and the checkout must gain the explicit trusted-ref treatment.
+The scheduled poller (`linear-intake-poll.yml`, PR 3b) is **not** a PR workflow: the same-repo fork gate and the PR workflows' dedicated `_control_plane` checkout do not apply. Its checkout is trusted **by construction** — a scheduled run always executes against the default branch, the checkout step never overrides `ref:`, and it keeps `persist-credentials: false`. Pinning this property as a structural-test invariant (rather than adding a `_control_plane` copy) keeps the poller minimal without weakening the control-plane guarantee. The invariant pins the YAML shape only: if a `ref:` override is ever introduced — **or the workflow gains a trigger that runs it against a non-default ref** (e.g. `push`, or a `workflow_dispatch` against a branch) — the invariant alone does not catch it, and the checkout must gain explicit trusted-ref treatment.
 
 ### Linear webhook bridge requirements (operational)
 

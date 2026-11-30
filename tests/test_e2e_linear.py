@@ -12,8 +12,10 @@ fakes, mirroring what the workflows execute:
 The regression invariant verified at every stage: outcome mirroring NEVER
 re-applies the intake `ready_for_work` label (an outcome mirror that did would
 re-qualify a claimed issue for the scheduled poller) and never removes a
-label — the only sanctioned ready-label re-application is the W6 orphan
-sweep's explicit re-queue of a stranded claim.
+label. Across the whole journey the label is re-applied exactly once by the
+system's sanctioned paths — the W6 orphan sweep's explicit re-queue of a
+stranded claim (the stage-2 re-add is a modeled external writer, immediately
+re-removed and blocked by the state filter).
 """
 
 from __future__ import annotations
@@ -59,7 +61,7 @@ def _tracker_with_state_model() -> FakeIssueTrackerClient:
     a state moves its *type*, exactly like `UrllibLinearClient`."""
     tracker = FakeIssueTrackerClient()
     tracker.state_types = {
-        "Todo": "backlog",
+        "Todo": "unstarted",
         "Backlog": "backlog",
         "In Progress": "started",
         "In Review": "started",
