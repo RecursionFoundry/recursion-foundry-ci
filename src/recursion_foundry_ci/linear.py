@@ -39,8 +39,10 @@ from recursion_foundry_ci.tracker import (
 # maximum page size — and the page math assumes it consistently.
 
 # Linear state *types* whose issues remain actionable. This is an ALLOWLIST:
-# an unrecognized or future state type must not count as open (fail-closed),
-# which also mirrors the default of `LinearConfig.intake_allowed_state_types`.
+# an unrecognized or future state type must not count as open (fail-closed).
+# Independent of `[linear].intake_allowed_state_types` (the intake allowlist
+# excludes "started" for poller claim semantics): a started issue is still
+# open and actionable for mirroring/escalation purposes.
 _OPEN_STATE_TYPES: frozenset[str] = frozenset({"backlog", "unstarted", "started"})
 
 # Linear state *types* that mean an issue is no longer actionable, serialized

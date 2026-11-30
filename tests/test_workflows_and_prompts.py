@@ -514,6 +514,23 @@ def test_poller_scheduled_intake_invariants() -> None:
     # Eligibility comes from tracker-list-ready (blocking labels / state types).
     assert 'get("eligible")' in select_run
 
+    # 4b. The fail-closed identifier gate lives in the PYTHON block (not a
+    #     line-oriented grep, which a multi-line value could bypass on its
+    #     first line): canonical `TEAM-<N>`/numeric identifiers only, with
+    #     fullmatch anchoring and control-character rejection for both the
+    #     identifier and the branch.
+    assert "fullmatch(identifier)" in select_run
+    assert 're.compile(r"^(?:[1-9][0-9]*|[A-Z][A-Z0-9_-]*-[0-9]+)$")' in select_run
+    assert "CONTROL_RE" in select_run
+
+    # 4c. Cap enforcement, not just cap plumbing: the loop stops selecting at
+    #     the configured per-tick cap.
+    assert '-ge "${MAX_DISPATCH:-5}"' in select_run
+
+    # 4d. A tick where every candidate is skipped still emits a step summary
+    #     (the dispatch step is gated off and would write nothing).
+    assert "No dispatchable candidates this tick" in select_run
+
     # 5. Per-tick cap is consumed from the parsed config, not hardcoded.
     assert "linear_poller_max_dispatch" in str(select.get("env") or {})
 
@@ -545,10 +562,56 @@ def test_poller_scheduled_intake_invariants() -> None:
     # The job's own read-scoped GITHUB_TOKEN never dispatches.
     for step in _dispatch_steps():
         assert step.get("env", {}).get("GH_TOKEN") != "${{ secrets.GITHUB_TOKEN }}"
+    # 6b. Mint/dispatch gating must include the EXPLICIT no-op flag: numeric
+    #     casting of a missing `count` output (null -> 0) happens to close the
+    #     gate today, but that is an accident of GitHub's comparison rules —
+    #     the documented no-op contract must be what holds it shut.
+    for gated in (mint, dispatch):
+        assert "steps.gate.outputs.noop != 'true'" in str(gated.get("if") or ""), (
+            f"Step {gated.get('name')!r} must gate on the explicit no-op flag"
+        )
 
     # 7. The poller dispatches W1 (issue-to-pr.yml) with the required input.
     assert dispatch.get("env", {}).get("WORKFLOW_FILE") == "issue-to-pr.yml"
     assert "issue_id=" in str(dispatch.get("run") or "")
+
+    # 8. The job's own token stays read-scoped: no `actions: write` at the
+    #    job level (only the minted App token dispatches).
+    assert "actions: write" not in str(job.get("permissions") or {})
+
+
+def test_w1_claims_issue_before_worker() -> None:
+    """PR 3b cross-workflow invariant: W1 removes the ready label (claim)
+    BEFORE the worker, so the scheduled poller cannot re-dispatch an in-flight
+    issue and cancel-restart the running worker via the concurrency group."""
+    w1 = _load_yaml_if_available(WORKFLOWS_DIR / "issue-to-pr.yml")
+    steps = _iter_steps_from_parsed(w1)
+
+    claim = next(s for s in steps if s.get("id") == "claim")
+    worker = next(s for s in steps if s.get("id") == "worker")
+    steps_list = list(steps)
+    assert steps_list.index(claim) < steps_list.index(worker), (
+        "The claim step must run before the worker so the issue leaves the "
+        "intake pool for the whole worker window"
+    )
+
+    claim_run = str(claim["run"])
+    # Claim REMOVES the ready label (never re-applies it).
+    assert '--remove "$READY_LABEL"' in claim_run
+    assert '--add "$READY_LABEL"' not in claim_run
+    # Linear claim also mirrors the in-progress state (empty config = no-op).
+    assert '--state "$STATE_IN_PROGRESS"' in claim_run
+    # Claim re-verifies the same guard the worker consumes, and the guard's
+    # env wiring carries the tracker credentials (adapter contract).
+    claim_if = str(claim.get("if") or "")
+    assert "steps.idempotency.outputs.skip != 'true'" in claim_if
+    assert "GH_TOKEN" in (claim.get("env") or {})
+    assert "LINEAR_API_KEY" in (claim.get("env") or {})
+
+    # The mirror step keeps its post-PR removal (idempotent no-op after claim)
+    # and still never re-applies the ready label.
+    mirror = next(s for s in steps if s.get("id") == "mirror")
+    assert '--remove "$READY_LABEL"' in str(mirror["run"])
 
 
 def test_app_token_mints_never_request_none_permissions() -> None:

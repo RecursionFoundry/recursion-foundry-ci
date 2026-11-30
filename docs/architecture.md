@@ -163,7 +163,7 @@ Copy `.agentic-ci.example.toml` to `.agentic-ci.toml` at your repository root an
 | `[linear]` | `state_in_review` | `""` (no-op) | Linear state mirrored when a PR enters review (W2) |
 | `[linear]` | `state_needs_human` | `""` (no-op) | Linear state mirrored on `needs-human` escalation |
 | `[linear]` | `state_done` | `""` (no-op) | Linear state mirrored on merge/close completion |
-| `[linear]` | `intake_allowed_state_types` | `["backlog", "unstarted", "started"]` | Linear state *types* from which a `Ready for work` issue is eligible for autonomous intake (the label state machine stays the primary gate; this narrows further) |
+| `[linear]` | `intake_allowed_state_types` | `["backlog", "unstarted"]` | Linear state *types* from which a `Ready for work` issue is eligible for autonomous intake (the label state machine stays the primary gate; this narrows further). `"started"` is excluded by default: W1 claims an issue at dispatch by moving it in-progress, so a started issue must not re-qualify for the scheduled poller |
 | `[linear]` | `poller_max_dispatch` | `5` | Max W1 dispatches per scheduled Linear intake poller tick (integer ≥ 1); bounds agent fan-out per 15-minute cycle |
 
 > **Label renames — what is wired and what is constrained.** `rf-ci validate-config --github-output` emits every configured label name (`label_ai_pr`, `label_needs_human`, …), and all step-level label mutations in W1–W5 consume those outputs, so renaming a label in `[labels]` propagates. Two documented platform constraints remain: (1) job-level `if:` expressions run **before checkout** and cannot read this file, so the five job-level label filters keep the default literals — if you rename a loop label, update those job `if:` expressions too; (2) labels interpolated into REST URL paths (`DELETE …/labels/<name>`) must stay URL-safe (no spaces).
@@ -204,7 +204,7 @@ Authentication for GitHub API commands reads `GH_TOKEN` (fallback: `GITHUB_TOKEN
 | `tracker-comment` | `--issue <id> (--body <text> \| --body-file <path>)` `[--repo owner/name]` | Posts a Markdown comment on a tracker issue (`-` reads either mode's body from stdin). |
 | `tracker-label` | `--issue <id> [--add NAME]... [--remove NAME]...` `[--repo owner/name]` | Idempotent add/remove of tracker labels as separate mutations: re-running the same command converges after transient failures, while a deterministic failure (e.g. unknown label) fails identically on every retry. |
 | `tracker-set-state` | `--issue <id> --state <name>` `[--repo owner/name]` | Transitions a tracker issue to a workflow state (empty string is a no-op when the target state is unconfigured). |
-| `tracker-list-ready` | `[--limit <N>]` `[--repo owner/name]` | Lists open issues carrying `[labels].ready_for_work` (the multi-trigger intake input for W1). |
+| `tracker-list-ready` | `[--limit <N>]` `[--repo owner/name]` | Lists open issues carrying `[labels].ready_for_work` (the scheduled poller's W1-dispatch input). `ai_pr` (work-already-attempted mirror label), `needs_human`, `workflow_changes`, and `[labels].container_labels` all block eligibility. |
 
 ---
 

@@ -133,7 +133,12 @@ class LinearConfig:
     state_done: str = ""
     # Linear state *types* whose issues are eligible for autonomous intake
     # (label-state machine stays the primary gate; this narrows further).
-    intake_allowed_state_types: tuple[str, ...] = ("backlog", "unstarted", "started")
+    # "started" is deliberately excluded: W1 claims an issue at dispatch by
+    # moving it to its in-progress state, and a started issue must not
+    # re-qualify for the scheduled poller even if the claim's label removal
+    # failed (a re-qualified mid-flight issue would cancel in-flight workers
+    # via W1's concurrency group and restart them forever).
+    intake_allowed_state_types: tuple[str, ...] = ("backlog", "unstarted")
     # Max W1 dispatches per scheduled poller tick (PR 3b). Bounds agent fan-out
     # per 15-minute cycle so a bulk-labeled backlog cannot stampede the runner
     # fleet or Linear's rate limits in a single tick.

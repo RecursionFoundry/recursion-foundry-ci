@@ -225,6 +225,45 @@ jobs:
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
 
+      # Claim the issue for intake BEFORE the worker. The scheduled poller
+      # (PR 3b) re-checks eligibility every 15 minutes, keying on the ready
+      # label + absence of an open/merged PR — and W1 only creates its PR
+      # after the (up to 120-minute) worker phase. A label removed only
+      # post-PR would leave every mid-flight issue re-eligible, so each tick
+      # would re-dispatch and the per-issue concurrency group would CANCEL
+      # the in-flight worker and restart it from scratch — forever. Removing
+      # the label here (and mirroring the in-progress state) takes the issue
+      # out of the intake pool for the whole worker window; failed runs add
+      # needs-human (a blocking label) so they never silently re-enter.
+      - name: Claim issue — remove ready label so the issue leaves the intake pool
+        id: claim
+        if: >-
+          steps.preflight.outputs.proceed == 'true' &&
+          steps.idempotency.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          TRACKER_BACKEND: ${{ steps.cfg.outputs.tracker_backend }}
+          ISSUE_ID: ${{ steps.issue.outputs.issue_id }}
+          READY_LABEL: ${{ steps.cfg.outputs.label_ready_for_work }}
+          STATE_IN_PROGRESS: ${{ steps.cfg.outputs.linear_state_in_progress }}
+        run: |
+          set -euo pipefail
+          rf_ci() {
+            rf-ci --config _control_plane/.agentic-ci.toml "$@"
+          }
+          # Best effort, with the same failure semantics as the mirror step:
+          # GitHub 404s on a missing label, Linear fails closed only when the
+          # configured label name does not resolve. The linear state
+          # transition (empty config = documented no-op) is the belt-and-
+          # braces signal: the poller's intake filter excludes started states.
+          if ! rf_ci tracker-label --repo "$GH_REPO" --issue "$ISSUE_ID" --remove "$READY_LABEL" >/dev/null; then
+            echo "::warning::Could not remove '${READY_LABEL}' from tracker issue ${ISSUE_ID} (the poller's started-state intake filter and the idempotency guard still prevent duplicate work)" >&2
+          fi
+          if [ "$TRACKER_BACKEND" = "linear" ]; then
+            rf_ci tracker-set-state --issue "$ISSUE_ID" --state "$STATE_IN_PROGRESS" >/dev/null
+          fi
+
       - name: Run worker agent
         id: worker
         if: steps.preflight.outputs.proceed == 'true' && steps.idempotency.outputs.skip != 'true'
@@ -536,10 +575,11 @@ jobs:
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_requested }}" --method DELETE 2>/dev/null || true
 
       # Mirroring NEVER re-applies the ready-for-work label: the only label
-      # mutation it performs against the intake issue is a REMOVAL, so a
-      # completed W1 run can never re-qualify the issue for intake (the
-      # Phase-3 poller and dispatch bridge are the other re-trigger paths,
-      # and both are absorbed by the idempotency guard above regardless).
+      # mutation it performs against the intake issue is a REMOVAL (usually a
+      # no-op since the pre-worker claim step), so a completed W1 run can
+      # never re-qualify the issue for intake (the Phase-3 poller and
+      # dispatch bridge are the other re-trigger paths, and both are absorbed
+      # by the idempotency guard above regardless).
       - name: Mirror outcome to tracker issue
         id: mirror
         if: >-

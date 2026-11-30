@@ -9,9 +9,17 @@ name: Linear Intake Poll (W1 scheduler)
 # unset, the poller exits 0 with a step-summary note — a misconfigured-but-
 # intentional no-op is a successful tick, never a page.
 #
+# Idempotency across the W1 worker window: W1 claims an issue by removing the
+# ready label (and mirroring its in-progress state) BEFORE the worker runs, so
+# an in-flight issue is no longer listed here and cannot be re-dispatched.
+#
 # App-token dispatch is mandatory: GitHub suppresses `workflow_dispatch`
 # events created with `secrets.GITHUB_TOKEN`, which would silently break the
 # whole poller.
+#
+# NOTE: hosted-runner `*/15` cron schedules are best-effort (GitHub documents
+# delays of 15+ minutes and occasional dropped ticks) — treat the cadence as
+# "at most every 15 minutes", not as a precise timer.
 
 on:
   schedule:
@@ -38,10 +46,6 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
-      # Only the minted App token dispatches (workflow_dispatch via the REST
-      # path needs `actions: write` on the installation); this job's own
-      # GITHUB_TOKEN stays read-scoped and never dispatches.
-      actions: write
     steps:
       - name: Checkout default branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -128,12 +132,20 @@ jobs:
         run: |
           set -euo pipefail
           REPO_NAME="${REPO_FULL#*/}"
-          IDS_FILE="$(mktemp "${RUNNER_TEMP:-/tmp/opencode}/poll-dispatch-XXXXXXXX.ids")"
-          # Fail-closed identifier gate: only canonical GitHub-issue numbers or
-          # `<TEAM_KEY>-<N>` Linear identifiers reach the GraphQL lookup.
-          IDENT_RE='^([0-9]+|[A-Z][A-Z0-9_-]*-[0-9]+)$'
+          IDS_FILE="$(mktemp)"
+          # Fail-closed identifier gate (authoritative, in Python where the
+          # structured data lives): only canonical GitHub-issue numbers or
+          # `<TEAM_KEY>-<N>` Linear identifiers — single-line, no leading
+          # zeros, matching W1's own identifier grammar — are emitted as
+          # candidates. Anything else is dropped with a stderr warning and
+          # never reaches a shell variable or the GraphQL lookup.
           CANDIDATES=$(python3 - <<'PY'
-          import json, os, sys
+          import json, os, re, sys
+
+          # Numeric form aligned with W1's identifier grammar (no leading
+          # zeros); Linear identifiers are system-generated `TEAM-<N>`.
+          IDENT_RE = re.compile(r"^(?:[1-9][0-9]*|[A-Z][A-Z0-9_-]*-[0-9]+)$")
+          CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
           issues = json.loads(os.environ.get("ISSUES_JSON") or "[]")
           if not isinstance(issues, list):
@@ -145,6 +157,18 @@ jobs:
               branch = str(item.get("branch") or "")
               if not identifier or not branch:
                   continue
+              if not IDENT_RE.fullmatch(identifier):
+                  print(
+                      f"skipping non-canonical issue identifier {identifier!r}",
+                      file=sys.stderr,
+                  )
+                  continue
+              if CONTROL_RE.search(branch):
+                  print(
+                      f"skipping issue {identifier!r}: branch name contains control characters",
+                      file=sys.stderr,
+                  )
+                  continue
               print(f"{identifier}\t{branch}")
           PY
           ) || exit 1
@@ -153,10 +177,6 @@ jobs:
           SKIPPED=0
           while IFS=$'\t' read -r IDENT BRANCH; do
             [ -z "$IDENT" ] && continue
-            if ! printf '%s' "$IDENT" | grep -Eq "$IDENT_RE"; then
-              echo "::warning::Skipping non-canonical issue identifier ${IDENT}" >&2
-              continue
-            fi
             if [ "$SELECTED" -ge "${MAX_DISPATCH:-5}" ]; then
               break
             fi
@@ -190,10 +210,23 @@ jobs:
             echo "skipped=${SKIPPED}"
             echo "issue_ids=${IDS_JSON}"
           } >> "$GITHUB_OUTPUT"
+          # Observability for the most common steady state: a tick where every
+          # candidate was skipped (or none were eligible) still gets a summary
+          # — the dispatch step below is gated off and would write nothing.
+          if [ "$SELECTED" -eq 0 ]; then
+            {
+              echo "## Linear Intake Poll (W1 scheduler)"
+              echo ""
+              echo "No dispatchable candidates this tick (eligible candidates skipped by idempotency/cap: ${SKIPPED})."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Mint scoped orchestration token for W1 dispatch
         id: orchestration-token
-        if: steps.select.outputs.count != '0'
+        # Explicit no-op gate first: never rely on numeric casting of a
+        # missing `count` output (null coerces to 0, but that is an accident
+        # of GitHub's comparison rules, not the documented no-op contract).
+        if: steps.gate.outputs.noop != 'true' && steps.select.outputs.count != '0'
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         with:
           client-id: ${{ vars.WORKER_APP_CLIENT_ID }}
@@ -207,7 +240,7 @@ jobs:
       # poller (no W1 run would ever start).
       - name: Dispatch W1 for selected issues
         id: dispatch
-        if: steps.select.outputs.count != '0'
+        if: steps.gate.outputs.noop != 'true' && steps.select.outputs.count != '0'
         env:
           GH_TOKEN: ${{ steps.orchestration-token.outputs.token }}
           ISSUE_IDS: ${{ steps.select.outputs.issue_ids }}

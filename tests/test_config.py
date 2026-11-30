@@ -163,14 +163,13 @@ def test_tracker_and_linear_defaults_when_omitted() -> None:
     assert cfg.linear.state_in_review == ""
     assert cfg.linear.state_needs_human == ""
     assert cfg.linear.state_done == ""
-    assert cfg.linear.intake_allowed_state_types == ("backlog", "unstarted", "started")
+    assert cfg.linear.intake_allowed_state_types == ("backlog", "unstarted")
     assert cfg.linear.poller_max_dispatch == 5
     raw = cfg.to_dict()
     assert raw["tracker"] == {"backend": "github"}
     assert raw["linear"]["intake_allowed_state_types"] == [
         "backlog",
         "unstarted",
-        "started",
     ]
 
 

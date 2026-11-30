@@ -1180,6 +1180,11 @@ def run_cli(
             blocking_labels = {
                 config.labels.needs_human,
                 config.labels.workflow_changes,
+                # `ai_pr` is stamped on the tracker issue at PR creation (W1
+                # mirror) and intentionally never removed: a PR that was later
+                # closed unmerged must not silently re-enter the intake pool
+                # and re-loop every poller tick (work was already attempted).
+                config.labels.ai_pr,
                 *config.labels.container_labels,
             }
             allowed_state_types = set(config.linear.intake_allowed_state_types)
