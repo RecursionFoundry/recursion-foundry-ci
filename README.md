@@ -1,13 +1,13 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg" />
-    <img alt="recursion-foundry-ci — fail-closed autonomous PR loops for GitHub Actions" src="docs/assets/banner-light.svg" width="880">
+    <img alt="recursion-foundry-ci — fail-closed state machine for software factories on your existing stack" src="docs/assets/banner-light.svg" width="880">
   </picture>
 </p>
 
 <p align="center">
-  <strong>Label an issue. Get a reviewed, CI-green pull request.<br>
-  Humans stay at the merge and escalation decisions — nowhere else.</strong>
+  <strong>Turn your existing stack into a fail-closed software factory.<br>
+  Humans stay at the merge and escalation gates — nowhere else.</strong>
 </p>
 
 <p align="center">
@@ -26,10 +26,10 @@
 </p>
 
 <p align="center">
-  <a href="#why-recursion-foundry-ci">Why</a> ·
-  <a href="#how-it-works">How it works</a> ·
+  <a href="#what-it-is">What it is</a> ·
+  <a href="#plugs-into-your-stack">Stack</a> ·
   <a href="#the-state-machine-w1w6">State machine</a> ·
-  <a href="#production-edge-cases">Edge cases</a> ·
+  <a href="#why-fail-closed-matters">Why fail-closed</a> ·
   <a href="#configuration">Configuration</a> ·
   <a href="#quickstart">Quickstart</a> ·
   <a href="#security-posture">Security</a> ·
@@ -38,28 +38,51 @@
 
 ---
 
-## Why `recursion-foundry-ci`?
+## What It Is
 
-Autonomous coding-agent pipelines tend to work in screenshots and fall over in production. The failure modes are well known and unglamorous: `GITHUB_TOKEN` non-recursion deadlocks, silent LLM stream drops that exit `0` without a verdict, stale `APPROVED` reviews landing after new commits, `workflow_run` blind spots in watchdogs, TOCTOU webhook races, and "pwn request" supply-chain exposure.
+`recursion-foundry-ci` is a **deterministic, fail-closed state machine** — not another proprietary platform or hosted control plane. The state machine (`rf-ci` + workflows `W1`–`W6`) is the product: it sits in the middle of the tools your team already uses, driven by your issue tracker, routing questions and escalations through your chat tool, running your chosen agent harness and models, and landing CI-green, independently reviewed PRs in GitHub.
 
-`recursion-foundry-ci` is engineered against exactly those failure modes — fail-closed by construction, not patched on after the fact — in two clean layers:
+```text
+┌────────────────────────┐      ┌───────────────────────────┐      ┌─────────────────────────┐
+│     Issue Tracker      │      │ Fail-Closed State Machine │      │    Human-in-the-Loop    │
+│ GitHub Issues · Linear │─────▶│    rf-ci + W1–W6 Loops    │◀────▶│ Slack · Telegram · Hook │
+│  (Intake & Mirroring)  │◀ sync│  Dual-App non-recursive & │ Q&A &│  GitHub Comments · Noop │
+└────────────────────────┘      │   fail-closed escalation  │alerts└─────────────────────────┘
+                                └─────────────┬─────────────┘
+                                              │
+                                              ▼
+                  ┌───────────────────────────────────────────────────────┐
+                  │              GitHub PRs & GitHub Actions              │
+                  │   github-hosted ubuntu-latest · self-hosted K8s ARC   │
+                  │                                                       │
+                  │  Agent Harness: OpenCode · Claude Code · Codex · CLI  │
+                  │  Models: OpenAI-compat gateway (OpenCode) · CLI auth  │
+                  └───────────────────────────────────────────────────────┘
+```
 
-1. **A zero-dependency Python 3.11+ state-machine engine (`rf-ci`)** built strictly on the standard library (`tomllib`, `urllib`, `json`, `re`, `argparse`, `dataclasses`, `datetime`) with automatic `Link: rel="next"` pagination, fail-closed error handling, and 100% offline-testable pure decision functions.
-2. **A 6-workflow (`W1`–`W6`) dual-App GitHub Actions architecture** that runs out of the box on GitHub-hosted `ubuntu-latest` VMs — plus a battle-tested self-hosted Kubernetes ARC reference (`deploy/arc/`) hardened with default-deny NetworkPolicies and Pod Security Admission.
+**The 30-second lifecycle:** someone labels an issue `Ready for work` in your tracker, and the state machine takes over:
+
+1. **Implement (`W1`)** — a worker agent implements the issue on `agent/issue-N` (or `agent/issue-TEAM-N` for Linear) and opens an `ai-pr` pull request.
+2. **Verify (`W5`)** — required CI checks must be green; red CI gets an automated fix within a bounded retry budget before review is requested.
+3. **Independent Review (`W2` → `W3` → `W4`)** — an independent reviewer agent reviews the diff, the worker addresses `CHANGES_REQUESTED` feedback, and an approval is only accepted if the reviewed SHA still equals the live PR head.
+4. **Merge or Escalate** — the PR lands on `ai-approved` for a human to merge, or fails closed to `needs-human` (and notifies your HITL channel / mirrors back to your tracker) the moment any guard cannot prove the next step is safe.
+
+> [!TIP]
+> Runs out of the box on GitHub-hosted `ubuntu-latest` VMs — no Kubernetes or self-hosted runners required. The self-hosted ARC reference is strictly optional (see [Optional: Self-Hosted Kubernetes ARC Runners](#optional-self-hosted-kubernetes-arc-runners)).
 
 ---
 
-## How it works
+## Plugs Into Your Stack
 
-**The 30-second version:** someone applies `Ready for work` to an issue, and the loop takes over:
+Keep your issue tracker, your chat tool, your agent harness, and your models. Swap pieces via `.agentic-ci.toml` and repository variables without rewriting the orchestration loop:
 
-1. **Implement (W1)** — a worker agent implements the issue on `agent/issue-N` and opens an `ai-pr` pull request.
-2. **Verify (W5)** — required CI checks must be green; red CI gets an automated fix within a bounded retry budget before review is requested.
-3. **Review (W2 → W3 → W4)** — an independent reviewer agent reviews the diff, the worker addresses `CHANGES_REQUESTED` feedback, and an approval is only accepted if the reviewed SHA still equals the live PR head.
-4. **Merge or escalate** — the PR lands on `ai-approved` for a human to merge, or fails closed to `needs-human` the moment any guard cannot prove the next step is safe.
-
-> [!TIP]
-> Runs entirely on GitHub-hosted `ubuntu-latest` VMs — no Kubernetes or self-hosted runners required. The self-hosted ARC reference is strictly optional (see [Optional: Self-Hosted Kubernetes ARC Runners](#optional-self-hosted-kubernetes-arc-runners)).
+| Layer | Supported Today | Planned / Adapter-Ready | Notes |
+| --- | --- | --- | --- |
+| **Issue Trackers** *(Intake & Mirroring)* | **GitHub Issues**, **Linear** | **Jira** | Clean `IssueTrackerClient` protocol in [`src/recursion_foundry_ci/tracker.py`](src/recursion_foundry_ci/tracker.py). See [Optional: Linear Issue-Tracker Intake](#optional-linear-issue-tracker-intake). |
+| **Human-in-the-Loop** *(Questions & Escalations)* | **Slack** *(interactive)*, **Telegram** *(interactive)*, **GitHub Comments**, **Generic Webhook** *(notify — works with Discord webhooks today)*, **Noop** | Native interactive **Discord** adapter | Configured via `[hitl].backend` in [Configuration](#configuration). |
+| **Agent Harnesses / Runtimes** | **OpenCode**, **Claude Code**, **Codex**, **`custom-command`** *(built into `run-agent`; wire `custom-command:` in your workflow step to invoke any CLI harness today, including `pi` and `agy` / Antigravity CLI)* | Native runtime adapters for **`pi`** and **`agy`** *(Antigravity CLI)* | Built into [`.github/actions/run-agent/action.yml`](.github/actions/run-agent/action.yml). Shipped `W1`–`W5` select runtime/model via `AGENT_RUNTIME` / `AGENT_MODEL` / `REVIEWER_MODEL` repo variables (`claude-code` and `codex` expect their CLIs on `PATH`). |
+| **Models & Gateways** | **OpenAI-compatible gateways** (LiteLLM, direct providers, self-hosted) via `LLM_BASE_URL` / `LLM_API_KEY` on **OpenCode** (and `custom-command`); **CLI-native provider/auth** on **Claude Code** & **Codex** | — | Configured via `LLM_BASE_URL`, `LLM_API_KEY`, `AGENT_MODEL`, and `REVIEWER_MODEL` (or each CLI's own provider/auth config). |
+| **Code Forge & CI Execution** | **GitHub PRs + GitHub Actions** (`ubuntu-latest` or self-hosted Kubernetes ARC) | — | The forge/CI layer is GitHub-native today while the decision engine (`rf-ci`) is decoupled. |
 
 ---
 
@@ -157,7 +180,14 @@ Each node in the diagram maps to a concrete, self-contained GitHub Actions workf
 
 ---
 
-## Production Edge Cases
+## Why Fail-Closed Matters
+
+Most software factory demos work in screenshots and fall over in production. The failure modes are well known and unglamorous: `GITHUB_TOKEN` non-recursion deadlocks, silent LLM stream drops that exit `0` without a verdict, stale `APPROVED` reviews landing after new commits, `workflow_run` blind spots in watchdogs, TOCTOU webhook races, and "pwn request" supply-chain exposure.
+
+`recursion-foundry-ci` is engineered against exactly those failure modes — fail-closed by construction, not patched on after the fact — in two clean layers:
+
+1. **A zero-dependency Python 3.11+ state-machine engine (`rf-ci`)** built strictly on the standard library (`tomllib`, `urllib`, `json`, `re`, `argparse`, `dataclasses`, `datetime`) with automatic `Link: rel="next"` pagination, fail-closed error handling, and 100% offline-testable pure decision functions.
+2. **A 6-workflow (`W1`–`W6`) dual-App GitHub Actions architecture** that runs out of the box on GitHub-hosted `ubuntu-latest` VMs — plus a battle-tested self-hosted Kubernetes ARC reference (`deploy/arc/`) hardened with default-deny NetworkPolicies and Pod Security Admission.
 
 Every guard below is implemented in `src/recursion_foundry_ci/`, verified offline by `pytest`, and documented in depth in [`docs/architecture.md`](docs/architecture.md). The five pillars:
 
@@ -194,7 +224,10 @@ Everything behavioral lives in one declarative file, `.agentic-ci.toml` (see [`.
 
 ```toml
 [agent]
-runtime = "opencode"         # pluggable agent runtime (invoked per workflow)
+# Note: shipped W1–W5 workflows currently select runtime/model via the
+# AGENT_RUNTIME, AGENT_MODEL, and REVIEWER_MODEL repository variables
+# (defaulting to "opencode"); these TOML fields are schema-validated defaults.
+runtime = "opencode"         # opencode | claude-code | codex | custom-command
 model   = ""                 # optional model override
 
 [hitl]
@@ -221,7 +254,7 @@ The full schema — including `[labels]`, `[bots]`, `[tracker]`/`[linear]`, and 
 
 #### OpenCode runtime notes
 
-When `[agent].runtime = "opencode"`, the agent's OpenCode configuration is rendered from the trusted control-plane template `.opencode/opencode.ci.template.json` (`LLM_BASE_URL` / `LLM_API_KEY` supply the gateway endpoint and key). Two constraints learned during production bring-up:
+When using the OpenCode runtime (`AGENT_RUNTIME = "opencode"`, the default), the agent's OpenCode configuration is rendered from the trusted control-plane template `.opencode/opencode.ci.template.json` (`LLM_BASE_URL` / `LLM_API_KEY` supply the gateway endpoint and key). Two constraints learned during production bring-up:
 
 - **Use a non-reserved provider id.** `openai-compatible` is an OpenCode-reserved id and yields an **empty model registry**; register your OpenAI-compatible gateway under a custom id such as `litellm`.
 - **Declare gateway models explicitly.** Runtime `/models` discovery is unreliable in clean CI environments (it only works locally when your maintainer auth state masks the gap), so list every model in the template's `providers.<id>.models` block.
@@ -285,10 +318,10 @@ Create and install two dedicated GitHub Apps on your repository (exact permissio
 | `WORKER_APP_PRIVATE_KEY` | Secret | ✅ | Worker App private key (PEM) |
 | `REVIEWER_APP_CLIENT_ID` | Variable | ✅ | Reviewer GitHub App client ID |
 | `REVIEWER_APP_PRIVATE_KEY` | Secret | ✅ | Reviewer App private key (PEM) |
-| `LLM_API_KEY` | Secret | ✅ | Spend-capped, model-scoped LLM API key (see [`SECURITY.md`](SECURITY.md)) |
+| `LLM_API_KEY` | Secret | ✅ (OpenCode) | Spend-capped, model-scoped LLM API key (required for OpenCode / OpenAI-compatible gateways; Claude Code & Codex use their own CLI auth — see [`SECURITY.md`](SECURITY.md)) |
 | `HITL_BACKEND` | Variable | — | Override HITL backend: `github_comment` / `slack` / `telegram` / `webhook` / `noop` |
 | `SLACK_BOT_TOKEN`, `SLACK_CHANNEL_ID` | Secrets | — | Slack HITL notifications + interactive `hitl-ask` (bot scopes: `chat:write`, `channels:history` / `groups:history`) |
-| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | Secrets | — | Telegram HITL notifications |
+| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | Secrets | — | Telegram HITL notifications + interactive `hitl-ask` |
 | `HITL_WEBHOOK_URL` | Secret | — | Webhook HITL notifications |
 | `LINEAR_API_KEY` | Secret | — | Linear API key (`[tracker].backend = "linear"` only; see [Optional: Linear Issue-Tracker Intake](#optional-linear-issue-tracker-intake)). Wired only to trusted `rf-ci` steps — never to the agent runtime |
 | `LLM_BASE_URL` | Variable | — | OpenAI-compatible LLM gateway |

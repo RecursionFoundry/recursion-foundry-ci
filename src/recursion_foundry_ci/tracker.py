@@ -1,10 +1,11 @@
-"""Pluggable issue-tracker abstraction for GitHub Issues (and, later, Linear).
+"""Pluggable issue-tracker abstraction for GitHub Issues, Linear, and future trackers.
 
 The state machine consumes tracker operations (issue lookup, ready-label
 listing, comments, labels, workflow states) through the `IssueTrackerClient`
-protocol so the loop can be driven from GitHub Issues today and Linear issues
-without changing the W1–W6 modules. GitHub PRs, checks, and reviews stay
-strictly on `GitHubClient`; only issue-tracker operations route here.
+protocol so the loop can be driven from GitHub Issues, Linear, or future
+adapters (such as Jira) without changing the W1–W6 modules. GitHub PRs,
+checks, and reviews stay strictly on `GitHubClient`; only issue-tracker
+operations route here.
 """
 
 from __future__ import annotations
