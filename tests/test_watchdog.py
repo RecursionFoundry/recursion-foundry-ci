@@ -270,6 +270,8 @@ def _linear_config(sample_config: Config) -> Config:
             team_key="REC",
             worker_author_name="rf-ci-worker",
             state_needs_human="Needs Human",
+            # The dispatchable state the sweep restores on re-qualification.
+            state_ready="Backlog",
         ),
     )
 
@@ -291,6 +293,32 @@ def _seed_stuck(fake_client: FakeGitHubClient, pr_number: int, ident: str) -> No
     fake_client.check_runs[f"sha-{pr_number}"] = []
     fake_client.issue_events[pr_number] = []
     fake_client.comments[pr_number] = []
+
+
+def test_watchdog_scan_github_backend_report_shape_unchanged(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    """Adversarial-review L1: on the default GitHub backend, the REC-41
+    fields stay neutral — no mirror target derivation, no sweep, and no
+    linear_mirror_error — so existing JSON consumers see the legacy shape."""
+    fake_client.prs[10] = _stuck_pr(10)
+    fake_client.reviews[10] = _cr_reviews(OLD_TS)
+    fake_client.workflow_runs_by_sha["sha-10"] = []
+    fake_client.workflow_runs_by_branch["agent/issue-10"] = []
+    fake_client.check_runs["sha-10"] = []
+    fake_client.issue_events[10] = []
+    fake_client.comments[10] = []
+
+    report = run_watchdog_scan(fake_client, "org/repo", sample_config, dry_run=False, now=NOW)
+    cand = next(c for c in report.candidates if c.pr_number == 10)
+    assert cand.linked_issue_id is None
+    assert cand.linear_mirror_error is None
+    assert report.orphan_sweep is None
+    payload = report.to_dict()
+    assert payload["orphan_sweep"] is None
+    for c in payload["candidates"]:
+        assert c["linked_issue_id"] is None
+        assert c["linear_mirror_error"] is None
 
 
 def test_watchdog_linear_sync_mirrors_stuck_pr_to_tracker_issue(
@@ -403,12 +431,15 @@ def test_watchdog_linear_sync_skipped_without_linked_issue(
     assert tracker.added_labels == []
 
 
-def _orphan_response(open_count: int, merged_count: int) -> dict[str, object]:
+def _orphan_response(
+    open_count: int, merged_count: int, closed_count: int = 0
+) -> dict[str, object]:
     return {
         "data": {
             "repository": {
                 "openPrs": {"totalCount": open_count},
                 "mergedPrs": {"totalCount": merged_count},
+                "closedPrs": {"totalCount": closed_count},
             }
         }
     }
@@ -427,9 +458,17 @@ def test_orphan_sweep_requeues_stranded_claim_once(
     assert report.skipped_reason == ""
     cand = report.candidates[0]
     assert cand.action == "requeue"
-    # Remove the claim marker FIRST, then re-apply the intake label.
-    assert tracker.removed_labels == [("REC-42", "ai-pr")]
+    assert cand.state_reset is True
+    # Adversarial-review H1: the claim lives in a *started* state (W1's claim
+    # mirror) that the poller will never dispatch — re-qualification MUST
+    # restore a dispatchable state, or the issue strands permanently,
+    # poller-invisible and sweep-blind.
+    assert tracker.state_transitions == [("REC-42", "Backlog")]
+    # Adversarial-review M1/M2 ordering (fake records one list per mutation
+    # type, so ordering is asserted by the count of each): ready label added,
+    # loop-bound marker comment posted, `ai_pr` claim marker removed last.
     assert tracker.added_labels == [("REC-42", ["Ready for work"])]
+    assert tracker.removed_labels == [("REC-42", "ai-pr")]
     assert len(tracker.posted_comments) == 1
     assert tracker.posted_comments[0][1].startswith(MARKER_MIRROR_REQUEUED)
 
@@ -478,6 +517,144 @@ def test_orphan_sweep_skips_open_and_merged_prs(
     assert tracker.removed_labels == []
 
 
+def test_orphan_sweep_skips_deliberately_closed_pr(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    """Adversarial-review H2: a closed-unmerged PR is a deliberate human
+    decision (W4 approved-then-closed, maintainer abandoned the attempt);
+    `ai_pr` is documented to never be removed for exactly this reason, so the
+    sweep must skip instead of re-qualifying over it."""
+    config = _linear_config(sample_config)
+    tracker = FakeIssueTrackerClient()
+    tracker.issues["REC-42"] = make_tracker_issue("REC-42", labels=("ai-pr", "ai-approved"))
+    fake_client.graphql_responses = [_orphan_response(0, 0, closed_count=1)]
+
+    report = run_orphan_sweep(fake_client, tracker, "org/repo", config, dry_run=False, now=NOW)
+
+    assert report.candidates[0].action == "skip_closed_pr"
+    assert report.candidates[0].closed_prs == 1
+    assert tracker.added_labels == []
+    assert tracker.removed_labels == []
+    assert tracker.posted_comments == []
+
+
+def test_orphan_sweep_skips_blocking_labels(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    """Blocking labels mean a human or the state machine already owns the
+    issue (needs-human escalation, workflow-changes hold, container rollup);
+    auto re-qualification must never override them."""
+    config = _linear_config(sample_config)
+    tracker = FakeIssueTrackerClient()
+    tracker.issues["REC-42"] = make_tracker_issue("REC-42", labels=("ai-pr", "needs-human"))
+    tracker.issues["REC-43"] = make_tracker_issue("REC-43", labels=("ai-pr", "workflow-changes"))
+    tracker.issues["REC-44"] = make_tracker_issue("REC-44", labels=("ai-pr", "epic"))
+    fake_client.graphql_responses = [_orphan_response(0, 0)] * 3
+
+    report = run_orphan_sweep(fake_client, tracker, "org/repo", config, dry_run=False, now=NOW)
+
+    assert [c.action for c in report.candidates] == ["skip_blocking_label"] * 3
+    assert tracker.added_labels == []
+    assert tracker.removed_labels == []
+
+
+def test_orphan_sweep_skips_already_escalated_marker(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    """A needs-human mirror marker means the issue was already escalated
+    through the mirroring channel (a label removal by a human must not
+    trigger a re-queue override of that escalation)."""
+    config = _linear_config(sample_config)
+    tracker = FakeIssueTrackerClient()
+    tracker.issues["REC-42"] = make_tracker_issue("REC-42", labels=("ai-pr",))
+    tracker.comments["REC-42"] = [
+        {
+            "id": 1,
+            "body": f"{MARKER_MIRROR_NEEDS_HUMAN}\nprevious escalation",
+            "user": {"login": "rf-ci-worker"},
+        }
+    ]
+    fake_client.graphql_responses = [_orphan_response(0, 0)]
+
+    report = run_orphan_sweep(fake_client, tracker, "org/repo", config, dry_run=False, now=NOW)
+
+    assert report.candidates[0].action == "skip_already_escalated"
+    assert tracker.added_labels == []
+    assert tracker.removed_labels == []
+
+
+def test_orphan_sweep_escalates_when_no_dispatchable_state_is_configured(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    """Adversarial-review H1 fail-safe: re-queuing an issue stuck in a
+    *started* state WITHOUT `[linear].state_ready` would strand it
+    permanently (poller-invisible, sweep-blind) — escalate instead."""
+    config = replace(
+        _linear_config(sample_config),
+        linear=LinearConfig(
+            team_key="REC", worker_author_name="rf-ci-worker", state_needs_human="Needs Human"
+        ),
+    )
+    tracker = FakeIssueTrackerClient()
+    tracker.issues["REC-42"] = make_tracker_issue("REC-42", labels=("ai-pr",))
+    fake_client.graphql_responses = [_orphan_response(0, 0)]
+
+    report = run_orphan_sweep(fake_client, tracker, "org/repo", config, dry_run=False, now=NOW)
+
+    assert report.candidates[0].action == "escalate_no_dispatchable_state"
+    assert tracker.added_labels == [("REC-42", ["needs-human"])]
+    assert tracker.removed_labels == []  # ai_pr stays: keeps blocking intake
+    assert tracker.state_transitions == [("REC-42", "Needs Human")]
+
+
+def test_orphan_sweep_continues_after_mid_sweep_mutation_failure(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    """Adversarial-review M3: a per-candidate tracker mutation failure is
+    recorded on that candidate and the sweep continues with the rest."""
+    config = _linear_config(sample_config)
+    tracker = FakeIssueTrackerClient()
+    tracker.issues["REC-42"] = make_tracker_issue("REC-42", labels=("ai-pr",))
+    tracker.issues["REC-43"] = make_tracker_issue("REC-43", labels=("ai-pr",))
+    # REC-42's tracker mutations fail (issue-keyed); REC-43 requeues fine.
+    tracker.issue_errors["REC-42"] = LinearAPIError("Linear 429 rate limited")
+    fake_client.graphql_responses = [_orphan_response(0, 0)] * 2
+
+    report = run_orphan_sweep(fake_client, tracker, "org/repo", config, dry_run=False, now=NOW)
+
+    assert [c.action for c in report.candidates] == ["error", "requeue"]
+    assert "rate limited" in (report.candidates[0].error or "")
+    # REC-43 was still evaluated and re-qualified.
+    assert ("REC-43", ["Ready for work"]) in tracker.added_labels
+    assert tracker.removed_labels == [("REC-43", "ai-pr")]
+
+
+def test_orphan_sweep_skipped_after_just_finished_long_w1_run(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    """Adversarial-review L3b: a long W1 run that JUST finished has a recent
+    `updated_at` even though `created_at` is older than the grace window —
+    the sweep pauses instead of racing W1's failure escalation."""
+    config = _linear_config(sample_config)
+    tracker = FakeIssueTrackerClient()
+    tracker.issues["REC-42"] = make_tracker_issue("REC-42", labels=("ai-pr",))
+    fake_client.workflow_runs_by_branch[config.repo.default_branch] = [
+        {
+            "path": ".github/workflows/issue-to-pr.yml",
+            "status": "completed",
+            "conclusion": "failure",
+            # Created before the grace cutoff, updated moments ago.
+            "created_at": OLD_TS,
+            "updated_at": RECENT_TS,
+        }
+    ]
+
+    report = run_orphan_sweep(fake_client, tracker, "org/repo", config, dry_run=False, now=NOW)
+
+    assert report.skipped_reason == "recent_w1_activity"
+    assert tracker.added_labels == []
+
+
 def test_orphan_sweep_skipped_on_recent_w1_activity(
     fake_client: FakeGitHubClient, sample_config: Config
 ) -> None:
@@ -513,10 +690,12 @@ def test_orphan_sweep_dry_run_reports_without_mutations(
     report = run_orphan_sweep(fake_client, tracker, "org/repo", config, dry_run=True, now=NOW)
 
     assert report.candidates[0].action == "requeue"
+    assert report.candidates[0].state_reset is True
     assert report.dry_run is True
     assert tracker.added_labels == []
     assert tracker.removed_labels == []
     assert tracker.posted_comments == []
+    assert tracker.state_transitions == []
 
 
 def test_orphan_sweep_fail_closed_on_non_canonical_identifier(

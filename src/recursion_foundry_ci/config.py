@@ -131,6 +131,14 @@ class LinearConfig:
     state_in_review: str = ""
     state_needs_human: str = ""
     state_done: str = ""
+    # Dispatchable state the W6 orphan sweep restores when re-qualifying a
+    # stranded claim (REC-41). W1's claim moves an issue to a *started* state
+    # and the poller only dispatches `intake_allowed_state_types`, so a
+    # re-queue that does not reset the state strands the issue permanently
+    # (label present, poller-invisible, sweep-blind). Empty = no-op: the
+    # sweep then escalates instead of re-queuing any issue stuck in a
+    # non-intake state (fail-safe, never a silent strand).
+    state_ready: str = ""
     # Linear state *types* whose issues are eligible for autonomous intake
     # (label-state machine stays the primary gate; this narrows further).
     # "started" is deliberately excluded: W1 claims an issue at dispatch by
@@ -486,6 +494,7 @@ def parse_config(data: dict[str, Any]) -> Config:
             "state_in_review",
             "state_needs_human",
             "state_done",
+            "state_ready",
             "intake_allowed_state_types",
             "poller_max_dispatch",
         },
@@ -526,6 +535,7 @@ def parse_config(data: dict[str, Any]) -> Config:
             linear_raw, "state_needs_human", "", "linear", allow_empty=True
         ),
         state_done=_expect_str(linear_raw, "state_done", "", "linear", allow_empty=True),
+        state_ready=_expect_str(linear_raw, "state_ready", "", "linear", allow_empty=True),
         intake_allowed_state_types=_expect_str_list(
             linear_raw,
             "intake_allowed_state_types",

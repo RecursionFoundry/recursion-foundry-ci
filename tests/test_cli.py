@@ -584,7 +584,9 @@ def _write_linear_cfg(tmp_path: Path, *, team_key: str = "REC") -> Path:
         '[checks]\nrequired = ["Guardrails"]\n'
         '[hitl]\nbackend = "noop"\n'
         '[tracker]\nbackend = "linear"\n'
-        f'[linear]\nteam_key = "{team_key}"\nworker_author_name = "rf-ci-worker"\n',
+        f'[linear]\nteam_key = "{team_key}"\nworker_author_name = "rf-ci-worker"\n'
+        'state_needs_human = "Needs Human"\nstate_in_review = "In Review"\n'
+        'state_ready = "Backlog"\n',
         encoding="utf-8",
     )
     return cfg

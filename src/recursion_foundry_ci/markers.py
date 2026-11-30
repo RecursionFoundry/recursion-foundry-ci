@@ -29,8 +29,12 @@ MARKER_WATCHDOG_FLAGGED = "<!-- ai-watchdog-flagged -->"
 # linked tracker issue — mirroring the GitHub markers blindly would both leak
 # GitHub semantics into the tracker and let marker counts from unrelated
 # escalations silence a fresh mirror. Counted WITHOUT author filtering on the
-# tracker (see mirroring.py): posting requires tracker write access, which is
-# already a stronger trust boundary than the marker itself.
+# tracker (see mirroring.py). Trade-off (weaker than the GitHub-side filter):
+# ANY workspace member with comment access can post a marker and (a) suppress
+# future mirror COMMENTS (label/state mutations stay unconditional and
+# idempotent, so an escalation can never be silenced) or (b) flip one
+# orphan-sweep requeue into a needs-human escalation — both effects are
+# advisory/conservative and require interactive tracker write access.
 MARKER_MIRROR_NEEDS_HUMAN = "<!-- rf-ci-mirror-needs-human -->"
 MARKER_MIRROR_APPROVED = "<!-- rf-ci-mirror-approved -->"
 # Orphan-sweep (W6) markers on the linked tracker issue: the re-queue marker

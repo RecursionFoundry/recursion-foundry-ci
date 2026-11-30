@@ -74,6 +74,10 @@ question_timeout_seconds = 5400
 # state_in_review = "In Review"
 # state_needs_human = "Needs Human"
 # state_done = "Done"
+# Dispatchable state the W6 orphan sweep restores when re-qualifying a
+# stranded claim (set it when you configure state_in_progress, or the sweep
+# escalates instead of re-queuing started-state issues):
+# state_ready = "Backlog"
 # Linear state types eligible for autonomous intake ("started" is excluded by
 # default: W1 claims an issue at dispatch, and a started issue must not
 # re-qualify for the scheduled poller):

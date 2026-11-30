@@ -231,13 +231,19 @@ def evaluate_watchdog_candidate(
     cutoff = current_time - timedelta(minutes=config.limits.watchdog_grace_minutes)
 
     # Linked tracker issue (REC-41 mirror target) parsed from the head branch.
+    # Linear backend only: the mirror is Linear-only, and this keeps the
+    # GitHub-backend candidate report shape byte-identical to pre-REC-41.
     # Pure derivation: no API call, no failure path (unknown backend raises in
     # extract_linked_issue_id, which is a config invariant checked elsewhere).
-    linked_issue_id = extract_linked_issue_id(
-        branch,
-        config.repo.branch_prefix,
-        tracker_backend=config.tracker.backend,
-        linear_team_key=config.linear.team_key,
+    linked_issue_id = (
+        extract_linked_issue_id(
+            branch,
+            config.repo.branch_prefix,
+            tracker_backend=config.tracker.backend,
+            linear_team_key=config.linear.team_key,
+        )
+        if config.tracker.backend == "linear"
+        else None
     )
 
     state = str(pr_data.get("state") or "")
@@ -637,11 +643,13 @@ def run_watchdog_scan(
 # invisible to the poller (no ready label) and to W2-W5 (no PR).
 #
 # The sweep scans tracker issues carrying the `ai_pr` label whose
-# `<branch_prefix><ID>` branch has NO open and NO merged PR, then:
-#   * first detection  -> re-qualify: remove `ai_pr`, re-apply the ready
-#     label, and post a marker-gated requeue comment (the ONE sanctioned
+# `<branch_prefix><ID>` branch has NO open, merged, or closed PR (a closed
+# PR is a deliberate human decision — never re-qualified over it), then:
+#   * first detection  -> re-qualify: restore a dispatchable workflow state
+#     when needed (`[linear].state_ready`), re-apply the ready label, post a
+#     marker-gated requeue comment, and remove `ai_pr` (the ONE sanctioned
 #     ready-label re-application — it un-strands intake, it is not an
-#     outcome mirror), or
+#     outcome mirror; an unconfigured `state_ready` escalates instead), or
 #   * later detection  -> escalate to needs-human (a re-queued claim that
 #     stranded again must not loop forever).
 #
@@ -663,8 +671,12 @@ class OrphanCandidate:
     branch: str
     open_prs: int = 0
     merged_prs: int = 0
+    closed_prs: int = 0
     requeue_marker_count: int = 0
     action: str = "none"
+    # True when the re-queue also restored a dispatchable workflow state
+    # (`[linear].state_ready`).
+    state_reset: bool = False
     error: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -673,8 +685,10 @@ class OrphanCandidate:
             "branch": self.branch,
             "open_prs": self.open_prs,
             "merged_prs": self.merged_prs,
+            "closed_prs": self.closed_prs,
             "requeue_marker_count": self.requeue_marker_count,
             "action": self.action,
+            "state_reset": self.state_reset,
             "error": self.error,
         }
 
@@ -741,12 +755,19 @@ def _has_recent_w1_activity(
     for run in runs:
         path = str(run.get("path") or "")
         if not path.endswith("issue-to-pr.yml"):
+            # Coupled to the W1 workflow filename: renaming the file without
+            # updating this check fails the guard OPEN (sweep proceeds while
+            # a W1 run may be in flight).
             continue
         status = str(run.get("status") or "").lower()
         if status in active_statuses:
             return "recent_w1_activity"
         if status == "completed" and _is_after_cutoff(
-            run.get("created_at") or run.get("updated_at"), cutoff
+            # `updated_at` (not `created_at`): a long W1 run that JUST
+            # finished has a recent updated_at, so the sweep pauses one more
+            # window instead of racing W1's own failure escalation.
+            run.get("updated_at") or run.get("created_at"),
+            cutoff,
         ):
             return "recent_w1_activity"
     return ""
@@ -757,8 +778,56 @@ _PR_EXISTENCE_QUERY = (
     "repository(owner:$owner, name:$name) { "
     "openPrs: pullRequests(headRefName:$headRefName, states:[OPEN], first:1) { totalCount } "
     "mergedPrs: pullRequests(headRefName:$headRefName, states:[MERGED], first:1) { totalCount } "
+    "closedPrs: pullRequests(headRefName:$headRefName, states:[CLOSED], first:1) { totalCount } "
     "} }"
 )
+
+
+def format_orphan_escalation_comment(
+    issue_id: str,
+    branch: str,
+    *,
+    reason: str,
+) -> str:
+    """Build the marker-first-line needs-human escalation comment for a sweep."""
+    return "\n".join(
+        [
+            MARKER_MIRROR_NEEDS_HUMAN,
+            f"Watchdog (W6) orphan sweep: tracker issue `{issue_id}` and branch `{branch}`.",
+            "",
+            reason,
+            "Escalating to needs-human instead of re-queuing.",
+        ]
+    )
+
+
+def _orphan_escalate(
+    tracker: IssueTrackerClient,
+    config: Config,
+    *,
+    issue_id: str,
+    branch: str,
+    reason: str,
+    needs_human_marker_count: int,
+    dry_run: bool,
+) -> str | None:
+    """Perform the sweep's needs-human escalation (idempotent re-assertions,
+    marker-gated comment). Returns an error string on tracker failure, None
+    on success; no-ops entirely in dry run."""
+    if dry_run:
+        return None
+    try:
+        tracker.add_labels(issue_id, [config.labels.needs_human])
+        if config.linear.state_needs_human:
+            tracker.set_workflow_state(issue_id, config.linear.state_needs_human)
+        if needs_human_marker_count == 0:
+            tracker.post_issue_comment(
+                issue_id,
+                format_orphan_escalation_comment(issue_id, branch, reason=reason),
+            )
+    except TrackerAPIError as exc:
+        return str(exc)
+    return None
 
 
 def run_orphan_sweep(
@@ -772,11 +841,33 @@ def run_orphan_sweep(
 ) -> OrphanSweepReport:
     """Scan `ai_pr`-claimed tracker issues for stranded claims and re-queue them.
 
-    Read-only when `dry_run`; otherwise performs the sanctioned re-queue
-    (add ready label + marker comment) or the needs-human escalation for
-    repeat detections. Raises `TrackerAPIError`/`GitHubAPIError` on listing
-    failures (the caller decides the policy); per-candidate failures are
-    recorded on the candidate.
+    Read-only when `dry_run`. Listing failures raise (the caller decides the
+    policy); every per-candidate failure — GraphQL lookup, comment read, or
+    tracker mutation — is recorded on that candidate and the sweep continues
+    with the remaining ones.
+
+    Re-qualification decision tree (rec-41 adversarial-review hardening):
+
+    * an OPEN PR means the claim is healthy -> `skip_open_pr`;
+    * a MERGED PR means the work landed; moving the tracker issue to done is
+      an outcome decision (human-owned) -> `skip_merged_pr`;
+    * a CLOSED (unmerged) PR means a human deliberately ended the attempt —
+      auto re-qualification must never override that decision ->
+      `skip_closed_pr`;
+    * blocking labels (`needs_human`, `workflow_changes`, `ai-approved`,
+      container labels) mean a human or the state machine already owns the
+      issue -> `skip_blocking_label`;
+    * an existing needs-human mirror marker means the issue was already
+      escalated through the mirroring channel -> `skip_already_escalated`;
+    * a requeue marker means this sweep already re-qualified the claim once
+      and it stranded again -> escalate instead of looping;
+    * otherwise re-qualify: restore a dispatchable workflow state when the
+      issue sits in a non-intake state (`[linear].state_ready`; escalating
+      instead when unconfigured — a re-queue without a state reset would be
+      poller-invisible and sweep-blind forever), re-apply the ready label,
+      post the marker-gated requeue comment, and only then remove `ai_pr`
+      (the intermediate `ready + ai_pr` state is poller-blocked but
+      sweep-visible, so every crash window converges on a later pass).
     """
     current_time = (now or datetime.now(UTC)).astimezone(UTC)
     cutoff = current_time - timedelta(minutes=config.limits.watchdog_grace_minutes)
@@ -796,6 +887,13 @@ def run_orphan_sweep(
         )
 
     owner, _, name = repo.partition("/")
+    allowed_state_types = set(config.linear.intake_allowed_state_types)
+    blocking_labels = {
+        config.labels.needs_human,
+        config.labels.workflow_changes,
+        config.labels.approved,
+        *config.labels.container_labels,
+    }
     candidates: list[OrphanCandidate] = []
 
     for issue in claimed:
@@ -822,6 +920,7 @@ def run_orphan_sweep(
             repository = (data.get("data") or {}).get("repository") or {}
             open_prs = int((repository.get("openPrs") or {}).get("totalCount") or 0)
             merged_prs = int((repository.get("mergedPrs") or {}).get("totalCount") or 0)
+            closed_prs = int((repository.get("closedPrs") or {}).get("totalCount") or 0)
         except (GitHubAPIError, TypeError, ValueError, AttributeError) as exc:
             candidates.append(
                 OrphanCandidate(issue_id=issue_id, branch=branch, action="error", error=str(exc))
@@ -835,20 +934,40 @@ def run_orphan_sweep(
                     branch=branch,
                     open_prs=open_prs,
                     merged_prs=merged_prs,
+                    closed_prs=closed_prs,
                     action="skip_open_pr",
                 )
             )
             continue
         if merged_prs > 0:
-            # A merged PR means the work landed; moving the tracker issue to
-            # done is an outcome decision (human-owned), not recovery.
             candidates.append(
                 OrphanCandidate(
                     issue_id=issue_id,
                     branch=branch,
                     merged_prs=merged_prs,
+                    closed_prs=closed_prs,
                     action="skip_merged_pr",
                 )
+            )
+            continue
+        if closed_prs > 0:
+            # A closed-unmerged PR is a deliberate human decision (W4
+            # approved-then-closed, or a maintainer abandoning the attempt).
+            # `ai_pr` is documented to never be removed for exactly this
+            # reason; the sweep must not re-qualify over it.
+            candidates.append(
+                OrphanCandidate(
+                    issue_id=issue_id,
+                    branch=branch,
+                    closed_prs=closed_prs,
+                    action="skip_closed_pr",
+                )
+            )
+            continue
+
+        if blocking_labels & set(issue.labels):
+            candidates.append(
+                OrphanCandidate(issue_id=issue_id, branch=branch, action="skip_blocking_label")
             )
             continue
 
@@ -861,55 +980,112 @@ def run_orphan_sweep(
             continue
 
         requeue_count = count_marker(comments, MARKER_MIRROR_REQUEUED)
-        if requeue_count == 0:
-            # First detection: re-qualify. Order: remove the ai_pr claim
-            # marker FIRST (mirroring tracker-label's remove-first rationale —
-            # the intermediate state is "temporarily invisible", never a
-            # double-dispatch), then re-apply the ready label, then post the
-            # idempotency marker comment. A crash mid-sequence converges on
-            # the next sweep pass.
-            if not dry_run:
-                tracker.remove_label(issue_id, config.labels.ai_pr)
-                tracker.add_labels(issue_id, [config.labels.ready_for_work])
-                tracker.post_issue_comment(
-                    issue_id, format_orphan_requeue_comment(issue_id, branch)
-                )
+        needs_human_count = count_marker(comments, MARKER_MIRROR_NEEDS_HUMAN)
+
+        if needs_human_count > 0:
+            # Already escalated through the mirror channel; the marker means
+            # the needs-human label was applied at escalation time.
             candidates.append(
                 OrphanCandidate(
                     issue_id=issue_id,
                     branch=branch,
                     requeue_marker_count=requeue_count,
+                    action="skip_already_escalated",
+                )
+            )
+            continue
+
+        state_type = issue.state_type
+        if requeue_count == 0:
+            state_reset_needed = state_type not in allowed_state_types
+            if state_reset_needed and not config.linear.state_ready:
+                # Fail-safe: re-queuing without a state reset would leave the
+                # issue poller-invisible (started states are excluded from
+                # intake) and sweep-blind (ai_pr removed) — escalate instead
+                # of silently stranding.
+                error = _orphan_escalate(
+                    tracker,
+                    config,
+                    issue_id=issue_id,
+                    branch=branch,
+                    reason=(
+                        "The issue is claimed but sits in a non-intake workflow "
+                        "state and `[linear].state_ready` is unconfigured, so it "
+                        "cannot be re-qualified safely."
+                    ),
+                    needs_human_marker_count=needs_human_count,
+                    dry_run=dry_run,
+                )
+                candidates.append(
+                    OrphanCandidate(
+                        issue_id=issue_id,
+                        branch=branch,
+                        requeue_marker_count=requeue_count,
+                        action=("error" if error else "escalate_no_dispatchable_state"),
+                        error=error,
+                    )
+                )
+                continue
+            if not dry_run:
+                try:
+                    if state_reset_needed:
+                        tracker.set_workflow_state(issue_id, config.linear.state_ready)
+                    # Add-first ordering (adversarial-review M1): the
+                    # intermediate `ready + ai_pr` state is poller-BLOCKED
+                    # (ai_pr is in the poller's blocking set) but still
+                    # sweep-VISIBLE, so every crash window either converges
+                    # (next pass re-queues again) or escalates (marker
+                    # present) — never invisible to both.
+                    tracker.add_labels(issue_id, [config.labels.ready_for_work])
+                    # The marker comment comes BEFORE the claim-marker
+                    # removal (adversarial-review M2): the marker is the
+                    # loop bound, so it must be the most durable write.
+                    tracker.post_issue_comment(
+                        issue_id, format_orphan_requeue_comment(issue_id, branch)
+                    )
+                    tracker.remove_label(issue_id, config.labels.ai_pr)
+                except TrackerAPIError as exc:
+                    candidates.append(
+                        OrphanCandidate(
+                            issue_id=issue_id,
+                            branch=branch,
+                            requeue_marker_count=requeue_count,
+                            action="error",
+                            error=f"requeue mutation failed: {exc}",
+                        )
+                    )
+                    continue
+            candidates.append(
+                OrphanCandidate(
+                    issue_id=issue_id,
+                    branch=branch,
+                    requeue_marker_count=requeue_count,
+                    state_reset=state_reset_needed,
                     action="requeue",
                 )
             )
             continue
 
         # Repeat detection: a re-queued claim stranded again — escalate
-        # instead of looping. Best-effort re-assertions (idempotent), with a
-        # marker-gated escalation comment.
-        needs_human_count = count_marker(comments, MARKER_MIRROR_NEEDS_HUMAN)
-        if not dry_run:
-            tracker.add_labels(issue_id, [config.labels.needs_human])
-            if config.linear.state_needs_human:
-                tracker.set_workflow_state(issue_id, config.linear.state_needs_human)
-            if needs_human_count == 0:
-                tracker.post_issue_comment(
-                    issue_id,
-                    "\n".join(
-                        [
-                            MARKER_MIRROR_NEEDS_HUMAN,
-                            f"Watchdog (W6) orphan sweep: tracker issue `{issue_id}` was "
-                            f"re-qualified for `{branch}` but no pull request exists for that "
-                            "branch. Escalating to needs-human instead of re-queuing again.",
-                        ]
-                    ),
-                )
+        # instead of looping. Idempotent re-assertions, marker-gated comment.
+        error = _orphan_escalate(
+            tracker,
+            config,
+            issue_id=issue_id,
+            branch=branch,
+            reason=(
+                "The claim was re-qualified once, but no pull request exists for this branch again."
+            ),
+            needs_human_marker_count=needs_human_count,
+            dry_run=dry_run,
+        )
         candidates.append(
             OrphanCandidate(
                 issue_id=issue_id,
                 branch=branch,
                 requeue_marker_count=requeue_count,
-                action="escalate",
+                action="error" if error else "escalate",
+                error=error,
             )
         )
 

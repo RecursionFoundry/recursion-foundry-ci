@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import secrets
@@ -789,6 +790,9 @@ def run_cli(
                     "linear_state_in_review": config.linear.state_in_review,
                     "linear_state_needs_human": config.linear.state_needs_human,
                     "linear_state_done": config.linear.state_done,
+                    # Dispatchable state the W6 orphan sweep restores on
+                    # re-qualification (REC-41; empty = escalate instead).
+                    "linear_state_ready": config.linear.state_ready,
                     # Scheduled poller per-tick W1 dispatch cap (PR 3b).
                     "linear_poller_max_dispatch": config.linear.poller_max_dispatch,
                 },
@@ -1090,16 +1094,27 @@ def run_cli(
                     if tracker_client is not None
                     else _LazyIssueTrackerClient(lambda: create_issue_tracker(config))
                 )
-            report = run_watchdog_scan(
-                gh,
-                repo,
-                config,
-                dry_run=args.dry_run,
-                notify_callback=(
-                    None if (args.dry_run or backend_name == "github_comment") else _notify
-                ),
-                tracker_client=scan_tracker,
-            )
+            try:
+                report = run_watchdog_scan(
+                    gh,
+                    repo,
+                    config,
+                    dry_run=args.dry_run,
+                    notify_callback=(
+                        None if (args.dry_run or backend_name == "github_comment") else _notify
+                    ),
+                    tracker_client=scan_tracker,
+                )
+            except WatchdogAllFetchesFailedError:
+                # Fail-loud stays (a lost escalation must page), but a failing
+                # PR scan must not disable orphan recovery: run the
+                # independent sweep best-effort before re-raising. Its
+                # mutations are marker-gated/idempotent, and the next healthy
+                # tick reports them.
+                if scan_tracker is not None:
+                    with contextlib.suppress(Exception):
+                        run_orphan_sweep(gh, scan_tracker, repo, config, dry_run=args.dry_run)
+                raise
             if scan_tracker is not None:
                 try:
                     sweep = run_orphan_sweep(
