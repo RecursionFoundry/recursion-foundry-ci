@@ -338,7 +338,29 @@ def test_issue_preflight_tracker_client_linear_guards(
         state_type="started",
         labels=("Ready for work",),
     )
-    res_ok = check_issue_preflight(fake_tracker, "org/repo", "REC-42", linear_config)
+    # "started" is excluded from the DEFAULT intake allowlist (PR 3b claim
+    # semantics: an issue W1 claimed is in a started state and must never
+    # re-qualify, even via a stray dispatch) — preflight blocks it.
+    res_started = check_issue_preflight(fake_tracker, "org/repo", "REC-42", linear_config)
+    assert res_started.proceed is False
+    assert res_started.reason == "disallowed_state_type:started"
+
+    # Operators can re-allow started states explicitly via config.
+    override_config = Config(
+        repo=sample_config.repo,
+        bots=sample_config.bots,
+        labels=sample_config.labels,
+        checks=sample_config.checks,
+        limits=sample_config.limits,
+        security=sample_config.security,
+        agent=sample_config.agent,
+        hitl=sample_config.hitl,
+        tracker=TrackerConfig(backend="linear"),
+        linear=LinearConfig(
+            team_key="REC", intake_allowed_state_types=("backlog", "unstarted", "started")
+        ),
+    )
+    res_ok = check_issue_preflight(fake_tracker, "org/repo", "REC-42", override_config)
     assert res_ok.proceed is True
     assert res_ok.issue_id == "REC-42"
     assert res_ok.issue_number is None
@@ -368,24 +390,28 @@ def test_issue_preflight_tracker_client_linear_guards(
     assert res_not_open.reason == "issue_not_open:Canceled"
 
     # Missing ready label, needs-human, container, workflow-changes (label order).
-    fake_tracker.issues["REC-45"] = make_tracker_issue("REC-45", labels=())
+    # state_type="unstarted" keeps these fixtures on the label guards: the new
+    # default intake allowlist excludes "started", which would shadow them.
+    fake_tracker.issues["REC-45"] = make_tracker_issue("REC-45", state_type="unstarted", labels=())
     assert check_issue_preflight(fake_tracker, "org/repo", "REC-45", linear_config).reason == (
         "missing_label:Ready for work"
     )
 
     fake_tracker.issues["REC-46"] = make_tracker_issue(
-        "REC-46", labels=("Ready for work", "needs-human")
+        "REC-46", state_type="unstarted", labels=("Ready for work", "needs-human")
     )
     res_nh = check_issue_preflight(fake_tracker, "org/repo", "REC-46", linear_config)
     assert res_nh.reason == "blocked_label:needs-human"
 
-    fake_tracker.issues["REC-47"] = make_tracker_issue("REC-47", labels=("Ready for work", "epic"))
+    fake_tracker.issues["REC-47"] = make_tracker_issue(
+        "REC-47", state_type="unstarted", labels=("Ready for work", "epic")
+    )
     res_epic = check_issue_preflight(fake_tracker, "org/repo", "REC-47", linear_config)
     assert res_epic.needs_container_guidance is True
     assert res_epic.matched_container_labels == ("epic",)
 
     fake_tracker.issues["REC-48"] = make_tracker_issue(
-        "REC-48", labels=("Ready for work", "workflow-changes")
+        "REC-48", state_type="unstarted", labels=("Ready for work", "workflow-changes")
     )
     res_wf = check_issue_preflight(fake_tracker, "org/repo", "REC-48", linear_config)
     assert res_wf.reason == "workflow_changes:workflow-changes"

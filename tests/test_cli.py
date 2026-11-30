@@ -852,6 +852,16 @@ def test_cli_tracker_subcommands_end_to_end(
         state_type="unstarted",
         labels=("Ready for work", "epic"),
     )
+    # Work-already-attempted signal (F5 fix): W1's mirror stamps `ai_pr` on the
+    # tracker issue at PR creation and nothing removes it, so an issue whose
+    # PR was later closed unmerged must not re-enter the intake pool.
+    fake_tracker.issues["REC-45"] = make_tracker_issue(
+        "REC-45",
+        title="Closed-PR retry loop candidate",
+        state_name="Todo",
+        state_type="unstarted",
+        labels=("Ready for work", "ai-pr"),
+    )
 
     # 1. tracker-get-issue (including multi-line $GITHUB_OUTPUT heredoc safety)
     get_out = tmp_path / "get_out.txt"
@@ -1064,6 +1074,9 @@ def test_cli_tracker_subcommands_end_to_end(
     assert json.loads(out)["noop"] is True
 
     # 5. tracker-list-ready (re-add Ready for work to REC-38 to inspect poller shape)
+    # Earlier sections left REC-38 carrying the `ai-pr` mirror label; strip it
+    # so the issue is intake-eligible for the poller-shape assertions below.
+    fake_tracker.remove_label("REC-38", "ai-pr")
     fake_tracker.add_labels("REC-38", ["Ready for work"])
     ready_out = tmp_path / "ready_out.txt"
     code, out, err = _invoke(
@@ -1083,14 +1096,17 @@ def test_cli_tracker_subcommands_end_to_end(
     assert ready_json["tracker_backend"] == "linear"
     assert ready_json["branch_prefix"] == "agent/"
     assert ready_json["default_branch"] == "main"
-    assert ready_json["count"] == 2
+    assert ready_json["count"] == 3
     by_id = {item["identifier"]: item for item in ready_json["issues"]}
     assert by_id["REC-38"]["branch"] == "agent/REC-38"
     assert by_id["REC-38"]["eligible"] is True
     assert by_id["REC-39"]["branch"] == "agent/REC-39"
     # REC-39 carries container label "epic", so poller sees eligible=False.
     assert by_id["REC-39"]["eligible"] is False
-    assert "count=2\n" in ready_out.read_text(encoding="utf-8")
+    # REC-45 carries the work-already-attempted `ai-pr` mirror label: its PR
+    # may have been closed unmerged, but it must not re-enter the intake pool.
+    assert by_id["REC-45"]["eligible"] is False
+    assert "count=3\n" in ready_out.read_text(encoding="utf-8")
     # $GITHUB_OUTPUT excludes unbounded attacker-writable descriptions (the
     # 2500-item pagination cap times an unbounded body could blow past
     # GitHub's ~1 MB step-output budget); stdout JSON keeps them.

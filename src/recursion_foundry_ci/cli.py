@@ -728,6 +728,8 @@ def run_cli(
                     "linear_state_in_review": config.linear.state_in_review,
                     "linear_state_needs_human": config.linear.state_needs_human,
                     "linear_state_done": config.linear.state_done,
+                    # Scheduled poller per-tick W1 dispatch cap (PR 3b).
+                    "linear_poller_max_dispatch": config.linear.poller_max_dispatch,
                 },
             )
             return 0
@@ -1178,6 +1180,11 @@ def run_cli(
             blocking_labels = {
                 config.labels.needs_human,
                 config.labels.workflow_changes,
+                # `ai_pr` is stamped on the tracker issue at PR creation (W1
+                # mirror) and intentionally never removed: a PR that was later
+                # closed unmerged must not silently re-enter the intake pool
+                # and re-loop every poller tick (work was already attempted).
+                config.labels.ai_pr,
                 *config.labels.container_labels,
             }
             allowed_state_types = set(config.linear.intake_allowed_state_types)
