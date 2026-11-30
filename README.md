@@ -7,7 +7,7 @@
 
 <p align="center">
   <strong>Turn your existing stack into a fail-closed software factory.<br>
-  Humans stay at the merge and escalation gates — nowhere else.</strong>
+  Autonomous from <code>Ready for work</code> to <code>ai-approved</code> — failing closed to a human whenever safety can't be proved.</strong>
 </p>
 
 <p align="center">
@@ -60,12 +60,12 @@
                   └───────────────────────────────────────────────────────┘
 ```
 
-**The 30-second lifecycle:** someone labels an issue `Ready for work` in your tracker, and the state machine takes over:
+**The 30-second lifecycle:** an issue is labeled `Ready for work` in your tracker (by a human, triage rule, or upstream agent), and the state machine takes over:
 
 1. **Implement (`W1`)** — a worker agent implements the issue on `agent/issue-N` (or `agent/issue-TEAM-N` for Linear) and opens an `ai-pr` pull request.
 2. **Verify (`W5`)** — required CI checks must be green; red CI gets an automated fix within a bounded retry budget before review is requested.
 3. **Independent Review (`W2` → `W3` → `W4`)** — an independent reviewer agent reviews the diff, the worker addresses `CHANGES_REQUESTED` feedback, and an approval is only accepted if the reviewed SHA still equals the live PR head.
-4. **Merge or Escalate** — the PR lands on `ai-approved` for a human to merge, or fails closed to `needs-human` (and notifies your HITL channel / mirrors back to your tracker) the moment any guard cannot prove the next step is safe.
+4. **Ready to Merge or Escalate** — the PR lands on `ai-approved` ready for your merge policy (human merge, merge queue, or auto-merge), or fails closed to `needs-human` (and notifies your HITL channel / mirrors back to your tracker) the moment any guard cannot prove the next step is safe.
 
 > [!TIP]
 > Runs out of the box on GitHub-hosted `ubuntu-latest` VMs — no Kubernetes or self-hosted runners required. The self-hosted ARC reference is strictly optional (see [Optional: Self-Hosted Kubernetes ARC Runners](#optional-self-hosted-kubernetes-arc-runners)).
@@ -102,7 +102,7 @@ flowchart TD
     classDef human    fill:#334155,stroke:#1e293b,color:#ffffff,stroke-width:1.5px
 
     %% ── Entry ──────────────────────────────────────────────────────────
-    Start(["Human adds<br/><b>Ready for work</b>"]):::human
+    Start(["Issue labeled<br/><b>Ready for work</b>"]):::human
     Start -->|"preflight-issue passes"| W1
     Start -.->|"container /<br/>workflow-changes"| NeedsHuman
 
@@ -134,7 +134,7 @@ flowchart TD
 
     %% ── Approval & Merge Path ──────────────────────────────────────────
     Approved(["<b>ai-approved</b><br/><i>live_head_sha == review_commit_id</i>"]):::approved
-    Merged(["Human merges PR"]):::human
+    Merged(["PR merged<br/><i>human · merge queue · auto-merge</i>"]):::human
 
     W4 -->|"SHA matches"| Approved
     Approved --> Merged
