@@ -47,39 +47,29 @@ It deliberately separates two harness layers:
 - **Foundry harness (outer loop):** `recursion-foundry-ci` (`rf-ci` + `W1`–`W6`) — turns issues into CI-green, independently reviewed, merge-ready PRs, deterministically and fail-closed.
 - **Agent harness (inner loop):** your coding agent runtime (`OpenCode`, `Claude Code`, `Codex`, or a custom CLI) — turns a prompt and repository checkout into code edits.
 
-```text
-┌──────────────────────────────────────┐
-│            Issue Tracker             │
-│        GitHub Issues · Linear        │
-│         (Intake & Mirroring)         │
-└───────────────────┬──────────────────┘
-                    ▲
-                    │ sync
-                    ▼
-┌──────────────────────────────────────┐
-│     Foundry Harness (Outer Loop)     │
-│      Deterministic, fail-closed      │
-│    state machine (rf-ci + W1–W6)     │
-└───┬───────────────────┬──────────────┘
-    │                   ▲
-    │                   │ Q&A & alerts
-    │                   ▼
-    │     ┌────────────────────────────┐
-    │     │     Human-in-the-Loop      │
-    │     │  Slack · Telegram · Hook   │
-    │     │   GitHub Comments · Noop   │
-    │     └────────────────────────────┘
-    ▼
-┌──────────────────────────────────────┐
-│     GitHub PRs & GitHub Actions      │
-│    github-hosted ubuntu-latest ·     │
-│         self-hosted K8s ARC          │
-│                                      │
-│     Agent Harness (Inner Loop):      │
-│ OpenCode · Claude Code · Codex · CLI │
-│    Models: OpenAI-compat gateway     │
-│     (OpenCode) · CLI-native auth     │
-└──────────────────────────────────────┘
+```mermaid
+flowchart TD
+    %% ── Layer Palette (light + dark mode legible) ──────────────────────
+    classDef tracker fill:#0f766e,stroke:#115e59,color:#ffffff,stroke-width:2px
+    classDef foundry fill:#1d4ed8,stroke:#1e40af,color:#ffffff,stroke-width:2px
+    classDef hitl    fill:#334155,stroke:#1e293b,color:#ffffff,stroke-width:2px
+    classDef forge   fill:#475569,stroke:#334155,color:#ffffff,stroke-width:2px
+    classDef inner   fill:#6d28d9,stroke:#5b21b6,color:#ffffff,stroke-width:2px
+
+    Tracker["<b>Issue Tracker</b><br/>GitHub Issues · Linear<br/><i>(Intake & Mirroring)</i>"]:::tracker
+    Foundry["<b>Foundry Harness (Outer Loop)</b><br/>Deterministic, fail-closed<br/>state machine (rf-ci + W1–W6)"]:::foundry
+    HITL["<b>Human-in-the-Loop</b><br/>Slack · Telegram · Hook<br/>GitHub Comments · Noop"]:::hitl
+
+    subgraph Forge ["GitHub PRs & GitHub Actions"]
+        direction TB
+        Runners["github-hosted ubuntu-latest · self-hosted K8s ARC"]:::forge
+        Agent["<b>Agent Harness (Inner Loop)</b><br/>OpenCode · Claude Code · Codex · CLI<br/><i>Models: OpenAI-compat gateway (OpenCode) · CLI-native auth</i>"]:::inner
+        Runners --> Agent
+    end
+
+    Tracker <-->|"sync"| Foundry
+    Foundry <-->|"Q&A & alerts"| HITL
+    Foundry --> Runners
 ```
 
 **The 30-second lifecycle:** an issue is labeled `Ready for work` in your tracker (by a human, triage rule, or upstream agent), and the foundry harness takes over:
