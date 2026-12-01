@@ -403,6 +403,11 @@ def test_watchdog_scan_does_not_double_post_with_github_comment_backend(
     import recursion_foundry_ci.cli as cli_mod
     from tests.test_watchdog import _cr_reviews, _stuck_pr
 
+    # Agents running pytest from inside the run-agent runtime inherit
+    # RF_CI_HITL_BACKEND (the orchestrator's HITL wiring); that env override
+    # must not leak in and change this test's github_comment backend contract.
+    monkeypatch.delenv("RF_CI_HITL_BACKEND", raising=False)
+
     calls: list[tuple[object, ...]] = []
 
     fake_client.prs[77] = _stuck_pr(77)

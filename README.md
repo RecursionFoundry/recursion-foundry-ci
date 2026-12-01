@@ -48,20 +48,38 @@ It deliberately separates two harness layers:
 - **Agent harness (inner loop):** your coding agent runtime (`OpenCode`, `Claude Code`, `Codex`, or a custom CLI) — turns a prompt and repository checkout into code edits.
 
 ```text
-┌────────────────────────┐      ┌─────────────────────────────────┐      ┌─────────────────────────┐
-│     Issue Tracker      │      │  Foundry Harness (Outer Loop)   │      │    Human-in-the-Loop    │
-│ GitHub Issues · Linear │─────▶│   Deterministic, fail-closed    │◀────▶│ Slack · Telegram · Hook │
-│  (Intake & Mirroring)  │◀ sync│  state machine (rf-ci + W1–W6)  │ Q&A &│  GitHub Comments · Noop │
-└────────────────────────┘      └────────────────┬────────────────┘alerts└─────────────────────────┘
-                                                 │
-                                                 ▼
-                ┌──────────────────────────────────────────────────────────────────┐
-                │                   GitHub PRs & GitHub Actions                    │
-                │        github-hosted ubuntu-latest · self-hosted K8s ARC         │
-                │                                                                  │
-                │ Agent Harness (Inner Loop): OpenCode · Claude Code · Codex · CLI │
-                │ Models: OpenAI-compat gateway (OpenCode) · CLI auth              │
-                └──────────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────┐
+│            Issue Tracker             │
+│        GitHub Issues · Linear        │
+│         (Intake & Mirroring)         │
+└───────────────────┬──────────────────┘
+                    ▲
+                    │ sync
+                    ▼
+┌──────────────────────────────────────┐
+│     Foundry Harness (Outer Loop)     │
+│      Deterministic, fail-closed      │
+│    state machine (rf-ci + W1–W6)     │
+└───┬───────────────────┬──────────────┘
+    │                   ▲
+    │                   │ Q&A & alerts
+    │                   ▼
+    │     ┌────────────────────────────┐
+    │     │     Human-in-the-Loop      │
+    │     │  Slack · Telegram · Hook   │
+    │     │   GitHub Comments · Noop   │
+    │     └────────────────────────────┘
+    ▼
+┌──────────────────────────────────────┐
+│     GitHub PRs & GitHub Actions      │
+│    github-hosted ubuntu-latest ·     │
+│         self-hosted K8s ARC          │
+│                                      │
+│     Agent Harness (Inner Loop):      │
+│ OpenCode · Claude Code · Codex · CLI │
+│    Models: OpenAI-compat gateway     │
+│     (OpenCode) · CLI-native auth     │
+└──────────────────────────────────────┘
 ```
 
 **The 30-second lifecycle:** an issue is labeled `Ready for work` in your tracker (by a human, triage rule, or upstream agent), and the foundry harness takes over:
