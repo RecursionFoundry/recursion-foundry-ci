@@ -293,6 +293,8 @@ def create_issue_tracker(
     `backend = "github"` wraps `github_client` (or builds `UrllibGitHubClient`
     from env when omitted); `backend = "linear"` builds `UrllibLinearClient`
     from `LINEAR_API_KEY` and the `[linear]` settings (team scoping, API URL).
+    `backend = "jira"` raises fail-closed: `[jira]` settings are validated by
+    `parse_config` ahead of the adapter, but no Jira client exists yet.
     """
     backend = config.tracker.backend
     if backend == "github":
@@ -325,6 +327,18 @@ def create_issue_tracker(
         return UrllibLinearClient.from_env(
             team_key=config.linear.team_key,
             api_url=config.linear.api_url,
+        )
+    if backend == "jira":
+        # Interim fail-closed branch: `[jira]` config validation ships ahead
+        # of the client adapter so operators can stage settings, but no Jira
+        # client exists yet. Rejecting here with a dedicated message avoids
+        # the catch-all below, whose "expected one of (github, jira, linear)"
+        # text would self-contradict by listing jira as expected while
+        # rejecting it.
+        raise TrackerAPIError(
+            '[tracker].backend = "jira" is not implemented yet: [jira] config '
+            "validation accepts staged settings, but the Jira client adapter "
+            "has not shipped; working backends are (github, linear)"
         )
     # A Config built programmatically bypasses parse_config validation; never
     # fall back to a different backend silently (fail-closed).
