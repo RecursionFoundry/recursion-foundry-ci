@@ -7,8 +7,9 @@ from typing import Any
 
 import pytest
 
-from recursion_foundry_ci.config import LinearConfig, TrackerConfig
+from recursion_foundry_ci.config import JiraConfig, LinearConfig, TrackerConfig
 from recursion_foundry_ci.github import GitHubAPIError
+from recursion_foundry_ci.jira import UrllibJiraClient
 from recursion_foundry_ci.linear import UrllibLinearClient
 from recursion_foundry_ci.tracker import (
     GitHubIssueTrackerAdapter,
@@ -259,26 +260,110 @@ def test_create_issue_tracker_factory_rejects_unknown_backend(sample_config, fak
         create_issue_tracker(weird_config, github_client=fake_client, repo=REPO)
 
 
-def test_create_issue_tracker_factory_rejects_jira_backend_not_yet_implemented(
-    sample_config, fake_client
+JIRA_BASE_URL = "https://jira.example.com"
+JIRA_EMAIL = "worker@example.com"
+JIRA_TOKEN = "t0ken"
+
+
+def _jira_backend_config(sample_config, **jira_overrides: Any):
+    jira_kwargs: dict[str, Any] = {
+        "base_url": JIRA_BASE_URL,
+        "project_key": "REC",
+        "worker_author_id": "acc-worker",
+    }
+    jira_kwargs.update(jira_overrides)
+    return replace(
+        sample_config,
+        tracker=TrackerConfig(backend="jira"),
+        jira=JiraConfig(**jira_kwargs),
+    )
+
+
+def _clean_jira_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("JIRA_EMAIL", raising=False)
+    monkeypatch.delenv("JIRA_API_TOKEN", raising=False)
+
+
+def test_create_issue_tracker_factory_builds_jira_backend(
+    monkeypatch, sample_config, fake_client
 ) -> None:
-    # REC-54 ships [jira] config validation ahead of the client adapter, so a
-    # Config pairing backend="jira" passes every parse_config check. The
-    # factory must still fail closed with a dedicated "not implemented"
-    # error: the catch-all message derives its expected-set from
-    # VALID_TRACKER_BACKENDS and would self-contradict by listing jira as
-    # expected while rejecting it.
-    jira_config = replace(sample_config, tracker=TrackerConfig(backend="jira"))
-    with pytest.raises(
-        TrackerAPIError, match=r'backend = "jira" is not implemented yet'
-    ) as exc_info:
-        create_issue_tracker(jira_config, github_client=fake_client, repo=REPO)
-    message = str(exc_info.value)
-    # The failure must name the missing adapter and the working set, and
-    # must NOT be the "Unknown [tracker].backend" catch-all.
-    assert "Jira client adapter" in message
-    assert "(github, linear)" in message
-    assert "Unknown [tracker].backend" not in message
+    _clean_jira_env(monkeypatch)
+    monkeypatch.setenv("JIRA_EMAIL", JIRA_EMAIL)
+    monkeypatch.setenv("JIRA_API_TOKEN", JIRA_TOKEN)
+    tracker = create_issue_tracker(
+        _jira_backend_config(sample_config), github_client=fake_client, repo=REPO
+    )
+    assert isinstance(tracker, UrllibJiraClient)
+    assert isinstance(tracker, IssueTrackerClient)
+    assert tracker._project_key == "REC"
+    assert tracker._base_url == JIRA_BASE_URL
+
+
+def test_create_issue_tracker_factory_fails_closed_without_jira_email(
+    monkeypatch, sample_config, fake_client
+) -> None:
+    _clean_jira_env(monkeypatch)
+    monkeypatch.setenv("JIRA_API_TOKEN", JIRA_TOKEN)
+    with pytest.raises(TrackerAPIError, match="email is required"):
+        create_issue_tracker(
+            _jira_backend_config(sample_config), github_client=fake_client, repo=REPO
+        )
+
+
+def test_create_issue_tracker_factory_fails_closed_without_jira_api_token(
+    monkeypatch, sample_config, fake_client
+) -> None:
+    _clean_jira_env(monkeypatch)
+    monkeypatch.setenv("JIRA_EMAIL", JIRA_EMAIL)
+    with pytest.raises(TrackerAPIError, match="token is required"):
+        create_issue_tracker(
+            _jira_backend_config(sample_config), github_client=fake_client, repo=REPO
+        )
+
+
+def test_create_issue_tracker_factory_fails_closed_without_jira_base_url(
+    monkeypatch, sample_config, fake_client
+) -> None:
+    # A programmatically built Config bypasses parse_config validation
+    # (which requires base_url/project_key when backend="jira"); the factory
+    # must fail closed on bypass — checked BEFORE any env lookup, so a
+    # missing credential cannot mask the real configuration bug.
+    _clean_jira_env(monkeypatch)
+    with pytest.raises(TrackerAPIError, match="requires non-empty"):
+        create_issue_tracker(
+            _jira_backend_config(sample_config, base_url="   "),
+            github_client=fake_client,
+            repo=REPO,
+        )
+
+
+def test_create_issue_tracker_factory_fails_closed_without_jira_project_key(
+    monkeypatch, sample_config, fake_client
+) -> None:
+    _clean_jira_env(monkeypatch)
+    with pytest.raises(TrackerAPIError, match="requires non-empty"):
+        create_issue_tracker(
+            _jira_backend_config(sample_config, project_key=""),
+            github_client=fake_client,
+            repo=REPO,
+        )
+
+
+def test_create_issue_tracker_factory_fails_closed_on_invalid_jira_base_url(
+    monkeypatch, sample_config, fake_client
+) -> None:
+    # A plaintext base_url is rejected by the client's strict https:// origin
+    # validation, surfacing inside the tracker error hierarchy
+    # (JiraAPIError derives from TrackerAPIError).
+    _clean_jira_env(monkeypatch)
+    monkeypatch.setenv("JIRA_EMAIL", JIRA_EMAIL)
+    monkeypatch.setenv("JIRA_API_TOKEN", JIRA_TOKEN)
+    with pytest.raises(TrackerAPIError, match="https:// origin"):
+        create_issue_tracker(
+            _jira_backend_config(sample_config, base_url="http://jira.example.com"),
+            github_client=fake_client,
+            repo=REPO,
+        )
 
 
 def test_list_ready_issues_rejects_blank_label_fail_closed(fake_client) -> None:

@@ -2,10 +2,9 @@
 
 The state machine consumes tracker operations (issue lookup, ready-label
 listing, comments, labels, workflow states) through the `IssueTrackerClient`
-protocol so the loop can be driven from GitHub Issues, Linear, or future
-adapters (such as Jira) without changing the W1–W6 modules. GitHub PRs,
-checks, and reviews stay strictly on `GitHubClient`; only issue-tracker
-operations route here.
+protocol so the loop can be driven from GitHub Issues, Linear, or Jira
+without changing the W1–W6 modules. GitHub PRs, checks, and reviews stay
+strictly on `GitHubClient`; only issue-tracker operations route here.
 """
 
 from __future__ import annotations
@@ -292,9 +291,12 @@ def create_issue_tracker(
 
     `backend = "github"` wraps `github_client` (or builds `UrllibGitHubClient`
     from env when omitted); `backend = "linear"` builds `UrllibLinearClient`
-    from `LINEAR_API_KEY` and the `[linear]` settings (team scoping, API URL).
-    `backend = "jira"` raises fail-closed: `[jira]` settings are validated by
-    `parse_config` ahead of the adapter, but no Jira client exists yet.
+    from `LINEAR_API_KEY` and the `[linear]` settings (team scoping, API URL);
+    `backend = "jira"` builds `UrllibJiraClient` from `JIRA_EMAIL` /
+    `JIRA_API_TOKEN` and the `[jira]` settings (base_url, project_key).
+    Every branch fails closed on missing or blank configuration — a
+    programmatically built `Config` bypasses `parse_config` validation, so
+    the factory re-checks what its branch needs.
     """
     backend = config.tracker.backend
     if backend == "github":
@@ -329,16 +331,26 @@ def create_issue_tracker(
             api_url=config.linear.api_url,
         )
     if backend == "jira":
-        # Interim fail-closed branch: `[jira]` config validation ships ahead
-        # of the client adapter so operators can stage settings, but no Jira
-        # client exists yet. Rejecting here with a dedicated message avoids
-        # the catch-all below, whose "expected one of (github, jira, linear)"
-        # text would self-contradict by listing jira as expected while
-        # rejecting it.
-        raise TrackerAPIError(
-            '[tracker].backend = "jira" is not implemented yet: [jira] config '
-            "validation accepts staged settings, but the Jira client adapter "
-            "has not shipped; working backends are (github, linear)"
+        # Imported lazily: `jira.py` imports the tracker protocol at module
+        # scope, so an eager import here would be a circular import.
+        from recursion_foundry_ci.jira import UrllibJiraClient
+
+        base_url = str(config.jira.base_url or "").strip()
+        project_key = str(config.jira.project_key or "").strip()
+        if not base_url or not project_key:
+            # A programmatically built Config can pair backend="jira" with
+            # blank [jira] settings (parse_config rejects that pairing at
+            # parse time; the factory must fail closed on bypass). Checked
+            # here — before any env lookup — so a missing credential cannot
+            # mask the real configuration bug.
+            raise TrackerAPIError(
+                '[tracker].backend = "jira" requires non-empty [jira].base_url and '
+                "[jira].project_key; the Jira client cannot resolve a workspace "
+                "origin or scope issues without them."
+            )
+        return UrllibJiraClient.from_env(
+            base_url=config.jira.base_url,
+            project_key=config.jira.project_key,
         )
     # A Config built programmatically bypasses parse_config validation; never
     # fall back to a different backend silently (fail-closed).
