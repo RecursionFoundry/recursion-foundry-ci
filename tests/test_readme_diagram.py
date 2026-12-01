@@ -155,8 +155,7 @@ def test_box_borders_share_a_consistent_grid(diagram: list[str]) -> None:
             assert open_boxes, f"unmatched bottom border at row {row + 1}"
             left, right, top_row = open_boxes.pop()
             assert (corners_bottom[0], corners_bottom[1]) == (left, right), (
-                f"box opened at row {top_row + 1} closes with different "
-                f"columns at row {row + 1}"
+                f"box opened at row {top_row + 1} closes with different columns at row {row + 1}"
             )
             for inner_row in range(top_row + 1, row):
                 inner = diagram[inner_row]
