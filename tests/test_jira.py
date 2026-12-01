@@ -114,9 +114,7 @@ def _patch_client(
     return client
 
 
-def _payload_client(
-    monkeypatch: pytest.MonkeyPatch, payload: dict[str, Any]
-) -> UrllibJiraClient:
+def _payload_client(monkeypatch: pytest.MonkeyPatch, payload: dict[str, Any]) -> UrllibJiraClient:
     """Client whose `_open` seam always returns `payload` (for any route)."""
     return _patch_client(monkeypatch, lambda req: _FakeResponse(payload))
 
@@ -239,9 +237,7 @@ def test_text_to_adf_full_doc_shape() -> None:
     assert doc == {
         "type": "doc",
         "version": 1,
-        "content": [
-            {"type": "paragraph", "content": [{"type": "text", "text": "hello"}]}
-        ],
+        "content": [{"type": "paragraph", "content": [{"type": "text", "text": "hello"}]}],
     }
 
 
@@ -281,9 +277,7 @@ def test_text_to_adf_hardbreak_only_paragraph_emits_them_as_content() -> None:
 
 def test_text_to_adf_never_emits_empty_text_nodes() -> None:
     doc = text_to_adf("\n\ntext\n\n")
-    flattened = [
-        node for paragraph in doc["content"] for node in paragraph.get("content", [])
-    ]
+    flattened = [node for paragraph in doc["content"] for node in paragraph.get("content", [])]
     for node in flattened:
         assert node["type"] != "text" or node["text"]
 
@@ -525,9 +519,7 @@ def test_malformed_ipv6_base_url_raises_jira_api_error_not_value_error() -> None
         _client(base_url="https://[::1")
 
 
-@pytest.mark.parametrize(
-    "bad_port", ["https://jira.example.com:99999", "https://host:notaport"]
-)
+@pytest.mark.parametrize("bad_port", ["https://jira.example.com:99999", "https://host:notaport"])
 def test_invalid_port_base_url_raises_jira_api_error_not_value_error(bad_port: str) -> None:
     # `.port` raises a bare ValueError for out-of-range/non-numeric ports;
     # it must surface inside the tracker error hierarchy.
@@ -662,9 +654,7 @@ def test_error_messages_are_secret_free(monkeypatch: pytest.MonkeyPatch) -> None
 
 def test_opener_strips_authorization_on_cross_origin_redirect() -> None:
     client = _client()
-    handler = next(
-        h for h in client._opener.handlers if isinstance(h, _SameOriginRedirectHandler)
-    )
+    handler = next(h for h in client._opener.handlers if isinstance(h, _SameOriginRedirectHandler))
     original = urllib.request.Request(
         f"{BASE_URL}/rest/api/3/issue/REC-42", headers={"Authorization": AUTH}
     )
@@ -963,9 +953,7 @@ def test_list_ready_issues_non_dict_fields_node_fails_closed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # The shared normalizer (and its `fields` guard) serves both call sites.
-    client = _payload_client(
-        monkeypatch, {"issues": [_issue_payload(key="REC-3", fields=None)]}
-    )
+    client = _payload_client(monkeypatch, {"issues": [_issue_payload(key="REC-3", fields=None)]})
     with pytest.raises(JiraAPIError, match="fields object"):
         client.list_ready_issues("ready-for-work")
 
@@ -1080,9 +1068,7 @@ def test_list_ready_issues_empty_next_page_token_means_end_of_results(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[Any] = []
-    client = _routed_client(
-        monkeypatch, {SEARCH_ROUTE: {"issues": [], "nextPageToken": ""}}, calls
-    )
+    client = _routed_client(monkeypatch, {SEARCH_ROUTE: {"issues": [], "nextPageToken": ""}}, calls)
     assert client.list_ready_issues("ready-for-work") == []
     assert len(calls) == 1
 
@@ -1311,9 +1297,7 @@ def test_list_issue_comments_paginates_by_total(monkeypatch: pytest.MonkeyPatch)
     assert [comment["id"] for comment in result] == [f"c{i}" for i in range(50)] + [
         f"d{i}" for i in range(10)
     ]
-    start_ats = [
-        _comment_start_at(req) for req in calls if _route_key(req) == COMMENTS_ROUTE
-    ]
+    start_ats = [_comment_start_at(req) for req in calls if _route_key(req) == COMMENTS_ROUTE]
     # `startAt` advances by the number of comments just returned.
     assert start_ats == [0, 50]
 

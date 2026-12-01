@@ -387,8 +387,7 @@ class UrllibJiraClient:
             # No silent stripping: the JQL scoping below interpolates this
             # key verbatim, so it must already be injection-safe.
             raise JiraAPIError(
-                'Jira project_key must match ^[A-Z][A-Z0-9_]*$ (e.g. "REC"), '
-                f"got {project_key!r}"
+                f'Jira project_key must match ^[A-Z][A-Z0-9_]*$ (e.g. "REC"), got {project_key!r}'
             )
         self._project_key = project_key
         self._validate_base_url(base_url)
@@ -514,9 +513,7 @@ class UrllibJiraClient:
                 body=err_body,
             ) from exc
         except urllib.error.URLError as exc:
-            raise JiraAPIError(
-                f"Jira API {url} network error: {exc.reason}", url=url
-            ) from exc
+            raise JiraAPIError(f"Jira API {url} network error: {exc.reason}", url=url) from exc
         except TimeoutError as exc:
             raise JiraAPIError(
                 f"Jira API {url} timed out after {self._timeout_s}s", url=url
@@ -526,9 +523,7 @@ class UrllibJiraClient:
             # (RemoteDisconnected, IncompleteRead, BadStatusLine) and the
             # socket/SSL layers raise OSErrors that are neither URLError nor
             # TimeoutError; none of them may escape the tracker hierarchy.
-            raise JiraAPIError(
-                f"Jira API {url} connection error: {exc}", url=url
-            ) from exc
+            raise JiraAPIError(f"Jira API {url} connection error: {exc}", url=url) from exc
 
         if not raw_bytes:
             if allow_empty:
@@ -570,10 +565,7 @@ class UrllibJiraClient:
         """Fetch one issue and enforce the configured project scope."""
         trimmed = issue_id.strip() if isinstance(issue_id, str) else ""
         ref = self._issue_ref(issue_id)
-        url = (
-            f"{self._base_url}/rest/api/3/issue/{ref}"
-            f"?fields={','.join(_ISSUE_FIELDS)}"
-        )
+        url = f"{self._base_url}/rest/api/3/issue/{ref}?fields={','.join(_ISSUE_FIELDS)}"
         try:
             payload = self._request(method="GET", url=url)
         except JiraAPIError as exc:
@@ -726,8 +718,7 @@ class UrllibJiraClient:
             return
         if not isinstance(raw_warnings, list):
             raise JiraAPIError(
-                "Jira search returned malformed warnings (non-list): "
-                f"{str(raw_warnings)}"
+                f"Jira search returned malformed warnings (non-list): {str(raw_warnings)}"
             )
         if raw_warnings:
             raise JiraAPIError(
@@ -779,9 +770,7 @@ class UrllibJiraClient:
             assert payload is not None  # `_request` raises on empty reads
             raw_total = payload.get("total")
             if not isinstance(raw_total, int) or isinstance(raw_total, bool) or raw_total < 0:
-                raise JiraAPIError(
-                    "Jira comment response must carry a non-negative integer total"
-                )
+                raise JiraAPIError("Jira comment response must carry a non-negative integer total")
             page_comments = payload.get("comments")
             if not isinstance(page_comments, list):
                 raise JiraAPIError("Jira comment response comments must be a list")
