@@ -4,8 +4,15 @@ from __future__ import annotations
 
 import pytest
 
-from recursion_foundry_ci.config import Config, LinearConfig, RepoConfig, TrackerConfig
+from recursion_foundry_ci.config import (
+    Config,
+    JiraConfig,
+    LinearConfig,
+    RepoConfig,
+    TrackerConfig,
+)
 from recursion_foundry_ci.github import GitHubAPIError
+from recursion_foundry_ci.jira import JiraAPIError
 from recursion_foundry_ci.markers import (
     MARKER_DEFERRED_WORKFLOWS,
     MARKER_WATCHDOG_FLAGGED,
@@ -312,8 +319,13 @@ def test_extract_linked_issue_id_linear_strict_prefix_and_team_scoping() -> None
 
 
 def test_extract_linked_issue_id_unknown_backend_fails_closed() -> None:
-    with pytest.raises(TrackerAPIError):
-        extract_linked_issue_id("agent/issue-42", "agent/issue-", tracker_backend="jira")
+    # "jira" is now a supported backend; "gitlab" (programmatic garbage) raises
+    # even with an empty head_ref (validation precedes the empty-branch
+    # short-circuit).
+    with pytest.raises(TrackerAPIError, match="Unknown"):
+        extract_linked_issue_id("agent/issue-42", "agent/issue-", tracker_backend="gitlab")
+    with pytest.raises(TrackerAPIError, match="Unknown"):
+        extract_linked_issue_id("", "agent/issue-", tracker_backend="gitlab")
 
 
 def test_issue_preflight_tracker_client_linear_guards(
@@ -607,3 +619,417 @@ def test_extract_linked_issue_id_linear_case_insensitivity_scoped_to_team_key() 
         )
         is None
     )
+
+
+# ---------------------------------------------------------------------------
+# Jira branch parsing (REC-60)
+# ---------------------------------------------------------------------------
+
+
+def test_extract_linked_issue_id_jira_project_key_scoping() -> None:
+    # Project key matched case-insensitively, normalized uppercase; suffixes tolerated.
+    assert (
+        extract_linked_issue_id(
+            "agent/issue-proj-42-fix-auth",
+            "agent/issue-",
+            tracker_backend="jira",
+            jira_project_key="PROJ",
+        )
+        == "PROJ-42"
+    )
+    assert (
+        extract_linked_issue_id(
+            "agent/issue-PROJ-42",
+            "agent/issue-",
+            tracker_backend="jira",
+            jira_project_key="proj",
+        )
+        == "PROJ-42"
+    )
+    # Underscore project keys parse (PROJ_1-42 is a legal Jira key).
+    assert (
+        extract_linked_issue_id(
+            "agent/issue-proj_1-42",
+            "agent/issue-",
+            tracker_backend="jira",
+            jira_project_key="PROJ_1",
+        )
+        == "PROJ_1-42"
+    )
+    # Strict prefix: an extra `issue-` segment is NOT tolerated when the
+    # configured branch prefix lacks it (parity with Linear).
+    assert (
+        extract_linked_issue_id(
+            "agent/issue-PROJ-42",
+            "agent/",
+            tracker_backend="jira",
+            jira_project_key="PROJ",
+        )
+        is None
+    )
+    # A different project's branch never matches the configured project key.
+    assert (
+        extract_linked_issue_id(
+            "agent/issue-OTHER-42", "agent/issue-", tracker_backend="jira", jira_project_key="PROJ"
+        )
+        is None
+    )
+    # Canonical numbers only: PROJ-0 / PROJ-007 must not silently resolve.
+    assert (
+        extract_linked_issue_id(
+            "agent/issue-proj-007", "agent/issue-", tracker_backend="jira", jira_project_key="PROJ"
+        )
+        is None
+    )
+    assert (
+        extract_linked_issue_id(
+            "agent/issue-PROJ-0", "agent/issue-", tracker_backend="jira", jira_project_key="PROJ"
+        )
+        is None
+    )
+    # Non-numeric trailing junk (`-42abc`) is not a tolerated suffix shape.
+    assert (
+        extract_linked_issue_id(
+            "agent/issue-PROJ-42abc",
+            "agent/issue-",
+            tracker_backend="jira",
+            jira_project_key="PROJ",
+        )
+        is None
+    )
+    # Branch prefix is matched case-SENSITIVELY (git refs are).
+    assert (
+        extract_linked_issue_id(
+            "AGENT/issue-proj-42", "agent/issue-", tracker_backend="jira", jira_project_key="PROJ"
+        )
+        is None
+    )
+    # Empty / whitespace-only project key matches nothing (fail closed,
+    # parity with Linear's empty team key).
+    assert (
+        extract_linked_issue_id(
+            "agent/issue-PROJ-42", "agent/issue-", tracker_backend="jira", jira_project_key=""
+        )
+        is None
+    )
+    assert (
+        extract_linked_issue_id(
+            "agent/issue-PROJ-42", "agent/issue-", tracker_backend="jira", jira_project_key="   "
+        )
+        is None
+    )
+    # Malformed project keys match nothing (canonical ^[A-Z][A-Z0-9_]*$ only).
+    assert (
+        extract_linked_issue_id(
+            "agent/issue-MY-PROJ-42",
+            "agent/issue-",
+            tracker_backend="jira",
+            jira_project_key="MY-PROJ",
+        )
+        is None
+    )
+    assert (
+        extract_linked_issue_id(
+            "agent/issue-123-42", "agent/issue-", tracker_backend="jira", jira_project_key="123"
+        )
+        is None
+    )
+
+
+def test_issue_preflight_tracker_client_jira_guards(
+    fake_tracker: FakeIssueTrackerClient,
+    sample_config: Config,
+) -> None:
+    """Jira intake enforces the status-category allowlist and the shared label
+    guard sequence, keeping `issue_number=None` for string identifiers."""
+    jira_config = Config(
+        repo=sample_config.repo,
+        bots=sample_config.bots,
+        labels=sample_config.labels,
+        checks=sample_config.checks,
+        limits=sample_config.limits,
+        security=sample_config.security,
+        agent=sample_config.agent,
+        hitl=sample_config.hitl,
+        tracker=TrackerConfig(backend="jira"),
+        jira=JiraConfig(project_key="PROJ", worker_author_id="acct-123"),
+    )
+    # "new" is in the DEFAULT intake allowlist -> proceeds, string identity.
+    fake_tracker.issues["PROJ-42"] = make_tracker_issue(
+        "PROJ-42",
+        state_name="To Do",
+        state_type="new",
+        is_open=True,
+        labels=("Ready for work",),
+    )
+    res_ok = check_issue_preflight(fake_tracker, "org/repo", "PROJ-42", jira_config)
+    assert res_ok.proceed is True
+    assert res_ok.issue_id == "PROJ-42"
+    assert res_ok.issue_number is None
+    assert res_ok.to_dict()["issue_number"] is None
+    assert res_ok.to_dict()["issue_id"] == "PROJ-42"
+
+    # "indeterminate" is excluded from the default allowlist -> blocked; the
+    # issue is open, so this is the state-category guard (after is_open,
+    # before label guards).
+    fake_tracker.issues["PROJ-43"] = make_tracker_issue(
+        "PROJ-43",
+        state_name="Waiting",
+        state_type="indeterminate",
+        is_open=True,
+        labels=("Ready for work",),
+    )
+    res_indeterminate = check_issue_preflight(fake_tracker, "org/repo", "PROJ-43", jira_config)
+    assert res_indeterminate.proceed is False
+    assert res_indeterminate.reason == "disallowed_state_type:indeterminate"
+
+    # Operators can re-allow indeterminate states explicitly via config.
+    override_config = Config(
+        repo=sample_config.repo,
+        bots=sample_config.bots,
+        labels=sample_config.labels,
+        checks=sample_config.checks,
+        limits=sample_config.limits,
+        security=sample_config.security,
+        agent=sample_config.agent,
+        hitl=sample_config.hitl,
+        tracker=TrackerConfig(backend="jira"),
+        jira=JiraConfig(
+            project_key="PROJ",
+            worker_author_id="acct-123",
+            intake_allowed_state_categories=("new", "indeterminate"),
+        ),
+    )
+    res_override = check_issue_preflight(fake_tracker, "org/repo", "PROJ-43", override_config)
+    assert res_override.proceed is True
+
+    # Done (not open) -> blocked with the state name in the reason.
+    fake_tracker.issues["PROJ-44"] = make_tracker_issue(
+        "PROJ-44",
+        state_name="Done",
+        state_type="done",
+        is_open=False,
+        labels=("Ready for work",),
+    )
+    res_not_open = check_issue_preflight(fake_tracker, "org/repo", "PROJ-44", jira_config)
+    assert res_not_open.proceed is False
+    assert res_not_open.reason == "issue_not_open:Done"
+
+    # Missing ready label, needs-human, container, workflow-changes (label order).
+    fake_tracker.issues["PROJ-45"] = make_tracker_issue(
+        "PROJ-45", state_type="new", is_open=True, labels=()
+    )
+    assert check_issue_preflight(fake_tracker, "org/repo", "PROJ-45", jira_config).reason == (
+        "missing_label:Ready for work"
+    )
+
+    fake_tracker.issues["PROJ-46"] = make_tracker_issue(
+        "PROJ-46", state_type="new", is_open=True, labels=("Ready for work", "needs-human")
+    )
+    res_nh = check_issue_preflight(fake_tracker, "org/repo", "PROJ-46", jira_config)
+    assert res_nh.reason == "blocked_label:needs-human"
+
+    fake_tracker.issues["PROJ-47"] = make_tracker_issue(
+        "PROJ-47", state_type="new", is_open=True, labels=("Ready for work", "epic")
+    )
+    res_epic = check_issue_preflight(fake_tracker, "org/repo", "PROJ-47", jira_config)
+    assert res_epic.needs_container_guidance is True
+    assert res_epic.matched_container_labels == ("epic",)
+
+    fake_tracker.issues["PROJ-48"] = make_tracker_issue(
+        "PROJ-48",
+        state_type="new",
+        is_open=True,
+        labels=("Ready for work", "workflow-changes"),
+    )
+    res_wf = check_issue_preflight(fake_tracker, "org/repo", "PROJ-48", jira_config)
+    assert res_wf.reason == "workflow_changes:workflow-changes"
+
+    # Fail closed: not-found and other tracker errors propagate.
+    with pytest.raises(TrackerNotFoundError):
+        check_issue_preflight(fake_tracker, "org/repo", "PROJ-999", jira_config)
+    fake_tracker.issue_errors["PROJ-50"] = TrackerAPIError("network down")
+    with pytest.raises(TrackerAPIError):
+        check_issue_preflight(fake_tracker, "org/repo", "PROJ-50", jira_config)
+
+
+def test_issue_preflight_jira_backend_with_raw_github_client_fails_closed(
+    fake_client: FakeGitHubClient,
+    sample_config: Config,
+) -> None:
+    """backend=jira + raw GitHubClient must not silently run GitHub label guards."""
+    jira_config = Config(
+        repo=sample_config.repo,
+        bots=sample_config.bots,
+        labels=sample_config.labels,
+        checks=sample_config.checks,
+        limits=sample_config.limits,
+        security=sample_config.security,
+        agent=sample_config.agent,
+        hitl=sample_config.hitl,
+        tracker=TrackerConfig(backend="jira"),
+        jira=JiraConfig(project_key="PROJ"),
+    )
+    with pytest.raises(TrackerAPIError, match="jira"):
+        check_issue_preflight(fake_client, "org/repo", "PROJ-42", jira_config)
+
+
+def test_check_issue_preflight_unknown_backend_fails_closed(
+    fake_client: FakeGitHubClient,
+    fake_tracker: FakeIssueTrackerClient,
+    sample_config: Config,
+) -> None:
+    """A programmatic unknown backend must not fall through to legacy guards."""
+    bogus_config = Config(
+        repo=sample_config.repo,
+        bots=sample_config.bots,
+        labels=sample_config.labels,
+        tracker=TrackerConfig(backend="gitlab"),
+    )
+    with pytest.raises(TrackerAPIError, match="Unknown"):
+        check_issue_preflight(fake_tracker, "org/repo", "REC-42", bogus_config)
+
+
+def test_pr_preflight_jira_linked_issue_via_tracker_client(
+    fake_client: FakeGitHubClient,
+    fake_tracker: FakeIssueTrackerClient,
+    sample_config: Config,
+) -> None:
+    jira_config = Config(
+        repo=sample_config.repo,
+        bots=sample_config.bots,
+        labels=sample_config.labels,
+        checks=sample_config.checks,
+        limits=sample_config.limits,
+        security=sample_config.security,
+        agent=sample_config.agent,
+        hitl=sample_config.hitl,
+        tracker=TrackerConfig(backend="jira"),
+        jira=JiraConfig(project_key="PROJ", worker_author_id="acct-123"),
+    )
+    fake_client.prs[60] = {
+        "number": 60,
+        "state": "open",
+        "labels": [{"name": "ai-pr"}],
+        "head": {"ref": "agent/issue-proj-99", "sha": "sha", "repo": {"full_name": "org/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+    }
+
+    # Resolves the linked Jira issue: string identity, no numeric number.
+    fake_tracker.issues["PROJ-99"] = make_tracker_issue(
+        "PROJ-99", state_type="new", is_open=True, labels=()
+    )
+    res_ok = check_pr_preflight(
+        fake_client, "org/repo", 60, jira_config, tracker_client=fake_tracker
+    )
+    assert res_ok.proceed is True
+    assert res_ok.linked_issue_id == "PROJ-99"
+    assert res_ok.linked_issue_number is None
+
+    # workflow-changes on the Jira issue -> hard block + escalate.
+    fake_tracker.issues["PROJ-99"] = make_tracker_issue(
+        "PROJ-99", state_type="new", is_open=True, labels=("workflow-changes",)
+    )
+    res_wf = check_pr_preflight(
+        fake_client, "org/repo", 60, jira_config, tracker_client=fake_tracker
+    )
+    assert res_wf.proceed is False
+    assert res_wf.escalate is True
+    assert res_wf.linked_issue_id == "PROJ-99"
+    assert res_wf.linked_issue_number is None
+
+    # needs-human on the Jira issue -> silent block.
+    fake_tracker.issues["PROJ-99"] = make_tracker_issue(
+        "PROJ-99", state_type="new", is_open=True, labels=("needs-human",)
+    )
+    res_nh = check_pr_preflight(
+        fake_client, "org/repo", 60, jira_config, tracker_client=fake_tracker
+    )
+    assert res_nh.blocked is True
+    assert res_nh.escalate is False
+    assert "linked_issue_blocked:PROJ-99" in res_nh.reason
+
+    # A PR that itself carries workflow-changes still resolves the linked
+    # Jira issue on the early-return path.
+    fake_tracker.issues["PROJ-99"] = make_tracker_issue(
+        "PROJ-99", state_type="new", is_open=True, labels=()
+    )
+    fake_client.prs[61] = {
+        "number": 61,
+        "state": "open",
+        "labels": [{"name": "ai-pr"}, {"name": "workflow-changes"}],
+        "head": {"ref": "agent/issue-proj-99", "sha": "sha", "repo": {"full_name": "org/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+    }
+    res_pr_wf = check_pr_preflight(
+        fake_client, "org/repo", 61, jira_config, tracker_client=fake_tracker
+    )
+    assert res_pr_wf.proceed is False
+    assert res_pr_wf.escalate is True
+    assert res_pr_wf.reason == "workflow_changes_on_pr:workflow-changes"
+    assert res_pr_wf.linked_issue_id == "PROJ-99"
+    assert res_pr_wf.linked_issue_number is None
+
+    # Deleted Jira issue (not-found) degrades gracefully, clearing the string ID.
+    del fake_tracker.issues["PROJ-99"]
+    res_deleted = check_pr_preflight(
+        fake_client, "org/repo", 60, jira_config, tracker_client=fake_tracker
+    )
+    assert res_deleted.proceed is True
+    assert res_deleted.linked_issue_id is None
+
+    # Non-not-found tracker errors propagate fail-closed — including the
+    # client's cross-project `JiraAPIError`, which must never be swallowed as
+    # a deleted linked issue.
+    fake_tracker.issue_errors["PROJ-99"] = JiraAPIError(
+        "Jira issue 'PROJ-99' belongs to project 'OTHER', not 'PROJ'; "
+        "refusing cross-project access"
+    )
+    with pytest.raises(JiraAPIError):
+        check_pr_preflight(fake_client, "org/repo", 60, jira_config, tracker_client=fake_tracker)
+    fake_tracker.issue_errors["PROJ-99"] = TrackerAPIError("network down")
+    with pytest.raises(TrackerAPIError):
+        check_pr_preflight(fake_client, "org/repo", 60, jira_config, tracker_client=fake_tracker)
+
+    # A Jira-linked branch WITHOUT tracker_client fails closed: skipping the
+    # linked-issue guards silently would open the exact TOCTOU hole they close.
+    fake_tracker.issue_errors.clear()
+    fake_tracker.issues["PROJ-99"] = make_tracker_issue(
+        "PROJ-99", state_type="new", is_open=True, labels=("workflow-changes",)
+    )
+    with pytest.raises(TrackerAPIError, match="jira"):
+        check_pr_preflight(fake_client, "org/repo", 60, jira_config)
+
+    # Unrelated project-key branches never trigger tracker lookups (project-key
+    # scoping).
+    fake_client.prs[62] = {
+        "number": 62,
+        "state": "open",
+        "labels": [{"name": "ai-pr"}],
+        "head": {"ref": "agent/issue-OTHER-99", "sha": "sha", "repo": {"full_name": "org/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+    }
+    res_unrelated = check_pr_preflight(fake_client, "org/repo", 62, jira_config)
+    assert res_unrelated.proceed is True
+
+
+def test_pr_preflight_unknown_backend_fails_closed(
+    fake_client: FakeGitHubClient,
+    sample_config: Config,
+) -> None:
+    """A programmatic unknown backend must not fall through to legacy guards."""
+    bogus_config = Config(
+        repo=sample_config.repo,
+        bots=sample_config.bots,
+        labels=sample_config.labels,
+        tracker=TrackerConfig(backend="gitlab"),
+    )
+    fake_client.prs[63] = {
+        "number": 63,
+        "state": "open",
+        "labels": [{"name": "ai-pr"}],
+        "head": {"ref": "agent/issue-99", "sha": "sha", "repo": {"full_name": "org/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+    }
+    with pytest.raises(TrackerAPIError, match="Unknown"):
+        check_pr_preflight(fake_client, "org/repo", 63, bogus_config)

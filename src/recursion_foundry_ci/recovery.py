@@ -27,6 +27,12 @@ from recursion_foundry_ci.markers import (
 # ^[A-Z][A-Z0-9_-]*$ per config validation) + positive canonical number.
 LINEAR_ISSUE_ID_RE = re.compile(r"[A-Z][A-Z0-9_-]*-[1-9][0-9]*")
 
+# Canonical Jira issue identifier: uppercase project key (Jira project keys
+# match ^[A-Z][A-Z0-9_]*$ per config validation) + positive canonical number.
+# Underscore keys (`PROJ_1-42`) are legal, so unlike the Linear key character
+# class there is no `-`.
+JIRA_ISSUE_ID_RE = re.compile(r"[A-Z][A-Z0-9_]*-[1-9][0-9]*")
+
 
 @dataclass(frozen=True)
 class PrBodyDecision:
@@ -35,8 +41,9 @@ class PrBodyDecision:
     reason: str
     deferred_section: str
     body: str
-    # String issue identifier (`"REC-42"` for Linear); empty for GitHub-numeric
-    # issues, where `issue_number` remains the canonical identifier.
+    # String issue identifier (`"REC-42"` for Linear, `"PROJ-42"` for Jira);
+    # empty for GitHub-numeric issues, where `issue_number` remains the
+    # canonical identifier.
     issue_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -67,6 +74,8 @@ def decide_pr_body(
     - Linear (`tracker_backend="linear"`, `issue_id="REC-42"`): `Closes REC-42.` /
       `Part of REC-42.` (Linear's native GitHub integration auto-links and closes
       on `Closes TEAM-123`, links without closing on `Part of TEAM-123`).
+    - Jira (`tracker_backend="jira"`, `issue_id="PROJ-42"`): `Closes PROJ-42.` /
+      `Part of PROJ-42.` (Jira's GitHub integration auto-links smart commits).
 
     Uses `Part of` (never auto-closes the issue) when:
     1. An authenticated comment from `worker_login` contains `<!-- ai-deferred-workflows -->`
@@ -76,8 +85,13 @@ def decide_pr_body(
     Comments from any other author containing the marker are strictly ignored (spoofing guard).
 
     `worker_login` is the marker-author identity: `config.bots.worker_login` for the
-    GitHub backend, `config.linear.worker_author_name` for Linear — passed in by the
-    caller (this function performs no config reads).
+    GitHub backend, `config.linear.worker_author_name` for Linear, and
+    `config.jira.worker_author_id` for Jira (the Atlassian `accountId`) — passed in
+    by the caller (this function performs no config reads). Empty/whitespace-only
+    values raise `ValueError` fail-closed: authorless comments normalize to
+    `""` (e.g. a Jira comment with a missing `accountId`), so an empty identity
+    would authenticate comment spoofing. The value is compared exactly (never
+    stripped) so the identity being authenticated cannot be silently altered.
     """
     if tracker_backend not in VALID_TRACKER_BACKENDS:
         # A programmatically built caller can pass any backend string; formatting
@@ -86,7 +100,17 @@ def decide_pr_body(
             f"Unknown tracker_backend {tracker_backend!r}; expected one of "
             f"({', '.join(sorted(VALID_TRACKER_BACKENDS))})"
         )
-    issue_id_str = str(issue_number) if tracker_backend == "linear" else ""
+    if not isinstance(worker_login, str) or worker_login.strip() == "":
+        # Fail closed: only empty/whitespace-only values are rejected, and the
+        # value is NOT stripped for the exact-match author comparison (stripping
+        # would silently change the identity being compared). Parsed configs
+        # guarantee non-empty trimmed identities; this guards programmatic
+        # callers and direct `decide_pr_body` use.
+        raise ValueError(
+            "worker_login must be a non-empty non-whitespace identity string; "
+            f"an empty value would authenticate authorless marker comments, got {worker_login!r}"
+        )
+    issue_id_str = str(issue_number) if tracker_backend in ("linear", "jira") else ""
     numeric_issue: int | None = None
     if tracker_backend == "github":
         try:
@@ -96,7 +120,7 @@ def decide_pr_body(
                 f"GitHub tracker_backend requires a numeric issue number, got {issue_number!r}"
             ) from exc
         reference = f"#{numeric_issue}"
-    else:
+    elif tracker_backend == "linear":
         # Canonical Linear identifier only: uppercase team key + positive
         # number. `"42"`, `"rec-42"`, and `"REC-0"` would otherwise flow
         # verbatim into `Closes ...` and produce a dead/mis-cased link.
@@ -106,6 +130,22 @@ def decide_pr_body(
                 f'identifier (e.g. "REC-42"), got {issue_id_str!r}'
             )
         reference = issue_id_str
+    elif tracker_backend == "jira":
+        # Canonical Jira identifier only: uppercase project key + positive
+        # number. `"42"`, `"proj-42"`, `"PROJ-0"`, `"PROJ-007"`, and
+        # `"MY-PROJ-42"` would otherwise flow verbatim into `Closes ...` and
+        # produce a dead/mis-cased link.
+        if not JIRA_ISSUE_ID_RE.fullmatch(issue_id_str):
+            raise ValueError(
+                "Jira tracker_backend requires a canonical PROJ-N issue "
+                f'identifier (e.g. "PROJ-42"), got {issue_id_str!r}'
+            )
+        reference = issue_id_str
+    else:  # pragma: no cover — exhausted by the VALID_TRACKER_BACKENDS check above
+        raise ValueError(
+            f"Unknown tracker_backend {tracker_backend!r}; expected one of "
+            f"({', '.join(sorted(VALID_TRACKER_BACKENDS))})"
+        )
 
     deferred_comment = latest_marker_comment(
         comments, MARKER_DEFERRED_WORKFLOWS, author_login=worker_login
