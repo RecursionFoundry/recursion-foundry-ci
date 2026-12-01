@@ -1,4 +1,4 @@
-"""Tests for the `UrllibJiraClient` read methods, ADF helpers, and transport hardening.
+"""Tests for the `UrllibJiraClient` protocol implementation, ADF helpers, and transport hardening.
 
 Offline unit tests mirroring `tests/test_linear.py`'s seams: a `_FakeResponse`
 plus a monkeypatched `client._open` fake that routes by URL method + path
@@ -45,6 +45,21 @@ AUTH = "Basic " + base64.b64encode(f"{EMAIL}:{TOKEN}".encode()).decode()
 ISSUE_ROUTE = "GET /rest/api/3/issue/REC-42"
 COMMENTS_ROUTE = "GET /rest/api/3/issue/REC-42/comment"
 SEARCH_ROUTE = "POST /rest/api/3/search/jql"
+COMMENT_POST_ROUTE = "POST /rest/api/3/issue/REC-42/comment"
+ISSUE_PUT_ROUTE = "PUT /rest/api/3/issue/REC-42"
+TRANSITIONS_ROUTE = "GET /rest/api/3/issue/REC-42/transitions"
+TRANSITION_POST_ROUTE = "POST /rest/api/3/issue/REC-42/transitions"
+
+# All seven `IssueTrackerClient` protocol members, in protocol order.
+PROTOCOL_METHODS = (
+    "get_issue",
+    "list_ready_issues",
+    "list_issue_comments",
+    "post_issue_comment",
+    "add_labels",
+    "remove_label",
+    "set_workflow_state",
+)
 
 FIELDS_QUERY = "fields=summary,description,status,labels,project"
 
@@ -179,6 +194,18 @@ def _comment(comment_id: str) -> dict[str, Any]:
     }
 
 
+def _transitions_payload(**overrides: Any) -> dict[str, Any]:
+    """Default available-transitions payload: `to.name` targets In Review/Done."""
+    payload: dict[str, Any] = {
+        "transitions": [
+            {"id": "31", "name": "Go to review", "to": {"name": "In Review"}},
+            {"id": "41", "name": "Done", "to": {"name": "Done"}},
+        ]
+    }
+    payload.update(overrides)
+    return payload
+
+
 def _comment_start_at(req: Any) -> int:
     query = urllib.parse.parse_qs(urllib.parse.urlsplit(req.full_url).query)
     return int(query["startAt"][0])
@@ -189,16 +216,17 @@ def _http_error(req: Any, code: int, body: bytes = b"boom") -> urllib.error.HTTP
 
 
 # ---------------------------------------------------------------------------
-# Protocol conformance (deferred isinstance check) and error hierarchy
+# Protocol conformance and error hierarchy
 # ---------------------------------------------------------------------------
 
 
-def test_read_methods_match_protocol_signatures() -> None:
-    # The runtime-checkable protocol checks all seven members, including
-    # REC-63's write methods, so the `isinstance(client, IssueTrackerClient)`
-    # assertion is deferred to REC-63. Assert the three read methods exist
-    # with protocol-matching signatures instead.
-    for name in ("get_issue", "list_ready_issues", "list_issue_comments"):
+def test_client_satisfies_protocol_with_matching_signatures() -> None:
+    # The runtime-checkable protocol checks all seven members; the write
+    # methods complete the implementation, so `isinstance` must now hold and
+    # every signature must match the protocol exactly.
+    client = _client()
+    assert isinstance(client, IssueTrackerClient)
+    for name in PROTOCOL_METHODS:
         method = getattr(UrllibJiraClient, name, None)
         assert callable(method), f"UrllibJiraClient.{name} is missing"
         protocol_sig = inspect.signature(getattr(IssueTrackerClient, name))
@@ -1440,3 +1468,650 @@ def test_list_issue_comments_max_pages_cap_fail_closed(
     assert len([req for req in calls if _route_key(req) == COMMENTS_ROUTE]) == (
         UrllibJiraClient.MAX_PAGES
     )
+
+
+# ---------------------------------------------------------------------------
+# `_request(..., allow_empty=True)`: 204 No Content vs strict failures
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("status", [200, 204])
+def test_request_allow_empty_accepts_bodyless_response(
+    monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    # `_FakeResponse(None, status=204)` produces a zero-byte body — the
+    # 204 No Content shape label updates and transitions return.
+    client = _patch_client(monkeypatch, lambda req: _FakeResponse(None, status=status))
+    result = client._request(
+        method="PUT", url=f"{BASE_URL}/rest/api/3/issue/REC-42", allow_empty=True
+    )
+    assert result is None
+
+
+def test_request_allow_empty_still_fails_closed_on_invalid_json(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A non-empty body must still decode strictly, even with allow_empty.
+    client = _patch_client(monkeypatch, lambda req: _FakeResponse(None, raw=b"{not-json"))
+    with pytest.raises(JiraAPIError, match="invalid JSON"):
+        client._request(
+            method="PUT", url=f"{BASE_URL}/rest/api/3/issue/REC-42", allow_empty=True
+        )
+
+
+def test_request_allow_empty_still_fails_closed_on_non_object_json(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _patch_client(monkeypatch, lambda req: _FakeResponse([1, 2]))
+    with pytest.raises(JiraAPIError, match="non-object JSON payload"):
+        client._request(
+            method="PUT", url=f"{BASE_URL}/rest/api/3/issue/REC-42", allow_empty=True
+        )
+
+
+def test_request_allow_empty_still_fails_closed_on_http_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_urlopen(req: Any) -> _FakeResponse:
+        raise _http_error(req, 400, b"bad label")
+
+    client = _patch_client(monkeypatch, fake_urlopen)
+    with pytest.raises(JiraAPIError, match="HTTP 400") as excinfo:
+        client._request(
+            method="PUT", url=f"{BASE_URL}/rest/api/3/issue/REC-42", allow_empty=True
+        )
+    assert excinfo.value.status_code == 400
+
+
+def test_request_without_allow_empty_still_rejects_empty_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The default stays strict (reads must never fabricate payloads).
+    client = _patch_client(monkeypatch, lambda req: _FakeResponse(None, status=204))
+    with pytest.raises(JiraAPIError, match="empty response"):
+        client._request(method="GET", url=f"{BASE_URL}/rest/api/3/issue/REC-42")
+
+
+# ---------------------------------------------------------------------------
+# post_issue_comment
+# ---------------------------------------------------------------------------
+
+
+def test_post_issue_comment_posts_adf_and_returns_normalized_comment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[Any] = []
+    comment = {
+        "id": "c9",
+        "author": {"accountId": "acc-worker"},
+        "body": text_to_adf("working on it"),
+        "created": "2026-12-01T00:00:00.000Z",
+    }
+    client = _routed_client(
+        monkeypatch,
+        {ISSUE_ROUTE: _issue_payload(), COMMENT_POST_ROUTE: comment},
+        calls,
+    )
+    result = client.post_issue_comment("REC-42", "working on it")
+    # Scope verification (get_issue) happens BEFORE the write.
+    assert [_route_key(req) for req in calls] == [ISSUE_ROUTE, COMMENT_POST_ROUTE]
+    assert calls[1].get_method() == "POST"
+    assert calls[1].full_url == f"{BASE_URL}/rest/api/3/issue/REC-42/comment"
+    assert _header(calls[1], "Content-Type") == "application/json"
+    assert _body(calls[1]) == {"body": text_to_adf("working on it")}
+    # markers.py reads exactly comment["user"]["login"], ["body"], ["created_at"].
+    assert result["user"] == {"login": "acc-worker"}
+    assert result["body"] == "working on it"
+    assert result["created_at"] == "2026-12-01T00:00:00.000Z"
+
+
+def test_post_issue_comment_multi_paragraph_body_travels_as_adf(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    body = "<!-- ai-review-attempt -->\nattempt 1/2\n\nsha abc123"
+    calls: list[Any] = []
+    client = _routed_client(
+        monkeypatch,
+        {ISSUE_ROUTE: _issue_payload(), COMMENT_POST_ROUTE: _comment("c1")},
+        calls,
+    )
+    client.post_issue_comment("REC-42", body)
+    assert _body(calls[1]) == {"body": text_to_adf(body)}
+    # The posted ADF must round-trip back to the exact marker text.
+    assert adf_to_text(_body(calls[1])["body"]) == body
+
+
+@pytest.mark.parametrize("bad_body", ["", "   ", None, 42, []])
+def test_post_issue_comment_rejects_blank_body_before_io(
+    monkeypatch: pytest.MonkeyPatch,
+    bad_body: Any,
+) -> None:
+    def fake_urlopen(req: Any) -> _FakeResponse:
+        raise AssertionError("a blank body must fail closed before any network I/O")
+
+    client = _patch_client(monkeypatch, fake_urlopen)
+    with pytest.raises(JiraAPIError, match="non-empty body"):
+        client.post_issue_comment("REC-42", bad_body)
+
+
+def test_post_issue_comment_http_404_surfaces_as_tracker_not_found(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_urlopen(req: Any) -> Any:
+        if _route_key(req) == COMMENT_POST_ROUTE:
+            raise _http_error(req, 404, b"gone")
+        return _FakeResponse(_issue_payload())
+
+    client = _patch_client(monkeypatch, fake_urlopen)
+    with pytest.raises(JiraNotFoundError, match="not found") as excinfo:
+        client.post_issue_comment("REC-42", "body")
+    assert excinfo.value.status_code == 404
+    assert isinstance(excinfo.value, TrackerNotFoundError)
+
+
+def test_post_issue_comment_verifies_scope_before_posting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fields = {**_issue_payload()["fields"], "project": {"key": "OTHER"}}
+    calls: list[Any] = []
+    client = _routed_client(
+        monkeypatch,
+        {ISSUE_ROUTE: _issue_payload(fields=fields), COMMENT_POST_ROUTE: _comment("c1")},
+        calls,
+    )
+    with pytest.raises(JiraAPIError, match="refusing cross-project access"):
+        client.post_issue_comment("REC-42", "body")
+    # The write must never be issued after the scope guard fails.
+    assert [_route_key(req) for req in calls] == [ISSUE_ROUTE]
+
+
+def test_post_issue_comment_blank_ref_rejected() -> None:
+    client = _client()
+    for bad in ("", "   ", None):
+        with pytest.raises(JiraNotFoundError, match="issue id is required"):
+            client.post_issue_comment(bad, "body")
+
+
+def test_post_issue_comment_empty_response_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # `allow_empty=False` is deliberate on the comment POST: an empty 200/201
+    # must never be fabricated into a comment dict.
+    calls: list[Any] = []
+    client = _routed_client(
+        monkeypatch,
+        {ISSUE_ROUTE: _issue_payload(), COMMENT_POST_ROUTE: None},
+        calls,
+    )
+    with pytest.raises(JiraAPIError, match="empty response"):
+        client.post_issue_comment("REC-42", "body")
+    assert [_route_key(req) for req in calls] == [ISSUE_ROUTE, COMMENT_POST_ROUTE]
+
+
+# ---------------------------------------------------------------------------
+# add_labels
+# ---------------------------------------------------------------------------
+
+
+def test_add_labels_puts_atomic_update_body(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[Any] = []
+    client = _routed_client(
+        monkeypatch,
+        {ISSUE_ROUTE: _issue_payload(), ISSUE_PUT_ROUTE: None},
+        calls,
+    )
+    assert client.add_labels("REC-42", ["ai-pr"]) is None
+    assert [_route_key(req) for req in calls] == [ISSUE_ROUTE, ISSUE_PUT_ROUTE]
+    assert calls[1].get_method() == "PUT"
+    assert calls[1].full_url == f"{BASE_URL}/rest/api/3/issue/REC-42"
+    assert _body(calls[1]) == {"update": {"labels": [{"add": "ai-pr"}]}}
+
+
+def test_add_labels_strips_and_dedupes_order_preserving(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[Any] = []
+    client = _routed_client(
+        monkeypatch,
+        {ISSUE_ROUTE: _issue_payload(), ISSUE_PUT_ROUTE: None},
+        calls,
+    )
+    client.add_labels("REC-42", [" b ", "a", "b", "a"])
+    assert _body(calls[1]) == {"update": {"labels": [{"add": "b"}, {"add": "a"}]}}
+
+
+def test_add_labels_empty_list_is_zero_io_noop(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_urlopen(req: Any) -> _FakeResponse:
+        raise AssertionError("an empty label list must be a zero-I/O no-op")
+
+    client = _patch_client(monkeypatch, fake_urlopen)
+    assert client.add_labels("REC-42", []) is None
+
+
+@pytest.mark.parametrize("bad_labels", ["ai-pr", 42, None, ("a",), {"a"}])
+def test_add_labels_rejects_non_list_before_io(
+    monkeypatch: pytest.MonkeyPatch,
+    bad_labels: Any,
+) -> None:
+    # A bare string would iterate per-character into bogus label names.
+    def fake_urlopen(req: Any) -> _FakeResponse:
+        raise AssertionError("validation must fail closed before any network I/O")
+
+    client = _patch_client(monkeypatch, fake_urlopen)
+    with pytest.raises(JiraAPIError, match="requires a list"):
+        client.add_labels("REC-42", bad_labels)
+
+
+@pytest.mark.parametrize("bad_labels", [[42], [None], ["a", 7]])
+def test_add_labels_rejects_non_string_items_before_io(
+    monkeypatch: pytest.MonkeyPatch,
+    bad_labels: list[Any],
+) -> None:
+    def fake_urlopen(req: Any) -> _FakeResponse:
+        raise AssertionError("validation must fail closed before any network I/O")
+
+    client = _patch_client(monkeypatch, fake_urlopen)
+    with pytest.raises(JiraAPIError, match="must be strings"):
+        client.add_labels("REC-42", bad_labels)
+
+
+@pytest.mark.parametrize("bad_labels", [[""], ["  "], ["a", "   "]])
+def test_add_labels_rejects_blank_items_before_io(
+    monkeypatch: pytest.MonkeyPatch,
+    bad_labels: list[str],
+) -> None:
+    def fake_urlopen(req: Any) -> _FakeResponse:
+        raise AssertionError("validation must fail closed before any network I/O")
+
+    client = _patch_client(monkeypatch, fake_urlopen)
+    with pytest.raises(JiraAPIError, match="non-empty"):
+        client.add_labels("REC-42", bad_labels)
+
+
+def test_add_labels_rejects_control_characters_before_io(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_urlopen(req: Any) -> _FakeResponse:
+        raise AssertionError("validation must fail closed before any network I/O")
+
+    client = _patch_client(monkeypatch, fake_urlopen)
+    with pytest.raises(JiraAPIError, match="control characters"):
+        client.add_labels("REC-42", ["ready\r\n-for-work"])
+
+
+def test_add_labels_verifies_scope_before_put(monkeypatch: pytest.MonkeyPatch) -> None:
+    fields = {**_issue_payload()["fields"], "project": {"key": "OTHER"}}
+    calls: list[Any] = []
+    client = _routed_client(
+        monkeypatch,
+        {ISSUE_ROUTE: _issue_payload(fields=fields), ISSUE_PUT_ROUTE: _FakeResponse(None)},
+        calls,
+    )
+    with pytest.raises(JiraAPIError, match="refusing cross-project access"):
+        client.add_labels("REC-42", ["ai-pr"])
+    # The write must never be issued after the scope guard fails.
+    assert [_route_key(req) for req in calls] == [ISSUE_ROUTE]
+
+
+def test_add_labels_http_404_surfaces_as_tracker_not_found(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_urlopen(req: Any) -> Any:
+        if _route_key(req) == ISSUE_PUT_ROUTE:
+            raise _http_error(req, 404, b"gone")
+        return _FakeResponse(_issue_payload())
+
+    client = _patch_client(monkeypatch, fake_urlopen)
+    with pytest.raises(JiraNotFoundError, match="not found") as excinfo:
+        client.add_labels("REC-42", ["ai-pr"])
+    assert excinfo.value.status_code == 404
+    assert isinstance(excinfo.value, TrackerNotFoundError)
+
+
+def test_add_labels_http_400_surfaces_as_plain_api_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Jira's no-spaces label rule is NOT special-cased client-side: the
+    # server's HTTP 400 surfaces as plain JiraAPIError (Architecture Doc §3).
+    def fake_urlopen(req: Any) -> Any:
+        if _route_key(req) == ISSUE_PUT_ROUTE:
+            raise _http_error(req, 400, b"Label 'has space' is invalid")
+        return _FakeResponse(_issue_payload())
+
+    client = _patch_client(monkeypatch, fake_urlopen)
+    with pytest.raises(JiraAPIError, match="HTTP 400") as excinfo:
+        client.add_labels("REC-42", ["has space"])
+    assert not isinstance(excinfo.value, JiraNotFoundError)
+
+
+# ---------------------------------------------------------------------------
+# remove_label
+# ---------------------------------------------------------------------------
+
+
+def test_remove_label_puts_remove_operation(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[Any] = []
+    client = _routed_client(
+        monkeypatch,
+        {ISSUE_ROUTE: _issue_payload(), ISSUE_PUT_ROUTE: None},
+        calls,
+    )
+    assert client.remove_label("REC-42", "ai-pr") is None
+    assert [_route_key(req) for req in calls] == [ISSUE_ROUTE, ISSUE_PUT_ROUTE]
+    assert calls[1].get_method() == "PUT"
+    assert _body(calls[1]) == {"update": {"labels": [{"remove": "ai-pr"}]}}
+
+
+def test_remove_label_strips_label(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[Any] = []
+    client = _routed_client(
+        monkeypatch,
+        {ISSUE_ROUTE: _issue_payload(), ISSUE_PUT_ROUTE: None},
+        calls,
+    )
+    client.remove_label("REC-42", "  ai-pr  ")
+    assert _body(calls[1]) == {"update": {"labels": [{"remove": "ai-pr"}]}}
+
+
+@pytest.mark.parametrize("bad_label", ["", "   ", None, 42, []])
+def test_remove_label_rejects_blank_or_non_string_before_io(
+    monkeypatch: pytest.MonkeyPatch,
+    bad_label: Any,
+) -> None:
+    def fake_urlopen(req: Any) -> _FakeResponse:
+        raise AssertionError("validation must fail closed before any network I/O")
+
+    client = _patch_client(monkeypatch, fake_urlopen)
+    with pytest.raises(JiraAPIError, match="non-empty label name"):
+        client.remove_label("REC-42", bad_label)
+
+
+def test_remove_label_rejects_control_characters_before_io(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_urlopen(req: Any) -> _FakeResponse:
+        raise AssertionError("validation must fail closed before any network I/O")
+
+    client = _patch_client(monkeypatch, fake_urlopen)
+    with pytest.raises(JiraAPIError, match="control characters"):
+        client.remove_label("REC-42", "ai\r\n-pr")
+
+
+def test_remove_label_verifies_scope_before_put(monkeypatch: pytest.MonkeyPatch) -> None:
+    fields = {**_issue_payload()["fields"], "project": {"key": "OTHER"}}
+    calls: list[Any] = []
+    client = _routed_client(
+        monkeypatch,
+        {ISSUE_ROUTE: _issue_payload(fields=fields), ISSUE_PUT_ROUTE: _FakeResponse(None)},
+        calls,
+    )
+    with pytest.raises(JiraAPIError, match="refusing cross-project access"):
+        client.remove_label("REC-42", "ai-pr")
+    # The write must never be issued after the scope guard fails.
+    assert [_route_key(req) for req in calls] == [ISSUE_ROUTE]
+
+
+def test_remove_label_http_404_surfaces_as_tracker_not_found(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_urlopen(req: Any) -> Any:
+        if _route_key(req) == ISSUE_PUT_ROUTE:
+            raise _http_error(req, 404, b"gone")
+        return _FakeResponse(_issue_payload())
+
+    client = _patch_client(monkeypatch, fake_urlopen)
+    with pytest.raises(JiraNotFoundError, match="not found") as excinfo:
+        client.remove_label("REC-42", "ai-pr")
+    assert excinfo.value.status_code == 404
+    assert isinstance(excinfo.value, TrackerNotFoundError)
+
+
+# ---------------------------------------------------------------------------
+# set_workflow_state
+# ---------------------------------------------------------------------------
+
+
+def test_set_workflow_state_gets_then_posts_transition(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # `_issue_payload()` defaults to status "In Progress"; the target here is
+    # a different state, so both /transitions requests must be issued.
+    calls: list[Any] = []
+    client = _routed_client(
+        monkeypatch,
+        {
+            ISSUE_ROUTE: _issue_payload(),
+            TRANSITIONS_ROUTE: _transitions_payload(),
+            TRANSITION_POST_ROUTE: None,
+        },
+        calls,
+    )
+    assert client.set_workflow_state("REC-42", "In Review") is None
+    assert [_route_key(req) for req in calls] == [
+        ISSUE_ROUTE,
+        TRANSITIONS_ROUTE,
+        TRANSITION_POST_ROUTE,
+    ]
+    assert calls[2].get_method() == "POST"
+    assert calls[2].full_url == f"{BASE_URL}/rest/api/3/issue/REC-42/transitions"
+    assert _body(calls[2]) == {"transition": {"id": "31"}}
+
+
+def test_set_workflow_state_blank_state_name_is_zero_io_noop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_urlopen(req: Any) -> _FakeResponse:
+        raise AssertionError("a blank state name must be a zero-I/O no-op")
+
+    client = _patch_client(monkeypatch, fake_urlopen)
+    for bad in ("", "   ", None):
+        assert client.set_workflow_state("REC-42", bad) is None
+
+
+def test_set_workflow_state_idempotent_noop_without_transitions_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The issue already sits in the target state (case-insensitive): the
+    # short-circuit must happen after get_issue WITHOUT calling /transitions
+    # (Jira workflows often omit self-transitions).
+    calls: list[Any] = []
+    client = _routed_client(
+        monkeypatch,
+        {
+            ISSUE_ROUTE: _issue_payload(),
+            TRANSITIONS_ROUTE: _transitions_payload(),
+            TRANSITION_POST_ROUTE: _FakeResponse(None),
+        },
+        calls,
+    )
+    assert client.set_workflow_state("REC-42", "in progress") is None
+    assert [_route_key(req) for req in calls] == [ISSUE_ROUTE]
+
+
+def test_set_workflow_state_matches_to_name_case_insensitively_with_whitespace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[Any] = []
+    client = _routed_client(
+        monkeypatch,
+        {
+            ISSUE_ROUTE: _issue_payload(),
+            TRANSITIONS_ROUTE: _transitions_payload(),
+            TRANSITION_POST_ROUTE: None,
+        },
+        calls,
+    )
+    client.set_workflow_state("REC-42", "  in review  ")
+    assert _body(calls[2]) == {"transition": {"id": "31"}}
+
+
+def test_set_workflow_state_to_name_takes_precedence_over_display_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Two-pass matching: pass 1 scans ALL `to.name`s before pass 2 ever
+    # looks at transition `name`s — so `to.name` wins regardless of list
+    # order (here the display-name match appears FIRST in the list).
+    transitions = {
+        "transitions": [
+            {"id": "11", "name": "In Review", "to": {"name": "Done"}},
+            {"id": "22", "name": "Start review", "to": {"name": "In Review"}},
+        ]
+    }
+    calls: list[Any] = []
+    client = _routed_client(
+        monkeypatch,
+        {
+            ISSUE_ROUTE: _issue_payload(),
+            TRANSITIONS_ROUTE: transitions,
+            TRANSITION_POST_ROUTE: None,
+        },
+        calls,
+    )
+    client.set_workflow_state("REC-42", "In Review")
+    assert _body(calls[2]) == {"transition": {"id": "22"}}
+
+
+def test_set_workflow_state_falls_back_to_transition_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Some Jira workflows expose transitions whose `name` is the state the
+    # caller wants but whose `to.name` differs (or is absent); with NO
+    # to.name matching anywhere, the transition name resolves.
+    transitions = {
+        "transitions": [
+            {"id": "31", "name": "In Review", "to": {"name": "Review Bucket"}},
+        ]
+    }
+    calls: list[Any] = []
+    client = _routed_client(
+        monkeypatch,
+        {
+            ISSUE_ROUTE: _issue_payload(),
+            TRANSITIONS_ROUTE: transitions,
+            TRANSITION_POST_ROUTE: None,
+        },
+        calls,
+    )
+    client.set_workflow_state("REC-42", "In Review")
+    assert _body(calls[2]) == {"transition": {"id": "31"}}
+
+
+def test_set_workflow_state_unmatched_target_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # "Done" IS available but the caller asks for "Blocked"; the error must
+    # list the available transition/target names and never issue the POST.
+    calls: list[Any] = []
+    client = _routed_client(
+        monkeypatch,
+        {
+            ISSUE_ROUTE: _issue_payload(),
+            TRANSITIONS_ROUTE: _transitions_payload(),
+            TRANSITION_POST_ROUTE: _FakeResponse(None),
+        },
+        calls,
+    )
+    with pytest.raises(JiraAPIError, match="no transition to workflow state") as excinfo:
+        client.set_workflow_state("REC-42", "Blocked")
+    message = str(excinfo.value)
+    assert "name='Go to review'" in message
+    assert "to.name='In Review'" in message
+    assert [_route_key(req) for req in calls] == [ISSUE_ROUTE, TRANSITIONS_ROUTE]
+
+
+@pytest.mark.parametrize("bad_id", [None, "", "   ", 31])
+def test_set_workflow_state_blank_or_non_string_transition_id_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+    bad_id: Any,
+) -> None:
+    transitions = {
+        "transitions": [{"id": bad_id, "name": "Go to review", "to": {"name": "In Review"}}]
+    }
+    client = _routed_client(
+        monkeypatch,
+        {ISSUE_ROUTE: _issue_payload(), TRANSITIONS_ROUTE: transitions},
+        [],
+    )
+    with pytest.raises(JiraAPIError, match="no usable id"):
+        client.set_workflow_state("REC-42", "In Review")
+
+
+def test_set_workflow_state_rejects_non_list_transitions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _routed_client(
+        monkeypatch,
+        {ISSUE_ROUTE: _issue_payload(), TRANSITIONS_ROUTE: {"transitions": "bad"}},
+        [],
+    )
+    with pytest.raises(JiraAPIError, match="transitions list"):
+        client.set_workflow_state("REC-42", "In Review")
+
+
+def test_set_workflow_state_rejects_non_object_transition_entries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _routed_client(
+        monkeypatch,
+        {ISSUE_ROUTE: _issue_payload(), TRANSITIONS_ROUTE: {"transitions": ["nope"]}},
+        [],
+    )
+    with pytest.raises(JiraAPIError, match="non-object entry"):
+        client.set_workflow_state("REC-42", "In Review")
+
+
+def test_set_workflow_state_transitions_get_404_surfaces_as_tracker_not_found(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_urlopen(req: Any) -> Any:
+        if _route_key(req) == TRANSITIONS_ROUTE:
+            raise _http_error(req, 404, b"gone")
+        return _FakeResponse(_issue_payload())
+
+    client = _patch_client(monkeypatch, fake_urlopen)
+    with pytest.raises(JiraNotFoundError, match="not found") as excinfo:
+        client.set_workflow_state("REC-42", "In Review")
+    assert excinfo.value.status_code == 404
+    assert isinstance(excinfo.value, TrackerNotFoundError)
+
+
+def test_set_workflow_state_transition_post_404_surfaces_as_tracker_not_found(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_urlopen(req: Any) -> Any:
+        if _route_key(req) == TRANSITION_POST_ROUTE:
+            raise _http_error(req, 404, b"gone")
+        if _route_key(req) == TRANSITIONS_ROUTE:
+            return _FakeResponse(_transitions_payload())
+        return _FakeResponse(_issue_payload())
+
+    client = _patch_client(monkeypatch, fake_urlopen)
+    with pytest.raises(JiraNotFoundError, match="not found") as excinfo:
+        client.set_workflow_state("REC-42", "In Review")
+    assert excinfo.value.status_code == 404
+
+
+def test_set_workflow_state_verifies_scope_before_transitions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fields = {**_issue_payload()["fields"], "project": {"key": "OTHER"}}
+    calls: list[Any] = []
+    client = _routed_client(
+        monkeypatch,
+        {
+            ISSUE_ROUTE: _issue_payload(fields=fields),
+            TRANSITIONS_ROUTE: _transitions_payload(),
+        },
+        calls,
+    )
+    with pytest.raises(JiraAPIError, match="refusing cross-project access"):
+        client.set_workflow_state("REC-42", "In Review")
+    # No transition request may be issued after the scope guard fails.
+    assert [_route_key(req) for req in calls] == [ISSUE_ROUTE]
+
+
+def test_set_workflow_state_blank_ref_rejected() -> None:
+    client = _client()
+    for bad in ("", "   ", None):
+        with pytest.raises(JiraNotFoundError, match="issue id is required"):
+            client.set_workflow_state(bad, "In Review")

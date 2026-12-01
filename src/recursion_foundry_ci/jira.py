@@ -1,11 +1,11 @@
 """Zero-dependency Jira Cloud REST API v3 client for the pluggable issue-tracker backend.
 
-Implements the read half of the `IssueTrackerClient` protocol against a Jira
-Cloud `https://<site>/rest/api/3` deployment using only the standard library
-(`urllib.request`), mirroring the hardening of `linear.py`: HTTPS-only
+Implements the full `IssueTrackerClient` protocol (reads and writes) against
+a Jira Cloud `https://<site>/rest/api/3` deployment using only the standard
+library (`urllib.request`), mirroring the hardening of `linear.py`: HTTPS-only
 transport, a redirect handler that never forwards the `Authorization` header
 cross-origin, capped pagination, and fail-closed handling of HTTP, network,
-and JSON failures. Write methods ship separately (REC-63).
+and JSON failures.
 
 Authentication is RFC 7617 Basic auth (`email:api_token`, base64-encoded) —
 the Atlassian API-token scheme — instead of Linear's bearer key.
@@ -19,9 +19,10 @@ write methods: with no resolution step, Linear's implicit write-path scope
 guard disappears — every write method must verify project scope before
 mutating (route through `get_issue` and rely on its cross-project guard).
 
-Not-found translation is deliberately SCOPED: only issue-rooted endpoints
-(`get_issue`, `list_issue_comments`) map HTTP 404 to `JiraNotFoundError`,
-because there the 404 IS the issue. A 404 on the search endpoint
+Not-found translation is deliberately SCOPED: only endpoints rooted at
+exactly one issue (`get_issue`, `list_issue_comments`, and every
+write/transition endpoint) map HTTP 404 to `JiraNotFoundError`, because
+there the 404 IS the issue. A 404 on the search endpoint
 (`/rest/api/3/search/jql`) indicates a bad `base_url`/server, not a missing
 issue, and raises plain `JiraAPIError`.
 """
@@ -37,7 +38,7 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any
+from typing import Any, NoReturn
 
 from recursion_foundry_ci._http import DEFAULT_TIMEOUT_S, _SameOriginRedirectHandler
 from recursion_foundry_ci.tracker import (
@@ -214,6 +215,25 @@ class JiraNotFoundError(JiraAPIError, TrackerNotFoundError):
         super().__init__(message, status_code=404, url=url, body=body)
 
 
+def _translate_issue_404(exc: JiraAPIError, trimmed: str) -> NoReturn:
+    """Re-raise `exc`, translating issue-rooted HTTP 404s to `JiraNotFoundError`.
+
+    Scoped not-found translation: every endpoint rooted at exactly ONE issue
+    (`get_issue`, `list_issue_comments`, and each write/transition endpoint)
+    maps HTTP 404 to `JiraNotFoundError(status_code=404)` — there the 404 IS
+    the issue. A cross-project or transport failure must never read as a
+    missing issue — `preflight.py` treats `status_code == 404` as "linked
+    issue deleted → skip" and would silently swallow it — so any other
+    status (and non-HTTP failures, whose `status_code` is None) re-raises
+    unchanged.
+    """
+    if exc.status_code == 404:
+        raise JiraNotFoundError(
+            f"Jira issue {trimmed!r} not found", url=exc.url, body=exc.body
+        ) from exc
+    raise exc
+
+
 # ---------------------------------------------------------------------------
 # Payload normalization
 # ---------------------------------------------------------------------------
@@ -337,11 +357,16 @@ def _jql_string_literal(value: str) -> str:
 class UrllibJiraClient:
     """Zero-dependency Jira Cloud REST API v3 client built on `urllib.request`.
 
-    Read-only in this milestone (`get_issue`, `list_ready_issues`,
-    `list_issue_comments`); write methods ship with REC-63. Every list
-    operation paginates automatically (cursor token for search,
-    `startAt`/`total` math for comments) so callers never suffer
-    partial-page truncation, capped at `MAX_PAGES`.
+    Implements the full `IssueTrackerClient` protocol: the read methods
+    (`get_issue`, `list_ready_issues`, `list_issue_comments`) plus the write
+    methods (`post_issue_comment`, `add_labels`, `remove_label`,
+    `set_workflow_state`). Every mutating call verifies project scope via
+    `get_issue` BEFORE issuing any write or transition request — Jira API
+    tokens are site-wide and REST v3 has no resolution step, so the
+    cross-project guard is the only scope boundary. Every list operation
+    paginates automatically (cursor token for search, `startAt`/`total` math
+    for comments) so callers never suffer partial-page truncation, capped at
+    `MAX_PAGES`.
     """
 
     # Safety cap on pagination traversal: prevents self-referential or stuck
@@ -483,9 +508,11 @@ class UrllibJiraClient:
         Every failure mode — HTTP error, network/timeout/connection failure,
         an empty response body, invalid JSON, and a non-object JSON envelope
         — raises `JiraAPIError`. No retry/backoff (parity with `linear.py`).
-        `allow_empty=True` lets `204 No Content` write responses (REC-63)
-        flow through as `None` without a transport refactor; its behavioral
-        contract is REC-63's to specify.
+        `allow_empty=True` lets bodyless write responses (`204 No Content`
+        from label updates and workflow transitions) flow through as `None`;
+        a NON-empty response still decodes and validates strictly — invalid
+        JSON, a non-object envelope, and HTTP failures fail closed
+        regardless of the flag.
         """
         headers: dict[str, str] = {
             "Accept": "application/json",
@@ -571,14 +598,8 @@ class UrllibJiraClient:
         except JiraAPIError as exc:
             # Scoped not-found translation: this endpoint roots at exactly
             # ONE issue, so an HTTP 404 here IS the issue. A cross-project or
-            # transport failure must never read as a missing issue —
-            # `preflight.py` treats `status_code == 404` as "linked issue
-            # deleted → skip" and would silently swallow it.
-            if exc.status_code == 404:
-                raise JiraNotFoundError(
-                    f"Jira issue {trimmed!r} not found", url=exc.url, body=exc.body
-                ) from exc
-            raise
+            # transport failure must never read as a missing issue.
+            _translate_issue_404(exc, trimmed)
         assert payload is not None  # `_request` raises on empty reads
         return _normalize_jira_issue(
             payload, project_key=self._project_key, base_url=self._base_url
@@ -761,11 +782,7 @@ class UrllibJiraClient:
                 # exactly one issue, so an HTTP 404 here IS the issue (e.g.
                 # a reference whose issue was deleted between the scope
                 # check and the comment read).
-                if exc.status_code == 404:
-                    raise JiraNotFoundError(
-                        f"Jira issue {trimmed!r} not found", url=exc.url, body=exc.body
-                    ) from exc
-                raise
+                _translate_issue_404(exc, trimmed)
             pages += 1
             assert payload is not None  # `_request` raises on empty reads
             raw_total = payload.get("total")
@@ -804,3 +821,226 @@ class UrllibJiraClient:
                     "refusing to continue."
                 )
         return normalized
+
+    def post_issue_comment(self, issue_id: str, body: str) -> dict[str, Any]:
+        """Post one comment to an issue and return the normalized comment.
+
+        Validates `body` BEFORE any network I/O (fail-closed): a blank or
+        non-string body must never reach the transport. Project scope is
+        verified via `get_issue` before the write, then the text is sent as
+        ADF v1 (`text_to_adf`) — Jira REST v3 stores comment bodies in ADF,
+        not markdown — with `allow_empty=False`, so an empty 200/201
+        response fails closed instead of fabricating a comment dict. The
+        payload is normalized via `_normalize_jira_comment` so `body`,
+        `user.login`, and `created_at` match the `IssueTrackerClient` /
+        `markers.py` contract.
+        """
+        if not isinstance(body, str) or not body.strip():
+            raise JiraAPIError("post_issue_comment requires a non-empty body")
+        trimmed = issue_id.strip() if isinstance(issue_id, str) else ""
+        # Scope verification (and 404 translation) happens in get_issue,
+        # before any write request.
+        self.get_issue(trimmed)
+        ref = self._issue_ref(issue_id)
+        url = f"{self._base_url}/rest/api/3/issue/{ref}/comment"
+        try:
+            payload = self._request(
+                method="POST", url=url, payload={"body": text_to_adf(body)}
+            )
+        except JiraAPIError as exc:
+            # Issue-rooted endpoint: a 404 here IS the issue (e.g. the issue
+            # was deleted between the scope check and the write).
+            _translate_issue_404(exc, trimmed)
+        assert payload is not None  # `_request` raises on empty reads
+        return _normalize_jira_comment(payload)
+
+    def add_labels(self, issue_id: str, labels: list[str]) -> None:
+        """Add labels to an issue atomically (zero-I/O no-op for an empty list).
+
+        Validates inputs BEFORE any network I/O: a bare string would iterate
+        per-character into bogus label names, and blank or control-character
+        entries must never reach the transport. Empty `labels == []` is a
+        zero-I/O no-op (parity with `linear.py`). Names are stripped and
+        deduplicated order-preservingly (`dict.fromkeys`), then applied via
+        the atomic `update.labels` `add` operations — never a read-modify-
+        write of the label list, which would race concurrent editors. Jira's
+        no-spaces label rule is deliberately NOT special-cased here (parity
+        with the Architecture Doc §3): an invalid label surfaces as Jira's
+        HTTP 400 → `JiraAPIError`. `allow_empty=True` accepts the
+        `204 No Content` response.
+        """
+        if not isinstance(labels, list):
+            raise JiraAPIError("add_labels requires a list of label names")
+        for label in labels:
+            if not isinstance(label, str):
+                raise JiraAPIError(f"Label names must be strings, got {type(label).__name__}")
+            if not label.strip():
+                raise JiraAPIError("Label names must be non-empty strings")
+            if _CONTROL_CHARS_RE.search(label):
+                raise JiraAPIError("Label names must not contain control characters")
+        if not labels:
+            # An empty request would only burn a round-trip; treat it as a
+            # zero-I/O no-op.
+            return None
+        trimmed = issue_id.strip() if isinstance(issue_id, str) else ""
+        # Scope verification (and 404 translation) happens in get_issue,
+        # before any write request.
+        self.get_issue(trimmed)
+        ref = self._issue_ref(issue_id)
+        # `dict.fromkeys` dedupes repeated names, order-preserving.
+        unique_names = list(dict.fromkeys(label.strip() for label in labels))
+        url = f"{self._base_url}/rest/api/3/issue/{ref}"
+        try:
+            self._request(
+                method="PUT",
+                url=url,
+                payload={"update": {"labels": [{"add": name} for name in unique_names]}},
+                allow_empty=True,
+            )
+        except JiraAPIError as exc:
+            # Issue-rooted endpoint: a 404 here IS the issue.
+            _translate_issue_404(exc, trimmed)
+        return None
+
+    def remove_label(self, issue_id: str, label: str) -> None:
+        """Remove one label from an issue (`204 No Content`; server-idempotent).
+
+        Validates `label` BEFORE any network I/O (fail-closed): a blank or
+        non-string name, or one carrying control characters, must never
+        reach the transport. Project scope is verified via `get_issue`
+        before the write, then the removal is issued as an atomic
+        `update.labels` `remove` operation with `allow_empty=True` —
+        removing an already-absent label is idempotent server-side. Jira's
+        no-spaces label rule is NOT special-cased here: an invalid label
+        surfaces as Jira's HTTP 400 → `JiraAPIError`.
+        """
+        if not isinstance(label, str) or not label.strip():
+            raise JiraAPIError("remove_label requires a non-empty label name")
+        if _CONTROL_CHARS_RE.search(label):
+            raise JiraAPIError("Label names must not contain control characters")
+        trimmed = issue_id.strip() if isinstance(issue_id, str) else ""
+        # Scope verification (and 404 translation) happens in get_issue,
+        # before any write request.
+        self.get_issue(trimmed)
+        ref = self._issue_ref(issue_id)
+        url = f"{self._base_url}/rest/api/3/issue/{ref}"
+        try:
+            self._request(
+                method="PUT",
+                url=url,
+                payload={"update": {"labels": [{"remove": label.strip()}]}},
+                allow_empty=True,
+            )
+        except JiraAPIError as exc:
+            # Issue-rooted endpoint: a 404 here IS the issue.
+            _translate_issue_404(exc, trimmed)
+        return None
+
+    @staticmethod
+    def _validate_transitions(payload: dict[str, Any]) -> list[dict[str, Any]]:
+        """Validate the `/transitions` payload shape (fail-closed)."""
+        raw_transitions = payload.get("transitions")
+        if not isinstance(raw_transitions, list):
+            raise JiraAPIError("Jira transitions response must carry a transitions list")
+        transitions: list[dict[str, Any]] = []
+        for entry in raw_transitions:
+            if not isinstance(entry, dict):
+                # Valid-JSON but malformed payloads must fail closed as an
+                # API error, never crash later with a bare TypeError.
+                raise JiraAPIError("Unexpected non-object entry in Jira transitions")
+            transitions.append(entry)
+        return transitions
+
+    @staticmethod
+    def _select_transition_id(transitions: list[dict[str, Any]], target: str) -> str:
+        """Resolve the transition that moves an issue into `target` (two-pass).
+
+        Pass one matches every transition's `to.name` (the state the
+        transition moves the issue INTO); pass two falls back to the
+        transition's own `name` only when NO `to.name` matched anywhere, so
+        `to.name` always takes precedence regardless of list order. Both
+        passes compare trimmed and casefolded. The matched entry's `id` must
+        be a non-empty string (the transition POST keys on it verbatim);
+        anything else — and an unmatched target — fails closed, listing the
+        available transition and target names.
+        """
+
+        def _names(entry: dict[str, Any]) -> tuple[str, str]:
+            """Return the transition's own name and its target state name."""
+            own = entry.get("name")
+            to = entry.get("to")
+            to_name = to.get("name") if isinstance(to, dict) else None
+            own_str = own if isinstance(own, str) else ""
+            to_str = to_name if isinstance(to_name, str) else ""
+            return own_str, to_str
+
+        def _validated_id(entry: dict[str, Any]) -> str:
+            raw_id = entry.get("id")
+            if not isinstance(raw_id, str) or not raw_id.strip():
+                raise JiraAPIError("Matched Jira transition carries no usable id")
+            return raw_id.strip()
+
+        target_folded = target.casefold()
+        for entry in transitions:
+            _, to_name = _names(entry)
+            if to_name.strip().casefold() == target_folded:
+                return _validated_id(entry)
+        for entry in transitions:
+            own_name, _ = _names(entry)
+            if own_name.strip().casefold() == target_folded:
+                return _validated_id(entry)
+        available = "; ".join(
+            f"name={own_name!r} to.name={to_name!r}"
+            for own_name, to_name in map(_names, transitions)
+        )
+        raise JiraAPIError(
+            f"Jira has no transition to workflow state {target!r}; "
+            f"available transitions: {available}"
+        )
+
+    def set_workflow_state(self, issue_id: str, state_name: str) -> None:
+        """Transition an issue to a workflow state by name (documented no-ops).
+
+        A blank or non-string `state_name` means the state mapping is
+        disabled in config — a zero-I/O no-op (parity with `linear.py`).
+        Otherwise project scope is verified via `get_issue` FIRST, and an
+        issue already sitting in the target state (trimmed, case-insensitive)
+        short-circuits WITHOUT calling `/transitions` — Jira workflows often
+        omit self-transitions, so re-transitioning would fail. Transitions
+        are fetched (`allow_empty=False`), structurally validated, and
+        resolved with the two-pass `to.name`-then-`name` match (see
+        `_select_transition_id`), then executed via `POST .../transitions`
+        with `allow_empty=True` (`204 No Content`).
+        """
+        if not isinstance(state_name, str) or not state_name.strip():
+            return None
+        target = state_name.strip()
+        trimmed = issue_id.strip() if isinstance(issue_id, str) else ""
+        # Scope verification (and 404 translation) happens in get_issue,
+        # before any transition request.
+        issue = self.get_issue(trimmed)
+        if issue.state_name.strip().casefold() == target.casefold():
+            # Idempotent short-circuit: no /transitions round-trip at all.
+            return None
+        ref = self._issue_ref(issue_id)
+        url = f"{self._base_url}/rest/api/3/issue/{ref}/transitions"
+        try:
+            payload = self._request(method="GET", url=url)
+        except JiraAPIError as exc:
+            # Issue-rooted endpoint: a 404 here IS the issue.
+            _translate_issue_404(exc, trimmed)
+        assert payload is not None  # `_request` raises on empty reads
+        transitions = self._validate_transitions(payload)
+        transition_id = self._select_transition_id(transitions, target)
+        try:
+            self._request(
+                method="POST",
+                url=url,
+                payload={"transition": {"id": transition_id}},
+                allow_empty=True,
+            )
+        except JiraAPIError as exc:
+            # Issue-rooted endpoint: a 404 here IS the issue (e.g. the issue
+            # was deleted between the transitions fetch and the POST).
+            _translate_issue_404(exc, trimmed)
+        return None
