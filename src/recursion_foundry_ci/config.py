@@ -2,17 +2,30 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 import tomllib
 import unicodedata
+import urllib.parse
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 DEFAULT_CONFIG_FILENAME = ".agentic-ci.toml"
 VALID_HITL_BACKENDS = frozenset({"github_comment", "slack", "telegram", "webhook", "noop"})
-VALID_TRACKER_BACKENDS = frozenset({"github", "linear"})
+VALID_TRACKER_BACKENDS = frozenset({"github", "linear", "jira"})
+# Jira state *categories* (the coarse Jira Cloud tri-state whose JQL mapping is
+# configurable per workspace). Intake eligibility narrows to these; lowercase
+# canonical keys only.
+VALID_JIRA_STATE_CATEGORIES = frozenset({"new", "indeterminate", "done"})
 DEFAULT_LINEAR_API_URL = "https://api.linear.app/graphql"
+# `parsed.hostname` from `urlsplit` is already lowercased, so the DNS hostname
+# pattern only needs lowercase letters/digits (strict label rules: no empty
+# labels, no leading/trailing hyphens, no dots-only degenerate hosts).
+_DNS_HOSTNAME_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$"
+)
+_JIRA_PROJECT_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
@@ -154,6 +167,28 @@ class LinearConfig:
 
 
 @dataclass(frozen=True)
+class JiraConfig:
+    base_url: str = ""
+    project_key: str = ""
+    worker_author_id: str = ""
+    state_in_progress: str = ""
+    state_in_review: str = ""
+    state_needs_human: str = ""
+    state_done: str = ""
+    state_ready: str = ""
+    # Jira state *categories* whose issues are eligible for autonomous intake
+    # (label-state machine stays the primary gate; this narrows further).
+    # Default ("new",) mirrors the linear default shape: "indeterminate" is
+    # deliberately excluded because "indeterminate" states can include
+    # mid-flight/human-escalated states that must not re-qualify for the
+    # scheduled poller.
+    intake_allowed_state_categories: tuple[str, ...] = ("new",)
+    # Max W1 dispatches per scheduled poller tick (mirrors
+    # [linear].poller_max_dispatch).
+    poller_max_dispatch: int = 5
+
+
+@dataclass(frozen=True)
 class Config:
     repo: RepoConfig = field(default_factory=RepoConfig)
     bots: BotsConfig = field(default_factory=BotsConfig)
@@ -165,6 +200,7 @@ class Config:
     hitl: HitlConfig = field(default_factory=HitlConfig)
     tracker: TrackerConfig = field(default_factory=TrackerConfig)
     linear: LinearConfig = field(default_factory=LinearConfig)
+    jira: JiraConfig = field(default_factory=JiraConfig)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize configuration to plain JSON-compatible Python types."""
@@ -177,6 +213,9 @@ class Config:
         raw["hitl"]["telegram_allowed_user_ids"] = list(self.hitl.telegram_allowed_user_ids)
         raw["hitl"]["slack_allowed_user_ids"] = list(self.hitl.slack_allowed_user_ids)
         raw["linear"]["intake_allowed_state_types"] = list(self.linear.intake_allowed_state_types)
+        raw["jira"]["intake_allowed_state_categories"] = list(
+            self.jira.intake_allowed_state_categories
+        )
         return raw
 
 
@@ -267,6 +306,78 @@ def _expect_str_list(
     return tuple(out)
 
 
+def _validate_jira_base_url(value: str) -> str:
+    """Strictly validate a non-empty Jira base URL as a clean ``https://`` origin.
+
+    Returns the canonical ``https://<host>[:<port>]`` form (lowercase host,
+    bracketed IPv6, no trailing slash). Any query, fragment, path beyond ``/``,
+    userinfo, percent-encoding, or malformed port fails closed.
+    """
+    error_prefix = (
+        '[jira].base_url must be a clean https:// origin (like "https://jira.example.com")'
+    )
+    # urlsplit silently tolerates some of these; reject them up front so a
+    # backslash or query can never smuggle a non-origin URL through.
+    for bad_char in ("?", "#", "\\"):
+        if bad_char in value:
+            raise ConfigError(f"{error_prefix}, got {value!r}")
+    try:
+        parsed = urllib.parse.urlsplit(value)
+        port = parsed.port
+    except ValueError as exc:
+        # Malformed IPv6 literals raise ValueError in urlsplit; out-of-range or
+        # non-numeric ports raise ValueError on `.port` access.
+        raise ConfigError(f"{error_prefix}: {exc}") from exc
+
+    if parsed.scheme.lower() != "https":
+        # API-token credentials must never be sent over plaintext transport.
+        raise ConfigError(f"{error_prefix}, got {value!r}")
+    hostname = parsed.hostname
+    if not hostname:
+        raise ConfigError(f"{error_prefix}, got {value!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ConfigError(f"{error_prefix}: userinfo is not allowed, got {value!r}")
+    if parsed.netloc.endswith(":"):
+        raise ConfigError(f"{error_prefix}: dangling ':' in authority, got {value!r}")
+    if port is not None and port < 1:
+        raise ConfigError(f"{error_prefix}: port must be >= 1, got {value!r}")
+    if port is not None:
+        # Non-canonical port strings (:0443, :0080) are rejected so the
+        # normalized base URL round-trips exactly what was configured.
+        raw_port = parsed.netloc.rsplit(":", 1)[-1]
+        raw_host = parsed.netloc.rsplit(":", 1)[0]
+        if raw_port != str(port):
+            raise ConfigError(
+                f"{error_prefix}: port must be written canonically ({port}), got {value!r}"
+            )
+        # A non-IPv6 authority must not contain extra colons before the port
+        # (e.g. "host:8443:9") — urlsplit would silently read the last group
+        # as the port and drop the middle segment.
+        if ":" in raw_host and not raw_host.startswith("["):
+            raise ConfigError(f"{error_prefix}: malformed authority, got {value!r}")
+    if parsed.path not in ("", "/"):
+        raise ConfigError(f"{error_prefix}: path must be empty or '/', got {value!r}")
+    if parsed.query:
+        raise ConfigError(f"{error_prefix}: query string is not allowed, got {value!r}")
+    if parsed.fragment:
+        raise ConfigError(f"{error_prefix}: fragment is not allowed, got {value!r}")
+
+    # Hostname: a valid IP literal (v4/v6, rejects percent-encoding) or a strict
+    # DNS name. parsed.hostname is lowercased by urlsplit; degenerate ".",
+    # "..", and empty-label hosts fail both checks.
+    host_is_ip = False
+    try:
+        ipaddress.ip_address(hostname)
+        host_is_ip = True
+    except ValueError:
+        pass
+    if not host_is_ip and not _DNS_HOSTNAME_RE.fullmatch(hostname):
+        raise ConfigError(f"{error_prefix}: invalid hostname, got {value!r}")
+
+    host_part = f"[{hostname}]" if host_is_ip and ":" in hostname else hostname
+    return f"https://{host_part}:{port}" if port is not None else f"https://{host_part}"
+
+
 def parse_config(data: dict[str, Any]) -> Config:
     """Validate and construct a `Config` object from a parsed TOML dict."""
     if not isinstance(data, dict):
@@ -283,6 +394,7 @@ def parse_config(data: dict[str, Any]) -> Config:
         "hitl",
         "tracker",
         "linear",
+        "jira",
     }
     unknown_sections = sorted(set(data.keys()) - allowed_sections)
     if unknown_sections:
@@ -562,6 +674,107 @@ def parse_config(data: dict[str, Any]) -> Config:
                 "(configure the bot/app name, user email, or user ID — never a mutable displayName)"
             )
 
+    jira_raw = _expect_section(data, "jira")
+    _check_unknown_keys(
+        jira_raw,
+        {
+            "base_url",
+            "project_key",
+            "worker_author_id",
+            "state_in_progress",
+            "state_in_review",
+            "state_needs_human",
+            "state_done",
+            "state_ready",
+            "intake_allowed_state_categories",
+            "poller_max_dispatch",
+        },
+        "jira",
+    )
+    # Inspect the raw value before _expect_str() strips it: control/format/
+    # surrogate chars and *any* whitespace (including interior spaces) must be
+    # rejected, never silently stripped — a URL with stripped whitespace would
+    # differ from what the operator configured at every later comparison.
+    raw_base_url = jira_raw.get("base_url")
+    if raw_base_url is not None and isinstance(raw_base_url, str):
+        if has_unsafe_author_chars(raw_base_url):
+            raise ConfigError(
+                f"[jira].base_url must not contain control characters (got {raw_base_url!r})"
+            )
+        if any(ch.isspace() for ch in raw_base_url):
+            raise ConfigError(f"[jira].base_url must not contain whitespace (got {raw_base_url!r})")
+    base_url = _expect_str(jira_raw, "base_url", "", "jira", allow_empty=True)
+    if base_url:
+        base_url = _validate_jira_base_url(base_url)
+    project_key = _expect_str(jira_raw, "project_key", "", "jira", allow_empty=True)
+    if project_key and not _JIRA_PROJECT_KEY_RE.fullmatch(project_key):
+        # Uppercase is required directly (no auto-uppercasing): a silently
+        # uppercased key could diverge from the workspace's actual key.
+        raise ConfigError(
+            f'[jira].project_key must match ^[A-Z][A-Z0-9_]*$ (e.g. "REC"), got {project_key!r}'
+        )
+    raw_worker_author_id = jira_raw.get("worker_author_id")
+    if raw_worker_author_id is not None and isinstance(raw_worker_author_id, str):
+        if has_unsafe_author_chars(raw_worker_author_id):
+            raise ConfigError(
+                "[jira].worker_author_id must not contain control characters "
+                f"(got {raw_worker_author_id!r})"
+            )
+        if raw_worker_author_id != raw_worker_author_id.strip():
+            raise ConfigError(
+                "[jira].worker_author_id must not have leading or trailing whitespace "
+                f"(got {raw_worker_author_id!r})"
+            )
+    jira = JiraConfig(
+        base_url=base_url,
+        project_key=project_key,
+        worker_author_id=_expect_str(jira_raw, "worker_author_id", "", "jira", allow_empty=True),
+        state_in_progress=_expect_str(jira_raw, "state_in_progress", "", "jira", allow_empty=True),
+        state_in_review=_expect_str(jira_raw, "state_in_review", "", "jira", allow_empty=True),
+        state_needs_human=_expect_str(jira_raw, "state_needs_human", "", "jira", allow_empty=True),
+        state_done=_expect_str(jira_raw, "state_done", "", "jira", allow_empty=True),
+        state_ready=_expect_str(jira_raw, "state_ready", "", "jira", allow_empty=True),
+        intake_allowed_state_categories=_expect_str_list(
+            jira_raw,
+            "intake_allowed_state_categories",
+            JiraConfig.intake_allowed_state_categories,
+            "jira",
+            # Rejecting [] here is intentional even though
+            # [linear].intake_allowed_state_types allows it: a Jira intake
+            # allowlist is a closed set of category names, so an empty list
+            # almost certainly means a typo'd key name rather than a
+            # deliberate "never intake" — fail closed instead of silently
+            # matching nothing forever.
+            allow_empty_list=False,
+        ),
+        poller_max_dispatch=_expect_int(jira_raw, "poller_max_dispatch", 5, "jira", minimum=1),
+    )
+    # Validate category membership strictly (lowercase canonical keys only),
+    # preserving order as returned by _expect_str_list.
+    for category in jira.intake_allowed_state_categories:
+        if category not in VALID_JIRA_STATE_CATEGORIES:
+            valid = ", ".join(sorted(VALID_JIRA_STATE_CATEGORIES))
+            raise ConfigError(
+                f"[jira].intake_allowed_state_categories entries must be one of "
+                f"({valid}), got {category!r}"
+            )
+    # Cross-section rules:
+    # A Jira tracker backend is unusable without a workspace origin, a project
+    # key, and a stable worker identity, so reject it at parse time instead of
+    # failing closed at first API call. worker_author_id guards the same
+    # marker-spoofing risk as [linear].worker_author_name (exact-match
+    # authentication of `<!-- ai-deferred-workflows -->` comments).
+    if tracker.backend == "jira":
+        if not jira.base_url:
+            raise ConfigError('[jira].base_url is required when [tracker].backend = "jira"')
+        if not jira.project_key:
+            raise ConfigError('[jira].project_key is required when [tracker].backend = "jira"')
+        if not jira.worker_author_id:
+            raise ConfigError(
+                '[jira].worker_author_id is required when [tracker].backend = "jira" '
+                "(configure the user account ID the worker posts comments with)"
+            )
+
     return Config(
         repo=repo,
         bots=bots,
@@ -573,6 +786,7 @@ def parse_config(data: dict[str, Any]) -> Config:
         hitl=hitl,
         tracker=tracker,
         linear=linear,
+        jira=jira,
     )
 
 

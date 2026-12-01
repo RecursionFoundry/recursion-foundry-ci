@@ -218,7 +218,7 @@ def test_linear_poller_max_dispatch_validated() -> None:
 def test_tracker_backend_and_unknown_keys_rejected() -> None:
     valid = {"checks": {"required": ["Guardrails"]}}
     with pytest.raises(ConfigError, match="must be one of"):
-        parse_config({**valid, "tracker": {"backend": "jira"}})
+        parse_config({**valid, "tracker": {"backend": "gitlab"}})
     with pytest.raises(ConfigError, match="Unknown key"):
         parse_config({**valid, "tracker": {"backend": "github", "url": "x"}})
     with pytest.raises(ConfigError, match="Unknown key"):
@@ -319,3 +319,280 @@ def test_intake_allowed_state_types_validation() -> None:
     # An empty allowlist is legal and fail-closed: intake would match nothing.
     cfg = parse_config({**valid, "linear": {"intake_allowed_state_types": []}})
     assert cfg.linear.intake_allowed_state_types == ()
+
+
+JIRA_FULL = {
+    "base_url": "https://jira.example.com",
+    "project_key": "REC",
+    "worker_author_id": "5b8a1f2c0d9e4f6a7b8c9d0e",
+    "state_in_progress": "In Progress",
+    "state_in_review": "In Review",
+    "state_needs_human": "Blocked",
+    "state_done": "Done",
+    "state_ready": "To Do",
+    "intake_allowed_state_categories": ["new", "indeterminate"],
+    "poller_max_dispatch": 3,
+}
+
+
+def _jira_config(**overrides: object) -> dict[str, object]:
+    return {"checks": {"required": ["Guardrails"]}, "jira": {**JIRA_FULL, **overrides}}  # type: ignore[dict-item]
+
+
+def test_jira_defaults_when_section_omitted() -> None:
+    cfg = parse_config({"checks": {"required": ["Guardrails"]}})
+    assert cfg.jira.base_url == ""
+    assert cfg.jira.project_key == ""
+    assert cfg.jira.worker_author_id == ""
+    assert cfg.jira.state_in_progress == ""
+    assert cfg.jira.state_in_review == ""
+    assert cfg.jira.state_needs_human == ""
+    assert cfg.jira.state_done == ""
+    assert cfg.jira.state_ready == ""
+    assert cfg.jira.intake_allowed_state_categories == ("new",)
+    assert cfg.jira.poller_max_dispatch == 5
+
+
+def test_jira_section_parses_fully_and_serializes() -> None:
+    cfg = parse_config({**_jira_config(), "tracker": {"backend": "jira"}})
+    assert cfg.jira.base_url == "https://jira.example.com"
+    assert cfg.jira.project_key == "REC"
+    assert cfg.jira.worker_author_id == "5b8a1f2c0d9e4f6a7b8c9d0e"
+    assert cfg.jira.state_in_progress == "In Progress"
+    assert cfg.jira.state_in_review == "In Review"
+    assert cfg.jira.state_needs_human == "Blocked"
+    assert cfg.jira.state_done == "Done"
+    assert cfg.jira.state_ready == "To Do"
+    assert cfg.jira.intake_allowed_state_categories == ("new", "indeterminate")
+    assert cfg.jira.poller_max_dispatch == 3
+    raw = cfg.to_dict()
+    assert raw["jira"]["base_url"] == "https://jira.example.com"
+    assert raw["jira"]["intake_allowed_state_categories"] == ["new", "indeterminate"]
+    # Defaults serialize as a JSON-compatible list too.
+    raw = parse_config({"checks": {"required": ["Guardrails"]}}).to_dict()
+    assert raw["jira"]["intake_allowed_state_categories"] == ["new"]
+
+
+def test_jira_unknown_keys_rejected() -> None:
+    valid = {"checks": {"required": ["Guardrails"]}}
+    with pytest.raises(ConfigError, match="Unknown key"):
+        parse_config({**valid, "jira": {"base_url": "https://jira.example.com", "bogus": 1}})
+    with pytest.raises(ConfigError, match="Unknown top-level section"):
+        parse_config({**valid, "jiraa": {}})
+
+
+def test_jira_required_fields_when_backend_jira() -> None:
+    base = {"checks": {"required": ["Guardrails"]}, "tracker": {"backend": "jira"}}
+    with pytest.raises(ConfigError, match=r"\[jira\]\.base_url is required"):
+        parse_config(base)
+    with pytest.raises(ConfigError, match=r"\[jira\]\.project_key is required"):
+        parse_config({**base, "jira": {"base_url": "https://jira.example.com"}})
+    with pytest.raises(ConfigError, match=r"\[jira\]\.worker_author_id is required"):
+        parse_config(
+            {
+                **base,
+                "jira": {"base_url": "https://jira.example.com", "project_key": "REC"},
+            }
+        )
+    # All three present: parses cleanly.
+    cfg = parse_config(
+        {
+            **base,
+            "jira": {
+                "base_url": "https://jira.example.com",
+                "project_key": "REC",
+                "worker_author_id": "abc",
+            },
+        }
+    )
+    assert cfg.tracker.backend == "jira"
+
+
+def test_jira_fields_validated_even_with_github_backend() -> None:
+    # Format validation is unconditional: it must not depend on the active
+    # backend, or switching backends would surface errors only after deploy.
+    with pytest.raises(ConfigError, match="must be a clean https:// origin"):
+        parse_config(_jira_config(base_url="ftp://jira.example.com"))
+    with pytest.raises(ConfigError, match=r"\[jira\]\.project_key must match"):
+        parse_config(_jira_config(project_key="rec"))
+    with pytest.raises(ConfigError, match="control characters"):
+        parse_config(_jira_config(worker_author_id="abc\n"))
+
+
+def test_jira_project_key_format_validation() -> None:
+    valid = {"checks": {"required": ["Guardrails"]}}
+    for bad in ("rec", "1REC", "REC-1", "REC 1", "REC!", "_REC", "rec_1"):
+        with pytest.raises(ConfigError, match=r"\[jira\]\.project_key"):
+            parse_config({**valid, "jira": {"project_key": bad}})
+    for good in ("REC", "REC2", "REC_2", "A", "ABC123_X"):
+        cfg = parse_config({**valid, "jira": {"project_key": good}})
+        assert cfg.jira.project_key == good
+
+
+def test_jira_base_url_rejects_unsafe_and_whitespace() -> None:
+    # Trailing newline / surrounding spaces must be rejected, never stripped.
+    for bad in (
+        "https://jira.example.com\n",
+        "\nhttps://jira.example.com",
+        " https://jira.example.com",
+        "https://jira.example.com ",
+        "https://jira.example.com/x y",
+        "https://jira.example.com\tx",
+        "https://jira.example.com\x00",
+        "https://jira.example.com\x7f",
+        "https://jira.example.com\u200b",
+        "https://jira.example.com\u202e",
+    ):
+        with pytest.raises(ConfigError, match="control characters|whitespace"):
+            parse_config(_jira_config(base_url=bad))
+
+
+def test_jira_base_url_rejects_non_origin_and_malformed() -> None:
+    bad_urls = (
+        # Non-https schemes.
+        "http://jira.example.com",
+        "ftp://jira.example.com",
+        "//jira.example.com",
+        # Query / fragment / path.
+        "https://jira.example.com/projects?jql=x",
+        "https://jira.example.com/#dashboard",
+        "https://jira.example.com/rest/api/3",
+        # Userinfo.
+        "https://user@jira.example.com",
+        "https://user:pass@jira.example.com",
+        # Ports.
+        "https://jira.example.com:0",
+        "https://jira.example.com:0443",
+        "https://jira.example.com:99999",
+        "https://jira.example.com:",
+        "https://jira.example.com:8443:9",
+        # Hostnames.
+        "https://jira.example.com%25.evil.com",
+        "https://jira.example.com..",
+        "https://.",
+        "https://..",
+        "https://a..b",
+        "https://-jira.example.com",
+        "https://jira.example.com-",
+        # Malformed IPv6 and backslash smuggling.
+        "https://[::1",
+        "https://jira.example.com\\@evil.com",
+        "https://jira.example.com/?",
+        "https://jira.example.com/#",
+    )
+    for bad in bad_urls:
+        with pytest.raises(ConfigError, match=r"\[jira\]\.base_url"):
+            parse_config(_jira_config(base_url=bad))
+
+
+def test_jira_base_url_normalizes() -> None:
+    cases = {
+        "https://jira.example.com": "https://jira.example.com",
+        "https://jira.example.com/": "https://jira.example.com",
+        "HTTPS://JIRA.Example.COM/": "https://jira.example.com",
+        "https://jira.example.com:8443/": "https://jira.example.com:8443",
+        "https://192.168.1.10": "https://192.168.1.10",
+        "https://192.168.1.10:8080": "https://192.168.1.10:8080",
+        "https://[::1]": "https://[::1]",
+        "https://[2001:DB8::1]:443": "https://[2001:db8::1]:443",
+        "https://[::ffff:127.0.0.1]": "https://[::ffff:127.0.0.1]",
+    }
+    for raw, expected in cases.items():
+        cfg = parse_config(_jira_config(base_url=raw))
+        assert cfg.jira.base_url == expected
+
+
+def test_jira_worker_author_id_validation() -> None:
+    base = {"checks": {"required": ["Guardrails"]}, "tracker": {"backend": "jira"}}
+    ok_jira = {
+        "base_url": "https://jira.example.com",
+        "project_key": "REC",
+        "worker_author_id": "abc",
+    }
+    ok = {**base, "jira": {**ok_jira}}
+    with pytest.raises(ConfigError, match=r"\[jira\]\.worker_author_id is required"):
+        parse_config(
+            {**base, "jira": {"base_url": "https://jira.example.com", "project_key": "REC"}}
+        )
+    # Leading/trailing/whitespace-only values are rejected, never stripped.
+    for untrimmed in (" abc", "abc ", "  abc  ", "   "):
+        with pytest.raises(ConfigError, match="leading or trailing whitespace"):
+            parse_config({**ok, "jira": {**ok_jira, "worker_author_id": untrimmed}})
+    for ctrl in (
+        "abc\n",
+        "ab\tc",
+        "ab\x00c",
+        "ab\x7fc",
+        "ab\x85c",
+        "ab\u200bc",
+        "ab\u202ec",
+    ):
+        with pytest.raises(ConfigError, match="control characters"):
+            parse_config({**ok, "jira": {**ok_jira, "worker_author_id": ctrl}})
+        # Control-char rejection applies regardless of active backend.
+        with pytest.raises(ConfigError, match="control characters"):
+            parse_config(
+                {"checks": {"required": ["Guardrails"]}, "jira": {"worker_author_id": ctrl}}
+            )
+    # UUIDs and account IDs parse cleanly.
+    for good in (
+        "5b8a1f2c0d9e4f6a7b8c9d0e",
+        "200f3410-c7ff-4770-ae5f-113518fbc059",
+    ):
+        cfg = parse_config({**ok, "jira": {**ok_jira, "worker_author_id": good}})
+        assert cfg.jira.worker_author_id == good
+
+
+def test_jira_intake_allowed_state_categories_validation() -> None:
+    valid = {"checks": {"required": ["Guardrails"]}}
+    with pytest.raises(ConfigError, match="must be a list of strings"):
+        parse_config({**valid, "jira": {"intake_allowed_state_categories": "new"}})
+    with pytest.raises(ConfigError, match="must be a non-empty string"):
+        parse_config({**valid, "jira": {"intake_allowed_state_categories": ["new", ""]}})
+    with pytest.raises(ConfigError, match="must not be empty"):
+        # Unlike [linear].intake_allowed_state_types, an empty list is rejected.
+        parse_config({**valid, "jira": {"intake_allowed_state_categories": []}})
+    with pytest.raises(ConfigError, match="must be one of"):
+        parse_config({**valid, "jira": {"intake_allowed_state_categories": ["started"]}})
+    with pytest.raises(ConfigError, match="must be one of"):
+        # Lowercase canonical keys only — no auto-lowercasing.
+        parse_config({**valid, "jira": {"intake_allowed_state_categories": ["NEW"]}})
+    # Order is preserved and whitespace is stripped.
+    cfg = parse_config({**valid, "jira": {"intake_allowed_state_categories": ["done", " new "]}})
+    assert cfg.jira.intake_allowed_state_categories == ("done", "new")
+
+
+def test_jira_poller_max_dispatch_validated() -> None:
+    valid = {"checks": {"required": ["Guardrails"]}}
+    cfg = parse_config({**valid, "jira": {"poller_max_dispatch": 10}})
+    assert cfg.jira.poller_max_dispatch == 10
+    for bad in ("three", 0, -1, True):
+        with pytest.raises(ConfigError):
+            parse_config({**valid, "jira": {"poller_max_dispatch": bad}})
+
+
+def test_jira_and_linear_configs_coexist_backwards_compatible() -> None:
+    # A full github/linear deployment must parse unchanged alongside [jira].
+    cfg = parse_config(
+        {
+            "checks": {"required": ["Guardrails"]},
+            "tracker": {"backend": "linear"},
+            "linear": {"team_key": "REC", "worker_author_name": "ci-worker"},
+            "jira": {**JIRA_FULL},
+        }
+    )
+    assert cfg.tracker.backend == "linear"
+    assert cfg.linear.team_key == "REC"
+    assert cfg.jira.base_url == "https://jira.example.com"
+    # Adding [jira] does not perturb [linear] or [tracker] defaults. Format
+    # validation is unconditional, so project_key must be a valid one here.
+    cfg = parse_config(
+        {
+            "checks": {"required": ["Guardrails"]},
+            "linear": {"team_key": "REC", "worker_author_name": "ci-worker"},
+            "jira": {"project_key": "JRA"},
+        }
+    )
+    assert cfg.tracker.backend == "github"
+    assert cfg.linear.poller_max_dispatch == 5
+    assert cfg.jira.project_key == "JRA"

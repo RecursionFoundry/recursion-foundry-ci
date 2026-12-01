@@ -259,6 +259,28 @@ def test_create_issue_tracker_factory_rejects_unknown_backend(sample_config, fak
         create_issue_tracker(weird_config, github_client=fake_client, repo=REPO)
 
 
+def test_create_issue_tracker_factory_rejects_jira_backend_not_yet_implemented(
+    sample_config, fake_client
+) -> None:
+    # REC-54 ships [jira] config validation ahead of the client adapter, so a
+    # Config pairing backend="jira" passes every parse_config check. The
+    # factory must still fail closed with a dedicated "not implemented"
+    # error: the catch-all message derives its expected-set from
+    # VALID_TRACKER_BACKENDS and would self-contradict by listing jira as
+    # expected while rejecting it.
+    jira_config = replace(sample_config, tracker=TrackerConfig(backend="jira"))
+    with pytest.raises(
+        TrackerAPIError, match=r'backend = "jira" is not implemented yet'
+    ) as exc_info:
+        create_issue_tracker(jira_config, github_client=fake_client, repo=REPO)
+    message = str(exc_info.value)
+    # The failure must name the missing adapter and the working set, and
+    # must NOT be the "Unknown [tracker].backend" catch-all.
+    assert "Jira client adapter" in message
+    assert "(github, linear)" in message
+    assert "Unknown [tracker].backend" not in message
+
+
 def test_list_ready_issues_rejects_blank_label_fail_closed(fake_client) -> None:
     # The Issues API treats a blank `labels` param as "no filter"; an empty
     # ready-label would silently mark every open issue ready-for-work.
