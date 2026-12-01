@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="524" viewBox="0 0 1000 524" role="img" aria-label="Architecture: an issue tracker (GitHub Issues / Linear) syncs with the fail-closed foundry harness (outer loop, rf-ci + W1&#8211;W6), which exchanges Q&amp;A and alerts with human-in-the-loop backends and drives GitHub PRs &amp; GitHub Actions, where the agent harness (inner loop) turns prompts into code edits.">
+  <style>
+    text { font-family: 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif; }
+  </style>
+
+  <!-- Issue Tracker -->
+  <rect x="260" y="16" width="380" height="88" rx="10" fill="#0F766E"/>
+  <text x="450" y="46" font-size="15" font-weight="700" fill="#FFFFFF" text-anchor="middle">Issue Tracker</text>
+  <text x="450" y="68" font-size="12.5" fill="#E2E8F0" text-anchor="middle">GitHub Issues / Linear</text>
+  <text x="450" y="88" font-size="12.5" fill="#E2E8F0" text-anchor="middle">(Intake &amp; Mirroring)</text>
+
+  <!-- sync (bidirectional) -->
+  <polygon points="450,104 444,116 456,116" fill="#94A3B8"/>
+  <line x1="450" y1="116" x2="450" y2="144" stroke="#94A3B8" stroke-width="1.5"/>
+  <polygon points="450,156 444,144 456,144" fill="#94A3B8"/>
+  <text x="462" y="133" font-size="12" fill="#94A3B8">sync</text>
+
+  <!-- Foundry Harness (Outer Loop) -->
+  <rect x="230" y="160" width="440" height="104" rx="10" fill="#1D4ED8"/>
+  <text x="450" y="192" font-size="15" font-weight="700" fill="#FFFFFF" text-anchor="middle">Foundry Harness (Outer Loop)</text>
+  <text x="450" y="216" font-size="12.5" fill="#E2E8F0" text-anchor="middle">Deterministic, fail-closed</text>
+  <text x="450" y="238" font-size="12.5" fill="#E2E8F0" text-anchor="middle">state machine (rf-ci + W1–W6)</text>
+
+  <!-- Foundry to Forge -->
+  <line x1="450" y1="266" x2="450" y2="290" stroke="#94A3B8" stroke-width="1.5"/>
+  <polygon points="450,300 444,288 456,288" fill="#94A3B8"/>
+
+  <!-- Foundry to HITL elbow connector -->
+  <polygon points="668,208 680,202 680,214" fill="#94A3B8"/>
+  <path d="M 680 208 H 852 V 292" fill="none" stroke="#94A3B8" stroke-width="1.5"/>
+  <polygon points="852,302 846,290 858,290" fill="#94A3B8"/>
+  <text x="764" y="198" font-size="12" fill="#94A3B8" text-anchor="middle">Q&amp;A &amp; alerts</text>
+
+  <!-- Human-in-the-Loop -->
+  <rect x="730" y="304" width="250" height="104" rx="10" fill="#334155"/>
+  <text x="855" y="336" font-size="14" font-weight="700" fill="#FFFFFF" text-anchor="middle">Human-in-the-Loop</text>
+  <text x="855" y="360" font-size="12" fill="#E2E8F0" text-anchor="middle">Slack / Telegram / Hook</text>
+  <text x="855" y="382" font-size="12" fill="#E2E8F0" text-anchor="middle">GitHub Comments / Noop</text>
+
+  <!-- GitHub PRs & Actions -->
+  <rect x="160" y="304" width="520" height="184" rx="10" fill="#475569"/>
+  <text x="420" y="336" font-size="15" font-weight="700" fill="#FFFFFF" text-anchor="middle">GitHub PRs &amp; GitHub Actions</text>
+  <text x="420" y="360" font-size="12.5" fill="#E2E8F0" text-anchor="middle">github-hosted ubuntu-latest / self-hosted K8s ARC</text>
+  <line x1="190" y1="378" x2="650" y2="378" stroke="#94A3B8" stroke-width="1" opacity="0.6"/>
+
+  <rect x="190" y="392" width="460" height="76" rx="8" fill="#6D28D9"/>
+  <text x="420" y="416" font-size="13" font-weight="700" fill="#FFFFFF" text-anchor="middle">Agent Harness (Inner Loop):</text>
+  <text x="420" y="440" font-size="12" fill="#EDE9FE" text-anchor="middle">OpenCode / Claude Code / Codex / CLI</text>
+  <text x="420" y="462" font-size="12" fill="#EDE9FE" text-anchor="middle">Models: OpenAI-compat gateway (OpenCode) / CLI-native auth</text>
+</svg>

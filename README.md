@@ -47,40 +47,12 @@ It deliberately separates two harness layers:
 - **Foundry harness (outer loop):** `recursion-foundry-ci` (`rf-ci` + `W1`–`W6`) — turns issues into CI-green, independently reviewed, merge-ready PRs, deterministically and fail-closed.
 - **Agent harness (inner loop):** your coding agent runtime (`OpenCode`, `Claude Code`, `Codex`, or a custom CLI) — turns a prompt and repository checkout into code edits.
 
-```text
-+--------------------------------------+
-|            Issue Tracker             |
-|        GitHub Issues / Linear        |
-|         (Intake & Mirroring)         |
-+-------------------+------------------+
-                    ^
-                    | sync
-                    v
-+--------------------------------------+
-|     Foundry Harness (Outer Loop)     |
-|      Deterministic, fail-closed      |
-|    state machine (rf-ci + W1-W6)     |
-+---+-------------------+--------------+
-    |                   ^
-    |                   | Q&A & alerts
-    |                   v
-    |     +----------------------------+
-    |     |     Human-in-the-Loop      |
-    |     |   Slack, Telegram, Hook    |
-    |     |   GitHub Comments, Noop    |
-    |     +----------------------------+
-    v
-+--------------------------------------+
-|     GitHub PRs & GitHub Actions      |
-|     github-hosted ubuntu-latest      |
-|        or self-hosted K8s ARC        |
-|                                      |
-|     Agent Harness (Inner Loop):      |
-|  OpenCode, Claude Code, Codex, CLI   |
-|    Models: OpenAI-compat gateway     |
-|     (OpenCode) / CLI-native auth     |
-+--------------------------------------+
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg" />
+    <img alt="Architecture: an issue tracker (GitHub Issues / Linear) syncs with the fail-closed foundry harness (outer loop, rf-ci + W1–W6), which exchanges Q&A and alerts with human-in-the-loop backends and drives GitHub PRs & GitHub Actions, where the agent harness (inner loop) turns prompts into code edits" src="docs/assets/architecture-light.svg" width="880">
+  </picture>
+</p>
 
 **The 30-second lifecycle:** an issue is labeled `Ready for work` in your tracker (by a human, triage rule, or upstream agent), and the foundry harness takes over:
 
