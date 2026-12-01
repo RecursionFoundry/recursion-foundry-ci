@@ -18,7 +18,7 @@ from recursion_foundry_ci.markers import (
     count_marker,
     latest_marker_timestamp,
 )
-from recursion_foundry_ci.mirroring import mirror_tracker_outcome
+from recursion_foundry_ci.mirroring import mirror_tracker_outcome, resolve_tracker_state_config
 from recursion_foundry_ci.preflight import extract_label_names, extract_linked_issue_id
 from recursion_foundry_ci.recovery import LINEAR_ISSUE_ID_RE
 from recursion_foundry_ci.reviews import latest_substantive_verdict, parse_iso8601_utc
@@ -51,15 +51,15 @@ class WatchdogCandidateEvaluation:
     flag_count: int = 0
     recent_runs_summary: tuple[str, ...] = field(default_factory=tuple)
     fetch_error: str | None = None
-    # Linked tracker issue parsed from the PR head branch (`REC-42` for a
-    # Linear-backed repo); None when the branch does not match
-    # `<branch_prefix><ID>`. Populated for candidates evaluated through the
-    # full evaluation path so the mutation phase and the step summary can
+    # Linked tracker issue parsed from the PR head branch (`REC-42` /
+    # `PROJ-42` for a Linear/Jira-backed repo); None when the branch does not
+    # match `<branch_prefix><ID>`. Populated for candidates evaluated through
+    # the full evaluation path so the mutation phase and the step summary can
     # surface the mirror target without re-parsing.
     linked_issue_id: str | None = None
-    # Populated only when a Linear mirror was attempted and failed
+    # Populated only when a tracker mirror was attempted and failed
     # (fail-loud: the scan run exits non-zero via `mutation_errors`).
-    linear_mirror_error: str | None = None
+    tracker_mirror_error: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -80,7 +80,7 @@ class WatchdogCandidateEvaluation:
             "recent_runs_summary": list(self.recent_runs_summary),
             "fetch_error": self.fetch_error,
             "linked_issue_id": self.linked_issue_id,
-            "linear_mirror_error": self.linear_mirror_error,
+            "tracker_mirror_error": self.tracker_mirror_error,
         }
 
 
@@ -93,7 +93,7 @@ class WatchdogScanReport:
     mutation_errors: int
     dry_run: bool
     candidates: tuple[WatchdogCandidateEvaluation, ...]
-    # Populated only when the REC-41 orphan sweep ran (Linear backend);
+    # Populated only when the REC-41 orphan sweep ran (Linear/Jira backend);
     # None keeps the GitHub-backend report shape byte-identical.
     orphan_sweep: OrphanSweepReport | None = None
 
@@ -231,8 +231,9 @@ def evaluate_watchdog_candidate(
     cutoff = current_time - timedelta(minutes=config.limits.watchdog_grace_minutes)
 
     # Linked tracker issue (REC-41 mirror target) parsed from the head branch.
-    # Linear backend only: the mirror is Linear-only, and this keeps the
-    # GitHub-backend candidate report shape byte-identical to pre-REC-41.
+    # Linear and Jira backends: the mirror supports both. The GitHub backend
+    # stays gated out so its candidate report shape remains byte-identical
+    # to pre-REC-41.
     # Pure derivation: no API call, no failure path (unknown backend raises in
     # extract_linked_issue_id, which is a config invariant checked elsewhere).
     linked_issue_id = (
@@ -241,8 +242,9 @@ def evaluate_watchdog_candidate(
             config.repo.branch_prefix,
             tracker_backend=config.tracker.backend,
             linear_team_key=config.linear.team_key,
+            jira_project_key=config.jira.project_key,
         )
-        if config.tracker.backend == "linear"
+        if config.tracker.backend in ("linear", "jira")
         else None
     )
 
@@ -395,7 +397,7 @@ def run_watchdog_scan(
 ) -> WatchdogScanReport:
     """Scan open `ai-pr` PRs via `client`, apply flag-only actions if `not dry_run`.
 
-    When `tracker_client` is provided (Linear backend), each stuck candidate's
+    When `tracker_client` is provided (Linear or Jira backend), each stuck candidate's
     needs-human outcome is mirrored to the linked tracker issue after the
     GitHub-side escalation; tracker failures count as `mutation_errors`
     (fail-loud, same contract as GitHub mutations).
@@ -560,8 +562,8 @@ def run_watchdog_scan(
                                 f"no workflow activity for {config.limits.watchdog_grace_minutes} "
                                 "min. Flag-only — human takeover required.",
                             )
-                # REC-41 Linear mirror: propagate the needs-human escalation to
-                # the linked tracker issue AFTER the GitHub-side escalation
+                # REC-41 tracker mirror: propagate the needs-human escalation
+                # to the linked tracker issue AFTER the GitHub-side escalation
                 # (GitHub stays the primary state machine; the mirror is an
                 # additional visibility channel). Runs on every stuck
                 # candidate, not just fresh flags: the label add is idempotent
@@ -588,7 +590,7 @@ def run_watchdog_scan(
                         mutation_errors += 1
                         candidates[-1] = replace(
                             candidates[-1],
-                            linear_mirror_error=str(exc),
+                            tracker_mirror_error=str(exc),
                         )
         except GitHubAPIError as exc:
             fetch_errors += 1
@@ -646,10 +648,11 @@ def run_watchdog_scan(
 # `<branch_prefix><ID>` branch has NO open, merged, or closed PR (a closed
 # PR is a deliberate human decision — never re-qualified over it), then:
 #   * first detection  -> re-qualify: restore a dispatchable workflow state
-#     when needed (`[linear].state_ready`), re-apply the ready label, post a
-#     marker-gated requeue comment, and remove `ai_pr` (the ONE sanctioned
-#     ready-label re-application — it un-strands intake, it is not an
-#     outcome mirror; an unconfigured `state_ready` escalates instead), or
+#     when needed (`[linear].state_ready` / `[jira].state_ready`), re-apply
+#     the ready label, post a marker-gated requeue comment, and remove
+#     `ai_pr` (the ONE sanctioned ready-label re-application — it
+#     un-strands intake, it is not an outcome mirror; an unconfigured
+#     `state_ready` escalates instead), or
 #   * later detection  -> escalate to needs-human (a re-queued claim that
 #     stranded again must not loop forever).
 #
@@ -675,7 +678,7 @@ class OrphanCandidate:
     requeue_marker_count: int = 0
     action: str = "none"
     # True when the re-queue also restored a dispatchable workflow state
-    # (`[linear].state_ready`).
+    # (`[linear].state_ready` / `[jira].state_ready`).
     state_reset: bool = False
     error: str | None = None
 
@@ -816,10 +819,11 @@ def _orphan_escalate(
     on success; no-ops entirely in dry run."""
     if dry_run:
         return None
+    states = resolve_tracker_state_config(config)
     try:
         tracker.add_labels(issue_id, [config.labels.needs_human])
-        if config.linear.state_needs_human:
-            tracker.set_workflow_state(issue_id, config.linear.state_needs_human)
+        if states.state_needs_human:
+            tracker.set_workflow_state(issue_id, states.state_needs_human)
         if needs_human_marker_count == 0:
             tracker.post_issue_comment(
                 issue_id,
@@ -862,9 +866,10 @@ def run_orphan_sweep(
     * a requeue marker means this sweep already re-qualified the claim once
       and it stranded again -> escalate instead of looping;
     * otherwise re-qualify: restore a dispatchable workflow state when the
-      issue sits in a non-intake state (`[linear].state_ready`; escalating
-      instead when unconfigured — a re-queue without a state reset would be
-      poller-invisible and sweep-blind forever), re-apply the ready label,
+      issue sits in a non-intake state (`[linear].state_ready` /
+      `[jira].state_ready`; escalating instead when unconfigured — a
+      re-queue without a state reset would be poller-invisible and
+      sweep-blind forever), re-apply the ready label,
       post the marker-gated requeue comment, and only then remove `ai_pr`
       (the intermediate `ready + ai_pr` state is poller-blocked but
       sweep-visible, so every crash window converges on a later pass).
@@ -887,7 +892,12 @@ def run_orphan_sweep(
         )
 
     owner, _, name = repo.partition("/")
-    allowed_state_types = set(config.linear.intake_allowed_state_types)
+    # Backend-dispatched state configuration (REC-62): Linear reads its
+    # state-*type* vocabulary, Jira its state-*category* vocabulary
+    # (`new` / `indeterminate` / `done`, per the Jira architecture contract
+    # §8) — both through the single mirroring dispatch point.
+    state_names = resolve_tracker_state_config(config)
+    allowed_states = set(state_names.intake_allowed_states)
     blocking_labels = {
         config.labels.needs_human,
         config.labels.workflow_changes,
@@ -997,8 +1007,8 @@ def run_orphan_sweep(
 
         state_type = issue.state_type
         if requeue_count == 0:
-            state_reset_needed = state_type not in allowed_state_types
-            if state_reset_needed and not config.linear.state_ready:
+            state_reset_needed = state_type not in allowed_states
+            if state_reset_needed and not state_names.state_ready:
                 # Fail-safe: re-queuing without a state reset would leave the
                 # issue poller-invisible (started states are excluded from
                 # intake) and sweep-blind (ai_pr removed) — escalate instead
@@ -1010,7 +1020,8 @@ def run_orphan_sweep(
                     branch=branch,
                     reason=(
                         "The issue is claimed but sits in a non-intake workflow "
-                        "state and `[linear].state_ready` is unconfigured, so it "
+                        f"state and `[{state_names.config_section}].state_ready` "
+                        "is unconfigured, so it "
                         "cannot be re-qualified safely."
                     ),
                     needs_human_marker_count=needs_human_count,
@@ -1029,7 +1040,7 @@ def run_orphan_sweep(
             if not dry_run:
                 try:
                     if state_reset_needed:
-                        tracker.set_workflow_state(issue_id, config.linear.state_ready)
+                        tracker.set_workflow_state(issue_id, state_names.state_ready)
                         # Runtime verification (adversarial-review N1): the
                         # state named by `state_ready` must actually map to a
                         # dispatchable *type*, or a copy-paste
@@ -1038,16 +1049,18 @@ def run_orphan_sweep(
                         # "succeeds", poller still filters the issue out, and
                         # the sweep removes its own visibility (ai_pr).
                         rechecked = tracker.get_issue(issue_id)
-                        if rechecked.state_type not in allowed_state_types:
+                        if rechecked.state_type not in allowed_states:
                             error = _orphan_escalate(
                                 tracker,
                                 config,
                                 issue_id=issue_id,
                                 branch=branch,
                                 reason=(
-                                    "`[linear].state_ready` is configured but names a "
-                                    "state whose *type* is outside "
-                                    "`intake_allowed_state_types`, so the reset did not "
+                                    f"`[{state_names.config_section}].state_ready` is "
+                                    "configured but names a "
+                                    f"state whose *{state_names.state_type_word}* is "
+                                    f"outside `{state_names.intake_allowed_setting}`, "
+                                    "so the reset did not "
                                     "make the issue dispatchable. Fix the configuration."
                                 ),
                                 needs_human_marker_count=needs_human_count,

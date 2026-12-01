@@ -714,7 +714,7 @@ def test_watchdog_workflow_linear_sync_and_orphan_sweep_invariants() -> None:
     summary = str(scan["run"])
     # Mirroring visibility: would-be/live mirror targets and mirror failures.
     assert "linked_issue_id" in summary
-    assert "linear_mirror_error" in summary
+    assert "tracker_mirror_error" in summary
     # Orphan sweep surfacing with the documented skip reason and actions.
     assert "orphan_sweep" in summary
     assert "skipped_reason" in summary

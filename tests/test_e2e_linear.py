@@ -237,7 +237,7 @@ def test_e2e_linear_escalation_journey_never_reapplies_ready_label(
     )
     assert report.mutation_errors == 0
     cand19 = next(c for c in report.candidates if c.pr_number == 19)
-    assert (cand19.stuck, cand19.linked_issue_id, cand19.linear_mirror_error) == (
+    assert (cand19.stuck, cand19.linked_issue_id, cand19.tracker_mirror_error) == (
         True,
         "REC-43",
         None,
