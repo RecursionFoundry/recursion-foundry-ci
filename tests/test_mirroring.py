@@ -270,11 +270,11 @@ def test_mirror_tracker_outcome_jira_full_flow(sample_config) -> None:
 def test_mirror_tracker_outcome_jira_idempotent_and_add_only(sample_config) -> None:
     cfg = _jira_config(sample_config)
     tracker = FakeIssueTrackerClient()
-    tracker.issues["PROJ-42"] = make_tracker_issue(
-        "PROJ-42", labels=("ai-pr",), state_type="new"
-    )
+    tracker.issues["PROJ-42"] = make_tracker_issue("PROJ-42", labels=("ai-pr",), state_type="new")
     for _ in range(2):
-        mirror_tracker_outcome(tracker, cfg, issue_id="PROJ-42", outcome="needs-human", pr_number=18)
+        mirror_tracker_outcome(
+            tracker, cfg, issue_id="PROJ-42", outcome="needs-human", pr_number=18
+        )
     # The comment is marker-gated: exactly one, no matter how many re-runs.
     assert len(tracker.posted_comments) == 1
     # Label/state mutations stay unconditional idempotent re-assertions.
@@ -323,5 +323,7 @@ def test_mirror_tracker_outcome_jira_propagates_tracker_errors_fail_closed(sampl
     tracker.issues["PROJ-42"] = make_tracker_issue("PROJ-42", labels=("ai-pr",))
     tracker.errors["add_labels"] = TrackerAPIError("Jira API down")
     with pytest.raises(TrackerAPIError):
-        mirror_tracker_outcome(tracker, cfg, issue_id="PROJ-42", outcome="needs-human", pr_number=18)
+        mirror_tracker_outcome(
+            tracker, cfg, issue_id="PROJ-42", outcome="needs-human", pr_number=18
+        )
     assert tracker.posted_comments == []

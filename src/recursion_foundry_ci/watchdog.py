@@ -51,10 +51,10 @@ class WatchdogCandidateEvaluation:
     flag_count: int = 0
     recent_runs_summary: tuple[str, ...] = field(default_factory=tuple)
     fetch_error: str | None = None
-    # Linked tracker issue parsed from the PR head branch (`REC-42` for a
-    # Linear-backed repo); None when the branch does not match
-    # `<branch_prefix><ID>`. Populated for candidates evaluated through the
-    # full evaluation path so the mutation phase and the step summary can
+    # Linked tracker issue parsed from the PR head branch (`REC-42` /
+    # `PROJ-42` for a Linear/Jira-backed repo); None when the branch does not
+    # match `<branch_prefix><ID>`. Populated for candidates evaluated through
+    # the full evaluation path so the mutation phase and the step summary can
     # surface the mirror target without re-parsing.
     linked_issue_id: str | None = None
     # Populated only when a tracker mirror was attempted and failed

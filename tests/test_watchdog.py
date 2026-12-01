@@ -759,6 +759,10 @@ def _jira_config(sample_config: Config) -> Config:
     return replace(
         sample_config,
         tracker=TrackerConfig(backend="jira"),
+        # Jira label constraint (architecture contract §3): labels must be
+        # space-free (<= 255 chars) — override the space-containing Linear
+        # fixture default so the fixtures stay faithful to a real workspace.
+        labels=replace(sample_config.labels, ready_for_work="ready-for-work"),
         jira=JiraConfig(
             base_url="https://jira.example.com",
             project_key="PROJ",
@@ -907,7 +911,7 @@ def test_orphan_sweep_jira_requeues_stranded_claim_once(
     # Dispatchability is re-verified against the Jira *category* vocabulary.
     assert tracker.issues["PROJ-42"].state_type == "new"
     assert tracker.state_transitions == [("PROJ-42", "Backlog")]
-    assert tracker.added_labels == [("PROJ-42", ["Ready for work"])]
+    assert tracker.added_labels == [("PROJ-42", ["ready-for-work"])]
     assert tracker.removed_labels == [("PROJ-42", "ai-pr")]
     assert len(tracker.posted_comments) == 1
     assert tracker.posted_comments[0][1].startswith(MARKER_MIRROR_REQUEUED)

@@ -101,10 +101,10 @@ jobs:
               verb = "Would mirror needs-human to tracker issues" if report.get("dry_run") else "Mirrored needs-human to tracker issues"
               print(f"- {verb}: {', '.join(f'`{i}`' for i in mirror_targets)}")
           mirror_errors = [
-              c for c in report.get("candidates") or [] if c.get("linear_mirror_error")
+              c for c in report.get("candidates") or [] if c.get("tracker_mirror_error")
           ]
           for c in mirror_errors:
-              print(f"- :warning: Tracker mirror failed for PR #{c.get('pr_number')} (`{c.get('linked_issue_id')}`): {c.get('linear_mirror_error')}")
+              print(f"- :warning: Tracker mirror failed for PR #{c.get('pr_number')} (`{c.get('linked_issue_id')}`): {c.get('tracker_mirror_error')}")
           sweep = report.get("orphan_sweep")
           if sweep:
               print("")
