@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from recursion_foundry_ci.config import Config, LinearConfig, TrackerConfig
+from recursion_foundry_ci.config import Config, JiraConfig, LinearConfig, TrackerConfig
 from recursion_foundry_ci.github import GitHubAPIError
 from recursion_foundry_ci.linear import LinearAPIError
 from recursion_foundry_ci.markers import (
@@ -15,6 +15,7 @@ from recursion_foundry_ci.markers import (
     MARKER_MIRROR_REQUEUED,
     MARKER_WATCHDOG_FLAGGED,
 )
+from recursion_foundry_ci.tracker import TrackerAPIError
 from recursion_foundry_ci.watchdog import (
     WatchdogAllFetchesFailedError,
     evaluate_watchdog_candidate,
@@ -300,7 +301,7 @@ def test_watchdog_scan_github_backend_report_shape_unchanged(
 ) -> None:
     """Adversarial-review L1: on the default GitHub backend, the REC-41
     fields stay neutral — no mirror target derivation, no sweep, and no
-    linear_mirror_error — so existing JSON consumers see the legacy shape."""
+    tracker_mirror_error — so existing JSON consumers see the legacy shape."""
     fake_client.prs[10] = _stuck_pr(10)
     fake_client.reviews[10] = _cr_reviews(OLD_TS)
     fake_client.workflow_runs_by_sha["sha-10"] = []
@@ -312,13 +313,13 @@ def test_watchdog_scan_github_backend_report_shape_unchanged(
     report = run_watchdog_scan(fake_client, "org/repo", sample_config, dry_run=False, now=NOW)
     cand = next(c for c in report.candidates if c.pr_number == 10)
     assert cand.linked_issue_id is None
-    assert cand.linear_mirror_error is None
+    assert cand.tracker_mirror_error is None
     assert report.orphan_sweep is None
     payload = report.to_dict()
     assert payload["orphan_sweep"] is None
     for c in payload["candidates"]:
         assert c["linked_issue_id"] is None
-        assert c["linear_mirror_error"] is None
+        assert c["tracker_mirror_error"] is None
 
 
 def test_watchdog_linear_sync_mirrors_stuck_pr_to_tracker_issue(
@@ -340,7 +341,7 @@ def test_watchdog_linear_sync_mirrors_stuck_pr_to_tracker_issue(
 
     cand = next(c for c in report.candidates if c.pr_number == 10)
     assert cand.linked_issue_id == "REC-42"
-    assert cand.linear_mirror_error is None
+    assert cand.tracker_mirror_error is None
     # GitHub-side escalation happened as before...
     assert fake_client.added_labels == [("org/repo", 10, ["needs-human"])]
     # ...and the outcome was mirrored add-only to the tracker issue.
@@ -427,7 +428,7 @@ def test_watchdog_linear_sync_skipped_without_linked_issue(
     cand = next(c for c in report.candidates if c.pr_number == 11)
     assert cand.stuck is True
     assert cand.linked_issue_id is None
-    assert cand.linear_mirror_error is None
+    assert cand.tracker_mirror_error is None
     assert tracker.added_labels == []
 
 
@@ -744,3 +745,301 @@ def test_orphan_sweep_fail_closed_on_non_canonical_identifier(
     assert report.candidates[0].action == "skip_non_canonical"
     # Fail-closed: no GraphQL lookup was queued or consumed.
     assert fake_client.graphql_responses == []
+
+
+# ---------------------------------------------------------------------------
+# REC-62: Jira backend (escalation mirroring + orphan sweep, called directly
+# — the CLI's tracker-client build gate is REC-57's scope)
+# ---------------------------------------------------------------------------
+
+
+def _jira_config(sample_config: Config) -> Config:
+    """Jira backend config whose state names mirror the Linear fixtures so
+    assertions transfer, with a distinct project key for branch linking."""
+    return replace(
+        sample_config,
+        tracker=TrackerConfig(backend="jira"),
+        jira=JiraConfig(
+            base_url="https://jira.example.com",
+            project_key="PROJ",
+            worker_author_id="acc-123",
+            state_needs_human="Needs Human",
+            # The dispatchable state the sweep restores on re-qualification.
+            state_ready="Backlog",
+        ),
+    )
+
+
+def test_watchdog_scan_jira_sync_mirrors_stuck_pr_to_tracker_issue(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    """W6 branch-to-issue linking and escalation mirroring run for jira:
+    the branch parses via `jira_project_key` and the needs-human outcome is
+    mirrored through the same marker-gated channel as Linear."""
+    config = _jira_config(sample_config)
+    tracker = FakeIssueTrackerClient()
+    tracker.issues["PROJ-42"] = make_tracker_issue(
+        "PROJ-42", labels=("ai-pr",), state_type="indeterminate"
+    )
+    _seed_stuck(fake_client, 10, "PROJ-42")
+
+    report = run_watchdog_scan(
+        fake_client,
+        "org/repo",
+        config,
+        dry_run=False,
+        now=NOW,
+        tracker_client=tracker,
+    )
+
+    cand = next(c for c in report.candidates if c.pr_number == 10)
+    assert cand.linked_issue_id == "PROJ-42"
+    assert cand.tracker_mirror_error is None
+    # GitHub-side escalation happened as before...
+    assert fake_client.added_labels == [("org/repo", 10, ["needs-human"])]
+    # ...and the outcome was mirrored add-only to the Jira issue.
+    assert tracker.added_labels == [("PROJ-42", ["needs-human"])]
+    assert tracker.state_transitions == [("PROJ-42", "Needs Human")]
+    assert len(tracker.posted_comments) == 1
+    assert tracker.posted_comments[0][1].startswith(MARKER_MIRROR_NEEDS_HUMAN)
+    assert "PR [#10](https://github.com/org/repo/pull/10)" in tracker.posted_comments[0][1]
+
+
+def test_watchdog_scan_jira_sync_rerun_does_not_duplicate_tracker_comment(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    config = _jira_config(sample_config)
+    tracker = FakeIssueTrackerClient()
+    tracker.issues["PROJ-42"] = make_tracker_issue("PROJ-42", labels=("ai-pr",))
+    _seed_stuck(fake_client, 10, "PROJ-42")
+
+    for _ in range(2):
+        run_watchdog_scan(
+            fake_client, "org/repo", config, dry_run=False, now=NOW, tracker_client=tracker
+        )
+    # The mirror comment is marker-gated; the label re-assertion is idempotent.
+    assert len(tracker.posted_comments) == 1
+    assert tracker.added_labels == [("PROJ-42", ["needs-human"])] * 2
+
+
+def test_watchdog_scan_jira_sync_failure_is_fail_loud(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    config = _jira_config(sample_config)
+    tracker = FakeIssueTrackerClient()
+    tracker.issues["PROJ-42"] = make_tracker_issue("PROJ-42", labels=("ai-pr",))
+    _seed_stuck(fake_client, 10, "PROJ-42")
+    tracker.errors["add_labels"] = TrackerAPIError("Jira 429 rate limited")
+
+    with pytest.raises(WatchdogAllFetchesFailedError, match="mutation"):
+        run_watchdog_scan(
+            fake_client, "org/repo", config, dry_run=False, now=NOW, tracker_client=tracker
+        )
+
+
+def test_watchdog_scan_jira_sync_dry_run_performs_zero_tracker_mutations(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    config = _jira_config(sample_config)
+    tracker = FakeIssueTrackerClient()
+    tracker.issues["PROJ-42"] = make_tracker_issue("PROJ-42", labels=("ai-pr",))
+    _seed_stuck(fake_client, 10, "PROJ-42")
+
+    report = run_watchdog_scan(
+        fake_client, "org/repo", config, dry_run=True, now=NOW, tracker_client=tracker
+    )
+    cand = next(c for c in report.candidates if c.pr_number == 10)
+    assert cand.stuck is True
+    assert cand.linked_issue_id == "PROJ-42"
+    assert tracker.posted_comments == []
+    assert tracker.added_labels == []
+    assert tracker.state_transitions == []
+    assert fake_client.added_labels == []
+
+
+def test_watchdog_scan_jira_unmatched_branch_keeps_link_none(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    """A stuck PR whose branch does not match <prefix><PROJ>-N has no mirror
+    target — the scan escalates on GitHub and skips the mirror without
+    erroring (project-key-scoped, fail-closed)."""
+    config = _jira_config(sample_config)
+    tracker = FakeIssueTrackerClient()
+    pr = dict(_stuck_pr_linear(11))
+    pr["head"] = {"ref": "maintainer/manual-fix", "sha": "sha-11"}  # type: ignore[assignment]
+    fake_client.prs[11] = pr  # type: ignore[arg-type]
+    fake_client.reviews[11] = _cr_reviews(OLD_TS)
+    fake_client.workflow_runs_by_sha["sha-11"] = []
+    fake_client.workflow_runs_by_branch["maintainer/manual-fix"] = []
+    fake_client.check_runs["sha-11"] = []
+    fake_client.issue_events[11] = []
+    fake_client.comments[11] = []
+
+    report = run_watchdog_scan(
+        fake_client, "org/repo", config, dry_run=False, now=NOW, tracker_client=tracker
+    )
+    cand = next(c for c in report.candidates if c.pr_number == 11)
+    assert cand.stuck is True
+    assert cand.linked_issue_id is None
+    assert cand.tracker_mirror_error is None
+    assert tracker.added_labels == []
+
+
+def test_orphan_sweep_jira_requeues_stranded_claim_once(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    config = _jira_config(sample_config)
+    tracker = FakeIssueTrackerClient()
+    tracker.issues["PROJ-42"] = make_tracker_issue(
+        "PROJ-42", labels=("ai-pr",), state_type="indeterminate"
+    )
+    # Model a real Jira workspace: setting "Backlog" moves the issue to a
+    # dispatchable *category* (`new` — architecture contract §8).
+    tracker.state_types = {"Backlog": "new"}
+    fake_client.graphql_responses = [_orphan_response(0, 0)]
+
+    report = run_orphan_sweep(fake_client, tracker, "org/repo", config, dry_run=False, now=NOW)
+
+    assert report.skipped_reason == ""
+    cand = report.candidates[0]
+    assert cand.action == "requeue"
+    assert cand.state_reset is True
+    # Dispatchability is re-verified against the Jira *category* vocabulary.
+    assert tracker.issues["PROJ-42"].state_type == "new"
+    assert tracker.state_transitions == [("PROJ-42", "Backlog")]
+    assert tracker.added_labels == [("PROJ-42", ["Ready for work"])]
+    assert tracker.removed_labels == [("PROJ-42", "ai-pr")]
+    assert len(tracker.posted_comments) == 1
+    assert tracker.posted_comments[0][1].startswith(MARKER_MIRROR_REQUEUED)
+
+
+def test_orphan_sweep_jira_second_detection_escalates_not_loops(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    config = _jira_config(sample_config)
+    tracker = FakeIssueTrackerClient()
+    tracker.issues["PROJ-42"] = make_tracker_issue("PROJ-42", labels=("ai-pr",))
+    tracker.comments["PROJ-42"] = [
+        {
+            "id": 1,
+            "body": f"{MARKER_MIRROR_REQUEUED}\nprevious requeue",
+            "user": {"login": "acc-123"},
+        }
+    ]
+    fake_client.graphql_responses = [_orphan_response(0, 0)]
+
+    report = run_orphan_sweep(fake_client, tracker, "org/repo", config, dry_run=False, now=NOW)
+
+    assert report.candidates[0].action == "escalate"
+    assert report.candidates[0].requeue_marker_count == 1
+    # The intake label is NEVER re-applied on a repeat detection.
+    assert tracker.added_labels == [("PROJ-42", ["needs-human"])]
+    assert tracker.state_transitions == [("PROJ-42", "Needs Human")]
+    assert tracker.posted_comments[0][1].startswith(MARKER_MIRROR_NEEDS_HUMAN)
+
+
+def test_orphan_sweep_jira_escalates_when_state_ready_unconfigured(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    """Fail-safe on jira: re-queuing an issue stuck in a non-dispatchable
+    *category* WITHOUT `[jira].state_ready` would strand it permanently —
+    escalate, with a reason quoting the jira section verbatim."""
+    config = replace(
+        _jira_config(sample_config),
+        jira=JiraConfig(
+            base_url="https://jira.example.com",
+            project_key="PROJ",
+            worker_author_id="acc-123",
+            state_needs_human="Needs Human",
+        ),
+    )
+    tracker = FakeIssueTrackerClient()
+    tracker.issues["PROJ-42"] = make_tracker_issue(
+        "PROJ-42", labels=("ai-pr",), state_type="indeterminate"
+    )
+    fake_client.graphql_responses = [_orphan_response(0, 0)]
+
+    report = run_orphan_sweep(fake_client, tracker, "org/repo", config, dry_run=False, now=NOW)
+
+    assert report.candidates[0].action == "escalate_no_dispatchable_state"
+    assert tracker.added_labels == [("PROJ-42", ["needs-human"])]
+    assert tracker.removed_labels == []  # ai_pr stays: keeps blocking intake
+    assert tracker.state_transitions == [("PROJ-42", "Needs Human")]
+    # The escalation comment quotes the jira-scoped setting names, not Linear's.
+    escalation = tracker.posted_comments[0][1]
+    assert "[jira].state_ready" in escalation
+    assert "[linear]" not in escalation
+
+
+def test_orphan_sweep_jira_escalates_when_state_reset_is_ineffective(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    """`[jira].state_ready` naming a state whose *category* is still
+    non-dispatchable must not silently reintroduce the strand — the sweep
+    verifies the reset against `intake_allowed_state_categories` and
+    escalates, never removing `ai_pr`."""
+    config = _jira_config(sample_config)
+    tracker = FakeIssueTrackerClient()
+    tracker.issues["PROJ-42"] = make_tracker_issue(
+        "PROJ-42", labels=("ai-pr",), state_type="indeterminate"
+    )
+    # Misconfiguration: "Backlog" actually maps to a done-category state.
+    tracker.state_types = {"Backlog": "done"}
+    fake_client.graphql_responses = [_orphan_response(0, 0)]
+
+    report = run_orphan_sweep(fake_client, tracker, "org/repo", config, dry_run=False, now=NOW)
+
+    assert report.candidates[0].action == "escalate_state_reset_ineffective"
+    assert tracker.state_transitions == [
+        ("PROJ-42", "Backlog"),
+        ("PROJ-42", "Needs Human"),
+    ]
+    assert tracker.added_labels == [("PROJ-42", ["needs-human"])]
+    assert tracker.removed_labels == []
+    escalation = tracker.posted_comments[0][1]
+    assert "[jira].state_ready" in escalation
+    # The jira vocabulary uses *category* wording and its own setting name.
+    assert "*category*" in escalation
+    assert "intake_allowed_state_categories" in escalation
+    assert "intake_allowed_state_types" not in escalation
+    assert "[linear]" not in escalation
+
+
+def test_orphan_sweep_jira_skips_open_pr_and_non_canonical_ids(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    """Jira shares the Linear sweep gates: healthy claims are skipped and
+    non-canonical identifiers never reach a GraphQL lookup or mutation."""
+    config = _jira_config(sample_config)
+    tracker = FakeIssueTrackerClient()
+    tracker.issues["PROJ-42"] = make_tracker_issue("PROJ-42", labels=("ai-pr",))
+    tracker.issues["weird id"] = make_tracker_issue("weird id", labels=("ai-pr",))
+    fake_client.graphql_responses = [_orphan_response(1, 0)]
+
+    report = run_orphan_sweep(fake_client, tracker, "org/repo", config, dry_run=False, now=NOW)
+
+    assert [c.action for c in report.candidates] == ["skip_open_pr", "skip_non_canonical"]
+    assert tracker.added_labels == []
+    assert tracker.removed_labels == []
+
+
+def test_orphan_sweep_jira_dry_run_reports_without_mutations(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    config = _jira_config(sample_config)
+    tracker = FakeIssueTrackerClient()
+    tracker.issues["PROJ-42"] = make_tracker_issue(
+        "PROJ-42", labels=("ai-pr",), state_type="indeterminate"
+    )
+    tracker.state_types = {"Backlog": "new"}
+    fake_client.graphql_responses = [_orphan_response(0, 0)]
+
+    report = run_orphan_sweep(fake_client, tracker, "org/repo", config, dry_run=True, now=NOW)
+
+    assert report.candidates[0].action == "requeue"
+    assert report.candidates[0].state_reset is True
+    assert report.dry_run is True
+    assert tracker.added_labels == []
+    assert tracker.removed_labels == []
+    assert tracker.posted_comments == []
+    assert tracker.state_transitions == []

@@ -6,11 +6,18 @@ compact outcome to the linked tracker issue (label + optional workflow state
 
 Design contract:
 
-* **Linear-only mirroring.** The GitHub-side escalation already happened in
-  the calling workflow (labels/comments on the PR itself); on the default
-  `github` tracker backend there is no separate tracker issue to mirror to,
-  so every helper here is a documented no-op. Callers can therefore invoke
-  unconditionally, without branching on the backend in shell.
+* **GitHub-backend mirroring is a documented no-op.** The GitHub-side
+  escalation already happened in the calling workflow (labels/comments on
+  the PR itself); on the default `github` tracker backend there is no
+  separate tracker issue to mirror to, so every helper here is a documented
+  no-op. Callers can therefore invoke unconditionally, without branching on
+  the backend in shell.
+* **Backend-dispatched state names.** Workflow-state names and the
+  dispatchability vocabulary are resolved from the config section matching
+  `[tracker].backend` (`jira` -> `[jira]`, everything else -> `[linear]`)
+  by `resolve_tracker_state_config` — the single dispatch point shared with
+  the W6 watchdog (watchdog.py), so the two modules can never disagree
+  about which state name an outcome maps to.
 * **Add-only label policy.** Mirroring NEVER removes a label and NEVER
   re-applies the intake `ready_for_work` label (an outcome mirror that
   re-applied the ready label would re-qualify a claimed issue for the
@@ -84,29 +91,84 @@ def _sanitize_free_text(value: str) -> str:
     return _CONTROL_CHARS_RE.sub("", value).strip()
 
 
+@dataclass(frozen=True)
+class TrackerStateNames:
+    """Backend-dispatched workflow-state configuration.
+
+    The single resolution point for mirroring and the W6 watchdog: state
+    names and the dispatchability vocabulary come from the config section
+    matching `[tracker].backend` (`jira` -> `[jira]`, everything else ->
+    `[linear]`; the `github` backend has no tracker issue to mirror to and
+    is gated to a documented no-op upstream in the CLI).
+    """
+
+    # Config section the names were resolved from (`"jira"` or `"linear"`),
+    # for operator-facing reason strings that quote the setting verbatim.
+    config_section: str
+    state_needs_human: str
+    state_in_review: str
+    # Dispatchable state the W6 orphan sweep restores on re-qualification
+    # (empty = sweep escalates instead of re-queuing non-intake states).
+    state_ready: str
+    # Dispatchability vocabulary: Linear state *types* or Jira state
+    # *categories* (`new` / `indeterminate` / `done`, per the Jira
+    # architecture contract §8).
+    intake_allowed_states: tuple[str, ...]
+    # Vocabulary noun and config setting name for operator-facing strings
+    # ("type"/"intake_allowed_state_types" vs "category"/
+    # "intake_allowed_state_categories").
+    state_type_word: str
+    intake_allowed_setting: str
+
+
+def resolve_tracker_state_config(config: Config) -> TrackerStateNames:
+    """Resolve workflow-state names from the section matching the backend."""
+    if config.tracker.backend == "jira":
+        return TrackerStateNames(
+            config_section="jira",
+            state_needs_human=config.jira.state_needs_human,
+            state_in_review=config.jira.state_in_review,
+            state_ready=config.jira.state_ready,
+            intake_allowed_states=config.jira.intake_allowed_state_categories,
+            state_type_word="category",
+            intake_allowed_setting="intake_allowed_state_categories",
+        )
+    return TrackerStateNames(
+        config_section="linear",
+        state_needs_human=config.linear.state_needs_human,
+        state_in_review=config.linear.state_in_review,
+        state_ready=config.linear.state_ready,
+        intake_allowed_states=config.linear.intake_allowed_state_types,
+        state_type_word="type",
+        intake_allowed_setting="intake_allowed_state_types",
+    )
+
+
 def resolve_outcome_config(outcome: str, config: Config) -> tuple[str, str, str]:
     """Map a mirror outcome to `(marker, label, state)` from config.
 
     The label and state names come from the declarative config so workspace
-    naming drift never reaches the mirroring logic:
-    * `needs-human` -> `labels.needs_human` + `linear.state_needs_human`
-    * `approved`    -> `labels.approved`    + `linear.state_in_review`
+    naming drift never reaches the mirroring logic, dispatched through
+    `resolve_tracker_state_config` on `[tracker].backend`:
+    * `needs-human` -> `labels.needs_human` + `<backend>.state_needs_human`
+    * `approved`    -> `labels.approved`    + `<backend>.state_in_review`
 
     An empty state name keeps `set_workflow_state` at its documented no-op
     (config-disabled mapping), never an error.
     """
     outcome = outcome.strip()
+    states = resolve_tracker_state_config(config)
     if outcome == "needs-human":
         return (
             MARKER_MIRROR_NEEDS_HUMAN,
             config.labels.needs_human,
-            config.linear.state_needs_human,
+            states.state_needs_human,
         )
     if outcome == "approved":
         return (
             MARKER_MIRROR_APPROVED,
             config.labels.approved,
-            config.linear.state_in_review,
+            states.state_in_review,
         )
     raise MirrorOutcomeError(
         f"Unknown --outcome {outcome!r}; expected one of {', '.join(MIRROR_OUTCOMES)}"
