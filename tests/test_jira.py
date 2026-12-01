@@ -1494,9 +1494,7 @@ def test_request_allow_empty_still_fails_closed_on_invalid_json(
     # A non-empty body must still decode strictly, even with allow_empty.
     client = _patch_client(monkeypatch, lambda req: _FakeResponse(None, raw=b"{not-json"))
     with pytest.raises(JiraAPIError, match="invalid JSON"):
-        client._request(
-            method="PUT", url=f"{BASE_URL}/rest/api/3/issue/REC-42", allow_empty=True
-        )
+        client._request(method="PUT", url=f"{BASE_URL}/rest/api/3/issue/REC-42", allow_empty=True)
 
 
 def test_request_allow_empty_still_fails_closed_on_non_object_json(
@@ -1504,9 +1502,7 @@ def test_request_allow_empty_still_fails_closed_on_non_object_json(
 ) -> None:
     client = _patch_client(monkeypatch, lambda req: _FakeResponse([1, 2]))
     with pytest.raises(JiraAPIError, match="non-object JSON payload"):
-        client._request(
-            method="PUT", url=f"{BASE_URL}/rest/api/3/issue/REC-42", allow_empty=True
-        )
+        client._request(method="PUT", url=f"{BASE_URL}/rest/api/3/issue/REC-42", allow_empty=True)
 
 
 def test_request_allow_empty_still_fails_closed_on_http_error(
@@ -1517,9 +1513,7 @@ def test_request_allow_empty_still_fails_closed_on_http_error(
 
     client = _patch_client(monkeypatch, fake_urlopen)
     with pytest.raises(JiraAPIError, match="HTTP 400") as excinfo:
-        client._request(
-            method="PUT", url=f"{BASE_URL}/rest/api/3/issue/REC-42", allow_empty=True
-        )
+        client._request(method="PUT", url=f"{BASE_URL}/rest/api/3/issue/REC-42", allow_empty=True)
     assert excinfo.value.status_code == 400
 
 

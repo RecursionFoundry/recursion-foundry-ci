@@ -140,4 +140,6 @@ def test_box_borders_and_connectors_are_grid_aligned(diagram: list[str]) -> None
                 open_box = None
 
     assert open_box is None, f"unterminated box opened at row {open_box[2] + 1}"
-    assert len(horizontal_rows) == 8, f"expected 4 boxes (8 border rows), got {len(horizontal_rows)}"
+    assert len(horizontal_rows) == 8, (
+        f"expected 4 boxes (8 border rows), got {len(horizontal_rows)}"
+    )

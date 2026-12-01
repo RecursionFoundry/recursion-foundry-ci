@@ -844,9 +844,7 @@ class UrllibJiraClient:
         ref = self._issue_ref(issue_id)
         url = f"{self._base_url}/rest/api/3/issue/{ref}/comment"
         try:
-            payload = self._request(
-                method="POST", url=url, payload={"body": text_to_adf(body)}
-            )
+            payload = self._request(method="POST", url=url, payload={"body": text_to_adf(body)})
         except JiraAPIError as exc:
             # Issue-rooted endpoint: a 404 here IS the issue (e.g. the issue
             # was deleted between the scope check and the write).
