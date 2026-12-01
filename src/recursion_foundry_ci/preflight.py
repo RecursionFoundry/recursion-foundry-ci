@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from recursion_foundry_ci.config import Config
+from recursion_foundry_ci.config import VALID_TRACKER_BACKENDS, Config
 from recursion_foundry_ci.github import GitHubAPIError, GitHubClient
 from recursion_foundry_ci.tracker import (
     DECIMAL_ISSUE_ID_RE,
@@ -25,8 +25,9 @@ class IssuePreflightResult:
     labels: tuple[str, ...] = field(default_factory=tuple)
     matched_container_labels: tuple[str, ...] = field(default_factory=tuple)
     needs_container_guidance: bool = False
-    # String issue identifier (`"REC-42"` for Linear); empty for GitHub-numeric
-    # intake, where `issue_number` remains the canonical identifier.
+    # String issue identifier (`"REC-42"` for Linear, `"PROJ-42"` for Jira);
+    # empty for GitHub-numeric intake, where `issue_number` remains the
+    # canonical identifier.
     issue_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -51,8 +52,9 @@ class PrPreflightResult:
     reason: str
     labels: tuple[str, ...] = field(default_factory=tuple)
     linked_issue_number: int | None = None
-    # String linked-issue identifier (`"REC-42"` for Linear); None for
-    # GitHub-numeric links, where `linked_issue_number` stays canonical.
+    # String linked-issue identifier (`"REC-42"` for Linear, `"PROJ-42"` for
+    # Jira); None for GitHub-numeric links, where `linked_issue_number` stays
+    # canonical.
     linked_issue_id: str | None = None
     linked_issue_labels: tuple[str, ...] = field(default_factory=tuple)
     head_ref: str = ""
@@ -94,6 +96,7 @@ def extract_linked_issue_id(
     *,
     tracker_backend: str = "github",
     linear_team_key: str = "",
+    jira_project_key: str = "",
 ) -> str | None:
     """Parse the string issue identifier from `<branch_prefix><ID>`.
 
@@ -103,16 +106,35 @@ def extract_linked_issue_id(
     uppercase (`agent/issue-rec-42-fix` -> `"REC-42"`), restricted to the
     configured team key so unrelated teams' branches never trigger bogus API
     lookups (empty `linear_team_key` therefore matches nothing, fail-closed).
+    Jira (`tracker_backend="jira"`): `<PROJ>-<N>` with the project key matched
+    case-insensitively and normalized uppercase (`agent/issue-proj-42-fix` ->
+    `"PROJ-42"`), restricted to the configured project key (`jira_project_key`)
+    so unrelated projects' branches never trigger bogus API lookups — empty or
+    malformed (`"MY-PROJ"`, `"123"`) keys match nothing, fail-closed, mirroring
+    Linear's empty-team-key behavior.
 
     Tolerates conventional suffixes (`agent/issue-42-fix-auth`), since re-running
     W1 or hand-edited branches commonly append one — a strict `^<prefix><ID>$`
     silently skipped the linked-issue guard for such branches. The number part
-    is canonical (`[1-9][0-9]*` for Linear): `REC-0` / `REC-007` are rejected
-    rather than silently resolving to a *different* issue.
+    is canonical (`[1-9][0-9]*` for Linear and Jira): `REC-0` / `PROJ-007` are
+    rejected rather than silently resolving to a *different* issue.
 
     Matching is strict on `branch_prefix`: an extra `issue-` segment is only
     recognized when the configured prefix itself contains it.
+
+    Unknown backends (a programmatically built Config can carry any string)
+    raise `TrackerAPIError` instead of silently degrading to a backend's
+    parse rules.
     """
+    if tracker_backend not in VALID_TRACKER_BACKENDS:
+        # Validate BEFORE the empty `head_ref`/`branch_prefix` short-circuit:
+        # an unknown backend must fail loudly even when the branch parses to
+        # nothing, so callers cannot mistake "no link" for "backend ignored".
+        valid = ", ".join(sorted(VALID_TRACKER_BACKENDS))
+        raise TrackerAPIError(
+            f"Unknown tracker backend {tracker_backend!r} for branch-to-issue "
+            f"parsing; expected one of ({valid})"
+        )
     if not head_ref or not branch_prefix:
         return None
     if tracker_backend == "github":
@@ -132,10 +154,22 @@ def extract_linked_issue_id(
         )
         match = pattern.match(head_ref)
         return match.group(1).upper() if match else None
-    raise TrackerAPIError(
-        f"Unknown tracker backend {tracker_backend!r} for branch-to-issue parsing; "
-        'expected "github" or "linear"'
+    # tracker_backend == "jira" (validated against VALID_TRACKER_BACKENDS above).
+    project_key = jira_project_key.strip().upper()
+    # Canonical project keys only (`^[A-Z][A-Z0-9_]*$`): empty/whitespace-only
+    # and malformed keys (`"MY-PROJ"`, `"123"`) match nothing — fail-closed
+    # parity with Linear's empty `linear_team_key`. Parsed Configs always
+    # carry a validated `[jira].project_key`; this only degrades
+    # programmatically built ones.
+    if not re.fullmatch(r"[A-Z][A-Z0-9_]*", project_key):
+        return None
+    # Case-insensitivity is scoped to the project key ONLY (`(?i:...)`): git
+    # refs are case-sensitive, so the branch prefix must match exactly.
+    pattern = re.compile(
+        rf"^{re.escape(branch_prefix)}((?i:{re.escape(project_key)})-[1-9][0-9]*)(?:[-_.].*)?$"
     )
+    match = pattern.match(head_ref)
+    return match.group(1).upper() if match else None
 
 
 def extract_linked_issue_number(head_ref: str, branch_prefix: str) -> int | None:
@@ -172,30 +206,47 @@ def check_issue_preflight(
     Dual-client: a raw `GitHubClient` fetches the GitHub Issues payload and its
     errors propagate as `GitHubAPIError` (legacy behavior, byte-for-byte); an
     `IssueTrackerClient` fetches the normalized `TrackerIssue` shape (GitHub
-    adapter or Linear client) and its errors (`TrackerAPIError` /
-    `LinearAPIError`) propagate fail-closed. For Linear, intake additionally
-    requires `state_type in config.linear.intake_allowed_state_types`.
+    adapter, Linear client, or Jira client) and its errors (`TrackerAPIError` /
+    `LinearAPIError` / `JiraAPIError`) propagate fail-closed. For Linear, intake
+    additionally requires `state_type in config.linear.intake_allowed_state_types`;
+    for Jira, `state_type in config.jira.intake_allowed_state_categories` (the
+    normalized Jira status-category key). A raw `GitHubClient` is rejected for
+    Linear and Jira backends: silently running the GitHub label guards would
+    enforce the wrong state model (no workflow states / state-type allowlist).
 
     Fails closed by letting any API error propagate.
     """
+    backend = config.tracker.backend
+    if backend not in VALID_TRACKER_BACKENDS:
+        # A programmatically built Config can carry any backend string; the
+        # unknown-backend fall-through would otherwise silently run the legacy
+        # GitHub guards against an unsupported tracker (fail-closed instead).
+        valid = ", ".join(sorted(VALID_TRACKER_BACKENDS))
+        raise TrackerAPIError(
+            f"Unknown tracker backend {backend!r} for issue preflight; expected one of ({valid})"
+        )
     if isinstance(client, IssueTrackerClient):
         issue = client.get_issue(str(issue_number))
+        # Only GitHub numeric identifiers map to an issue number; Linear and
+        # Jira identifiers are strings and keep `issue_number=None`.
+        numeric: int | None = (
+            int(issue.identifier) if DECIMAL_ISSUE_ID_RE.fullmatch(issue.identifier) else None
+        )
         return _issue_preflight_guards(
             issue,
             config,
-            issue_number=(
-                int(issue.identifier) if DECIMAL_ISSUE_ID_RE.fullmatch(issue.identifier) else None
-            ),
-            issue_id=issue.identifier if config.tracker.backend == "linear" else "",
+            issue_number=numeric if backend == "github" else None,
+            issue_id=issue.identifier if backend in ("linear", "jira") else "",
         )
-    if config.tracker.backend == "linear":
-        # A raw GitHubClient cannot verify Linear issues; silently running the
-        # GitHub label guards against a Linear intake would enforce the wrong
-        # state model (GitHub has no workflow states, no state-type allowlist).
+    if backend in ("linear", "jira"):
+        # A raw GitHubClient cannot verify Linear or Jira issues; silently
+        # running the GitHub label guards against a Linear/Jira intake would
+        # enforce the wrong state model (GitHub has no workflow states, no
+        # state-type/category allowlist).
         raise TrackerAPIError(
             "check_issue_preflight requires an IssueTrackerClient when "
-            '[tracker].backend = "linear" (a raw GitHubClient cannot verify '
-            "Linear issues)"
+            f'[tracker].backend = "{backend}" (a raw GitHubClient cannot verify '
+            f"{backend} issues)"
         )
     # Legacy raw-GitHubClient path: fetch + error propagation stay byte-for-byte
     # with the pre-Phase-2 behavior (`GitHubAPIError` leaks, payload dicts flow
@@ -229,12 +280,16 @@ def _issue_preflight_guards(
 ) -> IssuePreflightResult:
     """Shared W1 guard sequence over the normalized `TrackerIssue` shape.
 
-    Guard order is identical for both client kinds; the only Linear addition
-    is the workflow-state-type allowlist, checked before the label guards (a
-    completed issue is not actionable regardless of labels).
+    Guard order is identical for all client kinds; the Linear/Jira addition is
+    the workflow-state/category allowlist, checked before the label guards (a
+    completed issue is not actionable regardless of labels). Linear narrows on
+    `state_type in config.linear.intake_allowed_state_types`; Jira narrows on
+    `state_type in config.jira.intake_allowed_state_categories` (the normalized
+    Jira status-category key, e.g. `"new"` / `"indeterminate"` / `"done"`).
     """
     labels = issue.labels
     label_set = set(labels)
+    backend = config.tracker.backend
 
     def result(*, proceed: bool, reason: str, **extra: Any) -> IssuePreflightResult:
         return IssuePreflightResult(
@@ -249,10 +304,10 @@ def _issue_preflight_guards(
     if not issue.is_open:
         return result(proceed=False, reason=f"issue_not_open:{issue.state_name}")
 
-    if (
-        config.tracker.backend == "linear"
-        and issue.state_type not in config.linear.intake_allowed_state_types
-    ):
+    if backend == "linear" and issue.state_type not in config.linear.intake_allowed_state_types:
+        return result(proceed=False, reason=f"disallowed_state_type:{issue.state_type}")
+
+    if backend == "jira" and issue.state_type not in config.jira.intake_allowed_state_categories:
         return result(proceed=False, reason=f"disallowed_state_type:{issue.state_type}")
 
     if config.labels.ready_for_work not in label_set:
@@ -297,15 +352,18 @@ def check_pr_preflight(
     3. Terminal/blocking labels (`needs_human`, `approved`) — returns `blocked=True`,
        `escalate=False` (silent skip).
     4. `workflow_changes` on the PR OR on the linked issue parsed from
-       `<branch_prefix><ID>` (`"42"` GitHub / `"REC-42"` Linear) — returns
-       `blocked=True`, `escalate=True` (hard fail + escalate).
+       `<branch_prefix><ID>` (`"42"` GitHub / `"REC-42"` Linear / `"PROJ-42"` Jira) —
+       returns `blocked=True`, `escalate=True` (hard fail + escalate).
 
     PR state/labels/fork status always come from `GitHubClient`; the linked issue
     is fetched through `tracker_client` (an `IssueTrackerClient`) when provided —
-    which is REQUIRED for Linear-linked branches, fail-closed — and through the
-    legacy `client.get_issue` path otherwise. Not-found issues (deleted between
-    webhook and run) are skipped on either path; all other API errors propagate
-    fail-closed (`GitHubAPIError` / `TrackerAPIError`).
+    which is REQUIRED for Linear- and Jira-linked branches, fail-closed — and
+    through the legacy `client.get_issue` path otherwise. Not-found issues
+    (deleted between webhook and run) are skipped on either path; all other API
+    errors propagate fail-closed (`GitHubAPIError` / `TrackerAPIError`). Note
+    that a cross-project Jira reference raises `JiraAPIError` (a
+    `TrackerAPIError`) from the client's project-scope guard and propagates —
+    it is never silently skipped as a deleted linked issue.
     """
     pr = client.get_pull_request(repo, pr_number)
     labels = extract_label_names(pr)
@@ -372,12 +430,15 @@ def check_pr_preflight(
         config.repo.branch_prefix,
         tracker_backend=tracker_backend,
         linear_team_key=config.linear.team_key,
+        jira_project_key=config.jira.project_key,
     )
     linked_issue_number: int | None = None
     if linked_issue_id is not None and DECIMAL_ISSUE_ID_RE.fullmatch(linked_issue_id):
         linked_issue_number = int(linked_issue_id)
     linked_issue_labels: tuple[str, ...] = ()
-    result_linked_id: str | None = linked_issue_id if tracker_backend == "linear" else None
+    result_linked_id: str | None = (
+        linked_issue_id if tracker_backend in ("linear", "jira") else None
+    )
 
     # Workflow-changes must be evaluated BEFORE terminal labels: a PR that carries
     # `needs-human`/`ai-approved` *and* `workflow-changes` must still escalate so the
@@ -441,13 +502,14 @@ def check_pr_preflight(
                         head_sha=head_sha,
                         is_fork=is_fork,
                     )
-        elif tracker_backend == "linear":
-            # A Linear-linked branch cannot be verified without an
+        elif tracker_backend in ("linear", "jira"):
+            # A Linear- or Jira-linked branch cannot be verified without an
             # IssueTrackerClient; failing open would skip the workflow-changes
             # and needs-human guards on the source issue entirely.
             raise TrackerAPIError(
-                "check_pr_preflight requires tracker_client for linked Linear issue "
-                f"{linked_issue_id} (tracker backend is 'linear')"
+                "check_pr_preflight requires tracker_client for linked "
+                f"{tracker_backend} issue {linked_issue_id} "
+                f"(tracker backend is '{tracker_backend}')"
             )
         else:
             # Legacy GitHub path (numeric linked issue, raw GitHubClient).

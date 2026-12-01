@@ -54,7 +54,9 @@ def test_readme_embeds_dual_theme_architecture_svg(readme_text: str) -> None:
         for block in _picture_blocks(readme_text)
         if "architecture-dark.svg" in block or "architecture-light.svg" in block
     ]
-    assert len(matches) == 1, "README.md must embed the architecture diagram via one <picture> block"
+    assert len(matches) == 1, (
+        "README.md must embed the architecture diagram via one <picture> block"
+    )
     block = matches[0]
     assert 'srcset="docs/assets/architecture-dark.svg"' in block, (
         "dark-mode architecture SVG source is missing from the <picture> block"

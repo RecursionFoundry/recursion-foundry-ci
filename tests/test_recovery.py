@@ -14,6 +14,7 @@ from recursion_foundry_ci.markers import (
     MARKER_TEST_FIX_ESCALATED,
 )
 from recursion_foundry_ci.recovery import (
+    JIRA_ISSUE_ID_RE,
     decide_ci_remediation_budget,
     decide_ci_remediation_post_run,
     decide_no_verdict_recovery,
@@ -411,8 +412,9 @@ def test_w1_pr_body_github_backward_compat_unchanged() -> None:
 
 
 def test_w1_pr_body_unknown_tracker_backend_fails_closed() -> None:
-    with pytest.raises(ValueError):
-        decide_pr_body(42, "success", [], "ci-worker[bot]", tracker_backend="jira")
+    # "jira" is now a supported backend; "gitlab" (programmatic garbage) raises.
+    with pytest.raises(ValueError, match="Unknown"):
+        decide_pr_body(42, "success", [], "ci-worker[bot]", tracker_backend="gitlab")
 
 
 def test_w1_pr_body_linear_requires_canonical_identifier() -> None:
@@ -428,3 +430,134 @@ def test_w1_pr_body_linear_requires_canonical_identifier() -> None:
     # Canonical identifier still passes.
     ok = decide_pr_body("REC-42", "success", [], "rf-ci-worker", tracker_backend="linear")
     assert ok.body.startswith("Closes REC-42.")
+
+
+# ---------------------------------------------------------------------------
+# Jira PR body decisions (REC-60)
+# ---------------------------------------------------------------------------
+
+
+def test_w1_pr_body_jira_magic_keywords_and_identity() -> None:
+    # Clean completion -> Closes PROJ-42. with string identity, no number.
+    jira = decide_pr_body(
+        issue_number="PROJ-42",
+        worker_outcome="success",
+        comments=[],
+        worker_login="acct-123",
+        tracker_backend="jira",
+    )
+    assert jira.closes_issue is True
+    assert jira.body.startswith("Closes PROJ-42.")
+    assert jira.issue_number is None
+    assert jira.issue_id == "PROJ-42"
+    assert jira.to_dict()["issue_id"] == "PROJ-42"
+    assert jira.to_dict()["issue_number"] is None
+
+    # Worker crash -> Part of PROJ-42. (never auto-closes)
+    crashed = decide_pr_body(
+        issue_number="PROJ-42",
+        worker_outcome="timeout",
+        comments=[],
+        worker_login="acct-123",
+        tracker_backend="jira",
+    )
+    assert crashed.closes_issue is False
+    assert crashed.body.startswith("Part of PROJ-42.")
+    assert crashed.reason == "worker_outcome:timeout"
+
+    # Authenticated deferred-workflows marker (Jira worker accountId) -> Part
+    # of, with the post-marker disclosure section spliced in.
+    deferred = decide_pr_body(
+        issue_number="PROJ-42",
+        worker_outcome="success",
+        comments=[
+            {
+                "user": {"login": "spoofed-account"},
+                "body": f"{MARKER_DEFERRED_WORKFLOWS}\nSpoofed",
+            },
+            {
+                "user": {"login": "acct-123"},
+                "body": f"{MARKER_DEFERRED_WORKFLOWS}\n### Deferred\n- .github/ deferral\n",
+            },
+        ],
+        worker_login="acct-123",
+        tracker_backend="jira",
+    )
+    assert deferred.closes_issue is False
+    assert deferred.body.startswith("Part of PROJ-42.")
+    assert "### Deferred\n- .github/ deferral" in deferred.body
+
+
+def test_w1_pr_body_jira_requires_canonical_identifier() -> None:
+    # Decimal number with jira backend -> rejected (ambiguous/dead link).
+    with pytest.raises(ValueError):
+        decide_pr_body("42", "success", [], "acct-123", tracker_backend="jira")
+    # Lowercase project key -> rejected (Jira identifiers are uppercase).
+    with pytest.raises(ValueError):
+        decide_pr_body("proj-42", "success", [], "acct-123", tracker_backend="jira")
+    # Zero-padded number -> rejected (canonical numbers only).
+    with pytest.raises(ValueError):
+        decide_pr_body("PROJ-007", "success", [], "acct-123", tracker_backend="jira")
+    # Zero issue number -> rejected.
+    with pytest.raises(ValueError):
+        decide_pr_body("PROJ-0", "success", [], "acct-123", tracker_backend="jira")
+    # Multi-hyphen (malformed) key -> rejected.
+    with pytest.raises(ValueError):
+        decide_pr_body("MY-PROJ-42", "success", [], "acct-123", tracker_backend="jira")
+    # Canonical identifier still passes (underscore keys are legal).
+    ok = decide_pr_body("PROJ_1-42", "success", [], "acct-123", tracker_backend="jira")
+    assert ok.body.startswith("Closes PROJ_1-42.")
+    assert ok.issue_id == "PROJ_1-42"
+
+
+def test_w1_pr_body_empty_worker_login_fails_closed() -> None:
+    """Empty/whitespace worker_login must fail closed for every backend: an
+    authorless Jira comment normalizes to {"user": {"login": ""}}, which an
+    empty identity would otherwise authenticate."""
+    for backend in ("github", "linear", "jira"):
+        with pytest.raises(ValueError, match="worker_login"):
+            decide_pr_body(
+                "PROJ-42" if backend == "jira" else ("REC-42" if backend == "linear" else 42),
+                "success",
+                [],
+                "",
+                tracker_backend=backend,
+            )
+        with pytest.raises(ValueError, match="worker_login"):
+            decide_pr_body(
+                "PROJ-42" if backend == "jira" else ("REC-42" if backend == "linear" else 42),
+                "success",
+                [],
+                "   ",
+                tracker_backend=backend,
+            )
+    # A non-string identity is equally rejected.
+    with pytest.raises(ValueError, match="worker_login"):
+        decide_pr_body("PROJ-42", "success", [], None, tracker_backend="jira")
+
+
+def test_w1_pr_body_jira_spoofed_marker_ignored_with_real_identity() -> None:
+    # Authorless comments normalize to login "" and can never match a real
+    # non-empty identity — the spoofing guard holds end-to-end.
+    decision = decide_pr_body(
+        issue_number="PROJ-42",
+        worker_outcome="success",
+        comments=[
+            {"user": {"login": ""}, "body": f"{MARKER_DEFERRED_WORKFLOWS}\nSpoofed"},
+        ],
+        worker_login="acct-123",
+        tracker_backend="jira",
+    )
+    assert decision.closes_issue is True
+    assert decision.body.startswith("Closes PROJ-42.")
+    assert "Spoofed" not in decision.body
+
+
+def test_jira_issue_id_re_canonical_shape() -> None:
+    """`JIRA_ISSUE_ID_RE` is exported for watchdog/CLI wiring (REC-62, REC-57)."""
+    assert JIRA_ISSUE_ID_RE.fullmatch("PROJ-42")
+    assert JIRA_ISSUE_ID_RE.fullmatch("PROJ_1-42")
+    assert not JIRA_ISSUE_ID_RE.fullmatch("proj-42")
+    assert not JIRA_ISSUE_ID_RE.fullmatch("PROJ-0")
+    assert not JIRA_ISSUE_ID_RE.fullmatch("PROJ-007")
+    assert not JIRA_ISSUE_ID_RE.fullmatch("MY-PROJ-42")
