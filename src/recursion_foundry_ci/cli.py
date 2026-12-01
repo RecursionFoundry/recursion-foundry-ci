@@ -7,7 +7,7 @@ import json
 import os
 import secrets
 import sys
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -15,6 +15,7 @@ from recursion_foundry_ci.checks import evaluate_checks_live, wait_for_checks
 from recursion_foundry_ci.config import DEFAULT_CONFIG_FILENAME, Config, ConfigError, load_config
 from recursion_foundry_ci.github import GitHubAPIError, GitHubClient, UrllibGitHubClient
 from recursion_foundry_ci.hitl import HitlContext, HitlError, create_hitl_backend
+from recursion_foundry_ci.jira import JiraAPIError
 from recursion_foundry_ci.linear import LinearAPIError
 from recursion_foundry_ci.mirroring import (
     MIRROR_OUTCOMES,
@@ -32,6 +33,7 @@ from recursion_foundry_ci.protected_paths import (
     scan_pr_protected_paths,
 )
 from recursion_foundry_ci.recovery import (
+    JIRA_ISSUE_ID_RE,
     LINEAR_ISSUE_ID_RE,
     decide_ci_remediation_budget,
     decide_ci_remediation_post_run,
@@ -133,7 +135,7 @@ def _validate_issue_id(
     raw_issue: str,
     config: Config,
     *,
-    allow_numeric_pr_on_linear: bool = False,
+    allow_numeric_pr: bool = False,
 ) -> int | str:
     """Validate `--issue` against the active `[tracker].backend` (fail-closed).
 
@@ -144,6 +146,13 @@ def _validate_issue_id(
       `config.linear.team_key` (or also any positive canonical decimal when
       `hitl-notify` / `hitl-ask` targets a GitHub issue or PR number — the
       `github_comment` backend addresses both through the same numeric space).
+    - `backend == "jira"`: canonical uppercase `<PROJECT_KEY>-<N>` scoped to
+      `config.jira.project_key` (same numeric `allow_numeric_pr` escape hatch
+      as Linear, with the identical github-backend behavior: the `github`
+      branch runs first and ignores the flag).
+
+    `allow_numeric_pr` is consumed only by `hitl-notify` / `hitl-ask`; every
+    other subcommand keeps the strict canonical identifier.
     """
     if not isinstance(raw_issue, str):
         raise ValueError(f"--issue must be a string identifier, got {raw_issue!r}")
@@ -156,7 +165,7 @@ def _validate_issue_id(
             )
         return int(raw_issue)
     if backend == "linear":
-        if allow_numeric_pr_on_linear and DECIMAL_ISSUE_ID_RE.fullmatch(raw_issue):
+        if allow_numeric_pr and DECIMAL_ISSUE_ID_RE.fullmatch(raw_issue):
             if int(raw_issue) <= 0:
                 raise ValueError(
                     f"--issue numeric PR/issue number must be positive, got {raw_issue!r}"
@@ -175,7 +184,96 @@ def _validate_issue_id(
                 f"--issue {raw_issue!r} does not match configured [linear].team_key {team_key!r}"
             )
         return raw_issue
+    if backend == "jira":
+        if allow_numeric_pr and DECIMAL_ISSUE_ID_RE.fullmatch(raw_issue):
+            if int(raw_issue) <= 0:
+                raise ValueError(
+                    f"--issue numeric PR/issue number must be positive, got {raw_issue!r}"
+                )
+            return int(raw_issue)
+        if not JIRA_ISSUE_ID_RE.fullmatch(raw_issue):
+            raise ValueError(
+                "--issue must be a canonical uppercase PROJECT-N Jira identifier "
+                f'(e.g. "PROJ-42") when [tracker].backend = "jira", got {raw_issue!r}'
+            )
+        project_key = config.jira.project_key
+        if not project_key:
+            # Bypass-guard for programmatically built Configs; parse-time
+            # rejection of the empty pairing lives in config.py.
+            raise ConfigError('[jira].project_key is required when [tracker].backend = "jira"')
+        if not raw_issue.startswith(f"{project_key}-"):
+            raise ValueError(
+                f"--issue {raw_issue!r} does not match configured [jira].project_key "
+                f"{project_key!r}"
+            )
+        return raw_issue
     raise ValueError(f"Unsupported [tracker].backend {backend!r}")
+
+
+@dataclass(frozen=True)
+class _BackendTrackerSettings:
+    """Backend-dispatched tracker settings for CLI-local consumers.
+
+    The single CLI resolution point for `validate-config`'s backend-agnostic
+    `tracker_*` emission and `decide-pr-body`'s marker-author selection:
+    state names and the worker identity come from the config section matching
+    `[tracker].backend` (`jira` -> `[jira]`, `linear` -> `[linear]`).
+    Mirroring/watchdog state resolution is NOT served here — that remains
+    `mirroring.resolve_tracker_state_config` (REC-62's territory).
+
+    `poller_max_dispatch` is `0` on `github` (documented: no poller dispatch
+    for that backend); `linear`/`jira` values are always >= 1 (parse-time
+    `minimum=1` validation).
+    """
+
+    poller_max_dispatch: int
+    state_in_progress: str
+    state_in_review: str
+    state_needs_human: str
+    state_done: str
+    state_ready: str
+    worker_author: str
+
+
+def _resolve_backend_tracker_settings(config: Config) -> _BackendTrackerSettings:
+    """Resolve tracker settings from the section matching `[tracker].backend`.
+
+    On `github` the states are empty (issues carry no workflow states) and
+    the worker author falls back to `bots.worker_login` (the only identity
+    GitHub-backed marker verification has ever compared against).
+    """
+    backend = config.tracker.backend
+    if backend == "linear":
+        lin = config.linear
+        return _BackendTrackerSettings(
+            poller_max_dispatch=lin.poller_max_dispatch,
+            state_in_progress=lin.state_in_progress,
+            state_in_review=lin.state_in_review,
+            state_needs_human=lin.state_needs_human,
+            state_done=lin.state_done,
+            state_ready=lin.state_ready,
+            worker_author=lin.worker_author_name,
+        )
+    if backend == "jira":
+        jira = config.jira
+        return _BackendTrackerSettings(
+            poller_max_dispatch=jira.poller_max_dispatch,
+            state_in_progress=jira.state_in_progress,
+            state_in_review=jira.state_in_review,
+            state_needs_human=jira.state_needs_human,
+            state_done=jira.state_done,
+            state_ready=jira.state_ready,
+            worker_author=jira.worker_author_id,
+        )
+    return _BackendTrackerSettings(
+        poller_max_dispatch=0,
+        state_in_progress="",
+        state_in_review="",
+        state_needs_human="",
+        state_done="",
+        state_ready="",
+        worker_author=config.bots.worker_login,
+    )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -527,13 +625,15 @@ def _build_parser() -> argparse.ArgumentParser:
         "tracker-mirror-outcome",
         help=(
             "Mirror a PR outcome (needs-human / approved) to the linked tracker "
-            "issue. Documented no-op unless the backend is 'linear'."
+            "issue. Documented no-op unless the backend is 'linear' or 'jira'."
         ),
     )
     p_mirror.add_argument(
         "--repo",
         default=None,
-        help="Repository owner/name (accepted for parity; unused by the Linear backend).",
+        help=(
+            "Repository owner/name (accepted for parity; unused by the Linear and Jira backends)."
+        ),
     )
     p_mirror.add_argument(
         "--issue",
@@ -657,10 +757,11 @@ def _resolve_comment_body(
 class _LazyIssueTrackerClient:
     """Defer tracker client construction until `check_pr_preflight` actually needs it.
 
-    On a PR whose branch does not match `<branch_prefix><TEAM-N>` (e.g. a
-    Dependabot or manual maintenance PR), `check_pr_preflight` never inspects a
-    linked issue, so jobs running without `LINEAR_API_KEY` do not fail
-    prematurely; if a Linear-linked branch IS present, `get_issue` runs and
+    On a PR whose branch does not match `<branch_prefix><TEAM-N>` (Linear) or
+    `<branch_prefix><PROJ-N>` (Jira) — e.g. a Dependabot or manual maintenance
+    PR — `check_pr_preflight` never inspects a linked issue, so jobs running
+    without `LINEAR_API_KEY` / `JIRA_EMAIL`+`JIRA_API_TOKEN` do not fail
+    prematurely; if a tracker-linked branch IS present, `get_issue` runs and
     fails closed when credentials are missing.
     """
 
@@ -758,6 +859,8 @@ def run_cli(
 
         if args.command == "validate-config":
             payload = {"valid": True, "config": config.to_dict()}
+            # Backend-dispatched settings for the tracker_* emission below.
+            settings = _resolve_backend_tracker_settings(config)
             _emit_json(
                 payload,
                 stdout=out,
@@ -794,13 +897,36 @@ def run_cli(
                     "linear_state_ready": config.linear.state_ready,
                     # Scheduled poller per-tick W1 dispatch cap (PR 3b).
                     "linear_poller_max_dispatch": config.linear.poller_max_dispatch,
+                    # Jira wiring emitted unconditionally (empty strings when
+                    # [jira] is unconfigured) so REC-58's generalized intake
+                    # workflows can read every key regardless of backend.
+                    "jira_base_url": config.jira.base_url,
+                    "jira_project_key": config.jira.project_key,
+                    "jira_worker_author_id": config.jira.worker_author_id,
+                    "jira_state_in_progress": config.jira.state_in_progress,
+                    "jira_state_in_review": config.jira.state_in_review,
+                    "jira_state_needs_human": config.jira.state_needs_human,
+                    "jira_state_done": config.jira.state_done,
+                    "jira_state_ready": config.jira.state_ready,
+                    "jira_poller_max_dispatch": config.jira.poller_max_dispatch,
+                    # Backend-agnostic tracker wiring (REC-57): consumed by M3
+                    # (REC-58) so intake/mirroring steps never branch on the
+                    # backend in shell. `0` on `github` means no poller
+                    # dispatch for that backend; `linear`/`jira` are >= 1.
+                    "tracker_poller_max_dispatch": settings.poller_max_dispatch,
+                    "tracker_state_in_progress": settings.state_in_progress,
+                    "tracker_state_in_review": settings.state_in_review,
+                    "tracker_state_needs_human": settings.state_needs_human,
+                    "tracker_state_done": settings.state_done,
+                    "tracker_state_ready": settings.state_ready,
+                    "tracker_worker_author": settings.worker_author,
                 },
             )
             return 0
 
         if args.command == "preflight-issue":
             issue_id = _validate_issue_id(args.issue, config)
-            if tracker_client is not None or config.tracker.backend == "linear":
+            if tracker_client is not None or config.tracker.backend in ("linear", "jira"):
                 tracker = get_tracker(config, args.repo)
                 repo = (args.repo or "").strip()
                 result = check_issue_preflight(tracker, repo, issue_id, config)
@@ -820,7 +946,7 @@ def run_cli(
         if args.command == "preflight-pr":
             repo = _resolve_repo(args.repo)
             pr_tracker: IssueTrackerClient | None = tracker_client
-            if pr_tracker is None and config.tracker.backend == "linear":
+            if pr_tracker is None and config.tracker.backend in ("linear", "jira"):
                 pr_tracker = _LazyIssueTrackerClient(lambda: create_issue_tracker(config))
             result = check_pr_preflight(
                 get_client(),
@@ -908,11 +1034,13 @@ def run_cli(
 
         if args.command == "decide-pr-body":
             issue_id = _validate_issue_id(args.issue, config)
-            if config.tracker.backend == "linear":
-                # `worker_author_name` non-empty/trimmed/control-free is already
-                # enforced by parse_config (run_cli's only Config source); do not
-                # duplicate that invariant here.
-                worker_author = config.linear.worker_author_name
+            if config.tracker.backend in ("linear", "jira"):
+                # Marker-author identity comes from the config section matching
+                # the backend (`linear.worker_author_name` / `jira.worker_author_id`
+                # — the Atlassian accountId). The value's non-empty/trimmed/
+                # control-free invariant is already enforced by parse_config
+                # (run_cli's only Config source); do not duplicate it here.
+                worker_author = _resolve_backend_tracker_settings(config).worker_author
                 tracker = get_tracker(config, args.repo)
                 comments = tracker.list_issue_comments(str(issue_id))
                 decision = decide_pr_body(
@@ -920,7 +1048,7 @@ def run_cli(
                     worker_outcome=args.worker_outcome,
                     comments=comments,
                     worker_login=worker_author,
-                    tracker_backend="linear",
+                    tracker_backend=config.tracker.backend,
                 )
             else:
                 if tracker_client is not None:
@@ -1080,14 +1208,15 @@ def run_cli(
             # so only non-comment backends (slack/telegram/webhook) get the extra
             # notify.
             backend_name = _resolve_hitl_backend_override(None) or config.hitl.backend
-            # REC-41 Linear sync: on a Linear-backed repo the stuck-PR
-            # needs-human outcome mirrors to the linked tracker issue and the
-            # orphan sweep recovers stranded claims. The tracker client is
-            # constructed lazily (via the proxy) so dry runs and scans with no
-            # stuck candidates never touch Linear; github-backed repos pass
-            # None and keep the legacy behavior byte-for-byte.
+            # REC-41 tracker sync (REC-57 widened to Jira): on a Linear- or
+            # Jira-backed repo the stuck-PR needs-human outcome mirrors to the
+            # linked tracker issue and the orphan sweep recovers stranded
+            # claims. The tracker client is constructed lazily (via the proxy)
+            # so dry runs and scans with no stuck candidates never touch the
+            # tracker; github-backed repos pass None and keep the legacy
+            # behavior byte-for-byte.
             scan_tracker: IssueTrackerClient | None = None
-            if config.tracker.backend == "linear":
+            if config.tracker.backend in ("linear", "jira"):
                 scan_tracker = (
                     tracker_client
                     if tracker_client is not None
@@ -1151,7 +1280,7 @@ def run_cli(
 
         if args.command == "hitl-notify":
             validated_issue = (
-                _validate_issue_id(args.issue, config, allow_numeric_pr_on_linear=True)
+                _validate_issue_id(args.issue, config, allow_numeric_pr=True)
                 if args.issue is not None
                 else None
             )
@@ -1173,7 +1302,7 @@ def run_cli(
 
         if args.command == "hitl-ask":
             validated_issue = (
-                _validate_issue_id(args.issue, config, allow_numeric_pr_on_linear=True)
+                _validate_issue_id(args.issue, config, allow_numeric_pr=True)
                 if args.issue is not None
                 else None
             )
@@ -1204,11 +1333,11 @@ def run_cli(
             issue = tracker.get_issue(str(issue_id))
             # Trusted W1 pre-step support (REC-39): the workflow renders the
             # issue body plus recent comments into the worker prompt so the
-            # agent shell never needs tracker credentials (LINEAR_API_KEY
-            # stays out of the untrusted agent environment). Comments reuse
-            # the exact normalized contract `markers.py` reads
-            # (`user.login`, `body`, `created_at`) — same shape on GitHub
-            # and Linear.
+            # agent shell never needs tracker credentials (LINEAR_API_KEY /
+            # JIRA_EMAIL + JIRA_API_TOKEN stay out of the untrusted agent
+            # environment). Comments reuse the exact normalized contract
+            # `markers.py` reads (`user.login`, `body`, `created_at`) — same
+            # shape on GitHub, Linear, and Jira.
             comments = tracker.list_issue_comments(str(issue_id))
             payload = {
                 **issue.to_dict(),
@@ -1308,15 +1437,27 @@ def run_cli(
                 config.labels.ai_pr,
                 *config.labels.container_labels,
             }
-            allowed_state_types = set(config.linear.intake_allowed_state_types)
+            # Intake-state allowlist per backend (REC-57): Linear narrows on
+            # state *types*, Jira on state *categories* (`TrackerIssue.state_type`
+            # carries the normalized value for both), and github has no
+            # workflow states to gate on (always allowed).
+            backend = config.tracker.backend
+            if backend == "linear":
+                allowed_tracker_states: set[str] | None = set(
+                    config.linear.intake_allowed_state_types
+                )
+            elif backend == "jira":
+                allowed_tracker_states = set(config.jira.intake_allowed_state_categories)
+            else:
+                allowed_tracker_states = None
             items: list[dict[str, Any]] = []
             for issue in ready_issues:
                 issue_label_set = set(issue.labels)
                 has_ready = config.labels.ready_for_work in issue_label_set
                 has_blocking = bool(blocking_labels & issue_label_set)
                 state_allowed = (
-                    issue.state_type in allowed_state_types
-                    if config.tracker.backend == "linear"
+                    issue.state_type in allowed_tracker_states
+                    if allowed_tracker_states is not None
                     else True
                 )
                 items.append(
@@ -1364,8 +1505,11 @@ def run_cli(
             # GitHub-side escalation already happened unconditionally, so the
             # mirror is invoked at every escalation point without backend
             # branching in shell. An empty linked issue (unmatched branch
-            # prefix, fork PR, GitHub-numeric link) or a non-Linear tracker
-            # backend is a SUCCESSFUL no-op, never an error.
+            # prefix, fork PR, GitHub-numeric link) is a SUCCESSFUL no-op,
+            # never an error; so is a tracker backend that cannot mirror
+            # (github — kept as the documented `backend_not_linear` string,
+            # matching mirroring.py's contract and REC-62's decision to not
+            # rename it). Linear and Jira mirror for real.
             linked_issue = (args.issue or "").strip()
             if not linked_issue:
                 payload = MirrorOutcomeResult(
@@ -1376,7 +1520,7 @@ def run_cli(
                 ).to_dict()
                 _emit_json(payload, stdout=out, github_output=args.github_output)
                 return 0
-            if config.tracker.backend != "linear":
+            if config.tracker.backend not in ("linear", "jira"):
                 payload = MirrorOutcomeResult(
                     ok=True,
                     issue_id=linked_issue,
@@ -1406,6 +1550,10 @@ def run_cli(
         GitHubAPIError,
         TrackerAPIError,
         LinearAPIError,
+        # Belt-and-braces only: JiraAPIError subclasses TrackerAPIError
+        # (already caught above and in the watchdog sweep's handler), listed
+        # next to LinearAPIError so both tracker backends read symmetrically.
+        JiraAPIError,
         PromptRenderError,
         HitlError,
         WatchdogAllFetchesFailedError,
