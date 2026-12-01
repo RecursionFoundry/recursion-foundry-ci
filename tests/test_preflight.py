@@ -982,8 +982,7 @@ def test_pr_preflight_jira_linked_issue_via_tracker_client(
     # client's cross-project `JiraAPIError`, which must never be swallowed as
     # a deleted linked issue.
     fake_tracker.issue_errors["PROJ-99"] = JiraAPIError(
-        "Jira issue 'PROJ-99' belongs to project 'OTHER', not 'PROJ'; "
-        "refusing cross-project access"
+        "Jira issue 'PROJ-99' belongs to project 'OTHER', not 'PROJ'; refusing cross-project access"
     )
     with pytest.raises(JiraAPIError):
         check_pr_preflight(fake_client, "org/repo", 60, jira_config, tracker_client=fake_tracker)

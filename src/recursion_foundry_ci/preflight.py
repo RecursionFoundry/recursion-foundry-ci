@@ -223,8 +223,7 @@ def check_issue_preflight(
         # GitHub guards against an unsupported tracker (fail-closed instead).
         valid = ", ".join(sorted(VALID_TRACKER_BACKENDS))
         raise TrackerAPIError(
-            f"Unknown tracker backend {backend!r} for issue preflight; "
-            f"expected one of ({valid})"
+            f"Unknown tracker backend {backend!r} for issue preflight; expected one of ({valid})"
         )
     if isinstance(client, IssueTrackerClient):
         issue = client.get_issue(str(issue_number))
@@ -305,16 +304,10 @@ def _issue_preflight_guards(
     if not issue.is_open:
         return result(proceed=False, reason=f"issue_not_open:{issue.state_name}")
 
-    if (
-        backend == "linear"
-        and issue.state_type not in config.linear.intake_allowed_state_types
-    ):
+    if backend == "linear" and issue.state_type not in config.linear.intake_allowed_state_types:
         return result(proceed=False, reason=f"disallowed_state_type:{issue.state_type}")
 
-    if (
-        backend == "jira"
-        and issue.state_type not in config.jira.intake_allowed_state_categories
-    ):
+    if backend == "jira" and issue.state_type not in config.jira.intake_allowed_state_categories:
         return result(proceed=False, reason=f"disallowed_state_type:{issue.state_type}")
 
     if config.labels.ready_for_work not in label_set:
