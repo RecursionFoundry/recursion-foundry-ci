@@ -438,6 +438,7 @@ def test_w1_multi_trigger_tracker_intake_invariants() -> None:
         assert not uses.endswith("run-agent"), (
             f"Step {step.get('name')!r} wires a tracker credential into run-agent"
         )
+        assert uses == "", f"Step {step.get('name')!r} must be a `run:` step"
         trusted_secret_steps += 1
     assert trusted_secret_steps >= 3, "Expected tracker credentials on trusted rf-ci steps"
     # Positive assertions: the Jira credential pair is wired on the trusted
@@ -708,6 +709,11 @@ def test_outcome_mirroring_wiring_invariants() -> None:
                 f"{filename} step {step.get('name')!r}: LINKED_ISSUE_ID must come from preflight"
             )
             assert env.get("LINEAR_API_KEY") == "${{ secrets.LINEAR_API_KEY }}"
+            # REC-58: the Jira pair rides the same mirroring step (positive
+            # assertion, not just leak-scanning — a dropped secret here must
+            # fail the structural test).
+            assert env.get("JIRA_EMAIL") == "${{ secrets.JIRA_EMAIL }}"
+            assert env.get("JIRA_API_TOKEN") == "${{ secrets.JIRA_API_TOKEN }}"
 
         # Credential scoping: every tracker secret may appear ONLY in `run:`
         # steps (trusted rf-ci invocations) — never in a third-party action,
@@ -833,6 +839,11 @@ def test_w1_claims_issue_before_worker() -> None:
     # and still never re-applies the ready label.
     mirror = next(s for s in steps if s.get("id") == "mirror")
     assert '--remove "$READY_LABEL"' in str(mirror["run"])
+    # REC-58: the mirror's review-state env consumes the backend-agnostic
+    # output (pinned symmetrically with the claim step's in-progress state).
+    assert (mirror.get("env") or {}).get("STATE_IN_REVIEW") == (
+        "${{ steps.cfg.outputs.tracker_state_in_review }}"
+    )
 
     # A claim failure must escalate: the label is already gone and the worker
     # is skipped (`steps.worker.outcome == 'skipped'`), so the escalation
