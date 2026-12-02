@@ -245,6 +245,74 @@ def test_pr_preflight_new_guards(
     assert res_deleted_issue.linked_issue_number is None
 
 
+def test_pr_preflight_terminal_labels_preserve_linked_issue_fields_github(
+    fake_client: FakeGitHubClient,
+    sample_config: Config,
+) -> None:
+    """`blocked_label:{needs-human,ai-approved}` returns must keep the linked
+    issue fields that downstream escalation/mirroring steps read (REC-69)."""
+    fake_client.issues[45] = {"number": 45, "state": "open", "labels": [{"name": "Triage"}]}
+    fake_client.prs[24] = {
+        "number": 24,
+        "state": "open",
+        "labels": [{"name": "ai-pr"}, {"name": "needs-human"}],
+        "head": {"ref": "agent/issue-45", "sha": "sha", "repo": {"full_name": "org/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+    }
+    fake_client.prs[25] = {
+        "number": 25,
+        "state": "open",
+        "labels": [{"name": "ai-pr"}, {"name": "ai-approved"}],
+        "head": {"ref": "agent/issue-45", "sha": "sha", "repo": {"full_name": "org/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+    }
+
+    res_nh = check_pr_preflight(fake_client, "org/repo", 24, sample_config)
+    assert res_nh.proceed is False
+    assert res_nh.blocked is True
+    assert res_nh.escalate is False
+    assert res_nh.reason == "blocked_label:needs-human"
+    assert res_nh.linked_issue_number == 45
+    assert res_nh.linked_issue_id is None
+    assert res_nh.linked_issue_labels == ("Triage",)
+
+    res_approved = check_pr_preflight(fake_client, "org/repo", 25, sample_config)
+    assert res_approved.proceed is False
+    assert res_approved.blocked is True
+    assert res_approved.escalate is False
+    assert res_approved.reason == "blocked_label:ai-approved"
+    assert res_approved.linked_issue_number == 45
+    assert res_approved.linked_issue_id is None
+    assert res_approved.linked_issue_labels == ("Triage",)
+
+    # Deleted linked issue (404): the numeric ID and labels were cleared, and
+    # neither field is resurrected on the terminal-label returns.
+    fake_client.prs[26] = {
+        "number": 26,
+        "state": "open",
+        "labels": [{"name": "ai-pr"}, {"name": "needs-human"}],
+        "head": {"ref": "agent/issue-778", "sha": "sha", "repo": {"full_name": "org/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+    }
+    fake_client.prs[27] = {
+        "number": 27,
+        "state": "open",
+        "labels": [{"name": "ai-pr"}, {"name": "ai-approved"}],
+        "head": {"ref": "agent/issue-778", "sha": "sha", "repo": {"full_name": "org/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+    }
+    res_404_nh = check_pr_preflight(fake_client, "org/repo", 26, sample_config)
+    assert res_404_nh.reason == "blocked_label:needs-human"
+    assert res_404_nh.linked_issue_number is None
+    assert res_404_nh.linked_issue_id is None
+    assert res_404_nh.linked_issue_labels == ()
+    res_404_approved = check_pr_preflight(fake_client, "org/repo", 27, sample_config)
+    assert res_404_approved.reason == "blocked_label:ai-approved"
+    assert res_404_approved.linked_issue_number is None
+    assert res_404_approved.linked_issue_id is None
+    assert res_404_approved.linked_issue_labels == ()
+
+
 # ---------------------------------------------------------------------------
 # String issue identifiers (REC-37 / Phase 2)
 # ---------------------------------------------------------------------------
@@ -495,6 +563,45 @@ def test_pr_preflight_linear_linked_issue_via_tracker_client(
     assert res_nh.escalate is False
     assert "linked_issue_blocked:REC-99" in res_nh.reason
 
+    # Terminal labels on the PR itself still preserve the linked Linear issue
+    # fields on both early returns (REC-69).
+    fake_tracker.issues["REC-99"] = make_tracker_issue("REC-99", labels=("In Progress",))
+    fake_client.prs[33] = {
+        "number": 33,
+        "state": "open",
+        "labels": [{"name": "ai-pr"}, {"name": "needs-human"}],
+        "head": {"ref": "agent/issue-rec-99", "sha": "sha", "repo": {"full_name": "org/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+    }
+    fake_client.prs[34] = {
+        "number": 34,
+        "state": "open",
+        "labels": [{"name": "ai-pr"}, {"name": "ai-approved"}],
+        "head": {"ref": "agent/issue-rec-99", "sha": "sha", "repo": {"full_name": "org/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+    }
+    res_blocked_nh = check_pr_preflight(
+        fake_client, "org/repo", 33, linear_config, tracker_client=fake_tracker
+    )
+    assert res_blocked_nh.proceed is False
+    assert res_blocked_nh.blocked is True
+    assert res_blocked_nh.escalate is False
+    assert res_blocked_nh.reason == "blocked_label:needs-human"
+    assert res_blocked_nh.linked_issue_id == "REC-99"
+    assert res_blocked_nh.linked_issue_number is None
+    assert res_blocked_nh.linked_issue_labels == ("In Progress",)
+
+    res_blocked_approved = check_pr_preflight(
+        fake_client, "org/repo", 34, linear_config, tracker_client=fake_tracker
+    )
+    assert res_blocked_approved.proceed is False
+    assert res_blocked_approved.blocked is True
+    assert res_blocked_approved.escalate is False
+    assert res_blocked_approved.reason == "blocked_label:ai-approved"
+    assert res_blocked_approved.linked_issue_id == "REC-99"
+    assert res_blocked_approved.linked_issue_number is None
+    assert res_blocked_approved.linked_issue_labels == ("In Progress",)
+
     # Deleted Linear issue (not-found) degrades gracefully.
     del fake_tracker.issues["REC-99"]
     res_deleted = check_pr_preflight(
@@ -502,6 +609,39 @@ def test_pr_preflight_linear_linked_issue_via_tracker_client(
     )
     assert res_deleted.proceed is True
     assert res_deleted.linked_issue_id is None
+
+    # 404 + terminal PR labels: all three linked-issue fields stay None/().
+    res_404_nh = check_pr_preflight(
+        fake_client, "org/repo", 33, linear_config, tracker_client=fake_tracker
+    )
+    assert res_404_nh.reason == "blocked_label:needs-human"
+    assert res_404_nh.linked_issue_id is None
+    assert res_404_nh.linked_issue_number is None
+    assert res_404_nh.linked_issue_labels == ()
+    res_404_approved = check_pr_preflight(
+        fake_client, "org/repo", 34, linear_config, tracker_client=fake_tracker
+    )
+    assert res_404_approved.reason == "blocked_label:ai-approved"
+    assert res_404_approved.linked_issue_id is None
+    assert res_404_approved.linked_issue_number is None
+    assert res_404_approved.linked_issue_labels == ()
+
+    # A non-agent-branch PR carrying a terminal label also keeps the linked
+    # issue fields empty — nothing to resolve, nothing to drop.
+    fake_client.prs[35] = {
+        "number": 35,
+        "state": "open",
+        "labels": [{"name": "ai-pr"}, {"name": "needs-human"}],
+        "head": {"ref": "feature/other", "sha": "sha", "repo": {"full_name": "org/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+    }
+    res_no_branch_nh = check_pr_preflight(
+        fake_client, "org/repo", 35, linear_config, tracker_client=fake_tracker
+    )
+    assert res_no_branch_nh.reason == "blocked_label:needs-human"
+    assert res_no_branch_nh.linked_issue_id is None
+    assert res_no_branch_nh.linked_issue_number is None
+    assert res_no_branch_nh.linked_issue_labels == ()
 
     # Non-not-found tracker errors propagate fail-closed.
     fake_tracker.issue_errors["REC-99"] = TrackerAPIError("network down")
@@ -949,6 +1089,47 @@ def test_pr_preflight_jira_linked_issue_via_tracker_client(
     assert res_nh.escalate is False
     assert "linked_issue_blocked:PROJ-99" in res_nh.reason
 
+    # Terminal labels on the PR itself still preserve the linked Jira issue
+    # fields on both early returns (REC-69).
+    fake_tracker.issues["PROJ-99"] = make_tracker_issue(
+        "PROJ-99", state_type="new", is_open=True, labels=("In Progress",)
+    )
+    fake_client.prs[63] = {
+        "number": 63,
+        "state": "open",
+        "labels": [{"name": "ai-pr"}, {"name": "needs-human"}],
+        "head": {"ref": "agent/issue-proj-99", "sha": "sha", "repo": {"full_name": "org/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+    }
+    fake_client.prs[64] = {
+        "number": 64,
+        "state": "open",
+        "labels": [{"name": "ai-pr"}, {"name": "ai-approved"}],
+        "head": {"ref": "agent/issue-proj-99", "sha": "sha", "repo": {"full_name": "org/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+    }
+    res_blocked_nh = check_pr_preflight(
+        fake_client, "org/repo", 63, jira_config, tracker_client=fake_tracker
+    )
+    assert res_blocked_nh.proceed is False
+    assert res_blocked_nh.blocked is True
+    assert res_blocked_nh.escalate is False
+    assert res_blocked_nh.reason == "blocked_label:needs-human"
+    assert res_blocked_nh.linked_issue_id == "PROJ-99"
+    assert res_blocked_nh.linked_issue_number is None
+    assert res_blocked_nh.linked_issue_labels == ("In Progress",)
+
+    res_blocked_approved = check_pr_preflight(
+        fake_client, "org/repo", 64, jira_config, tracker_client=fake_tracker
+    )
+    assert res_blocked_approved.proceed is False
+    assert res_blocked_approved.blocked is True
+    assert res_blocked_approved.escalate is False
+    assert res_blocked_approved.reason == "blocked_label:ai-approved"
+    assert res_blocked_approved.linked_issue_id == "PROJ-99"
+    assert res_blocked_approved.linked_issue_number is None
+    assert res_blocked_approved.linked_issue_labels == ("In Progress",)
+
     # A PR that itself carries workflow-changes still resolves the linked
     # Jira issue on the early-return path.
     fake_tracker.issues["PROJ-99"] = make_tracker_issue(
@@ -977,6 +1158,39 @@ def test_pr_preflight_jira_linked_issue_via_tracker_client(
     )
     assert res_deleted.proceed is True
     assert res_deleted.linked_issue_id is None
+
+    # 404 + terminal PR labels: all three linked-issue fields stay None/().
+    res_404_nh = check_pr_preflight(
+        fake_client, "org/repo", 63, jira_config, tracker_client=fake_tracker
+    )
+    assert res_404_nh.reason == "blocked_label:needs-human"
+    assert res_404_nh.linked_issue_id is None
+    assert res_404_nh.linked_issue_number is None
+    assert res_404_nh.linked_issue_labels == ()
+    res_404_approved = check_pr_preflight(
+        fake_client, "org/repo", 64, jira_config, tracker_client=fake_tracker
+    )
+    assert res_404_approved.reason == "blocked_label:ai-approved"
+    assert res_404_approved.linked_issue_id is None
+    assert res_404_approved.linked_issue_number is None
+    assert res_404_approved.linked_issue_labels == ()
+
+    # A non-agent-branch PR carrying a terminal label also keeps the linked
+    # issue fields empty — nothing to resolve, nothing to drop.
+    fake_client.prs[65] = {
+        "number": 65,
+        "state": "open",
+        "labels": [{"name": "ai-pr"}, {"name": "needs-human"}],
+        "head": {"ref": "feature/other", "sha": "sha", "repo": {"full_name": "org/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+    }
+    res_no_branch_nh = check_pr_preflight(
+        fake_client, "org/repo", 65, jira_config, tracker_client=fake_tracker
+    )
+    assert res_no_branch_nh.reason == "blocked_label:needs-human"
+    assert res_no_branch_nh.linked_issue_id is None
+    assert res_no_branch_nh.linked_issue_number is None
+    assert res_no_branch_nh.linked_issue_labels == ()
 
     # Non-not-found tracker errors propagate fail-closed — including the
     # client's cross-project `JiraAPIError`, which must never be swallowed as
