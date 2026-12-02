@@ -58,7 +58,7 @@ protected_paths = [
   "^\\.github/",
   "^\\.opencode/",
   "^\\.gitleaks\\.toml$",
-  "^\\.agentic-ci\\.toml$",
+  "^\\.agentic-ci\\..*\\.toml$",
 ]
 
 [agent]

@@ -53,6 +53,7 @@ jobs:
           set -euo pipefail
           uv run --no-sync rf-ci --config .agentic-ci.toml validate-config
           uv run --no-sync rf-ci --config .agentic-ci.example.toml validate-config
+          uv run --no-sync rf-ci --config .agentic-ci.qa.toml validate-config
 
       - name: Run unit tests
         run: |

@@ -30,6 +30,30 @@ def test_load_repo_example_and_dogfood_configs() -> None:
     assert dogfood.to_dict()["repo"]["default_branch"] == "main"
 
 
+def test_load_qa_dogfood_config_tracks_jira_backend() -> None:
+    """The QA-orchestration config parses and stays pinned to the Jira backend.
+
+    Guards the RF_CI_CONFIG_PATH switch target (REC-73) against drift: if
+    `.agentic-ci.qa.toml` stops parsing (schema change) or silently flips
+    backend, the repo-variable switch would point the pipeline at a broken
+    or wrong-backend config.
+    """
+    root = Path(__file__).resolve().parent.parent
+    qa = load_config(root / ".agentic-ci.qa.toml")
+
+    assert qa.tracker.backend == "jira"
+    assert qa.jira.base_url == "https://truevibedc.atlassian.net"
+    assert qa.jira.project_key == "KAN"
+    # Jira labels cannot contain spaces; the intake label must stay space-free.
+    assert " " not in qa.labels.ready_for_work
+    # Every variant config must self-protect: `.agentic-ci.qa.toml` (and any
+    # sibling variant) must be matched as a protected path by the QA config
+    # itself — patterns are regexes with escaped dots, so assert semantically.
+    assert any(
+        re.fullmatch(pattern, ".agentic-ci.qa.toml") for pattern in qa.security.protected_paths
+    )
+
+
 def test_parse_empty_config_uses_defaults() -> None:
     # The empty config no longer parses: [checks].required is mandatory (fail-closed,
     # an empty required set would make every CI gate vacuously green).
