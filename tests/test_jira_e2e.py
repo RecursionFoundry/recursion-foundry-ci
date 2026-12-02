@@ -208,8 +208,7 @@ class _FakeJiraSite:
             filtered = [
                 (key, issue)
                 for key, issue in ordered
-                if label in issue["labels"]
-                and _category_for(issue["status_name"]) != "done"
+                if label in issue["labels"] and _category_for(issue["status_name"]) != "done"
             ]
             return {
                 "issues": [self._issue_payload(key) for key, _ in filtered],
@@ -288,9 +287,7 @@ def site() -> _FakeJiraSite:
 
 
 @pytest.fixture
-def jira_client(
-    site: _FakeJiraSite, monkeypatch: pytest.MonkeyPatch
-) -> UrllibJiraClient:
+def jira_client(site: _FakeJiraSite, monkeypatch: pytest.MonkeyPatch) -> UrllibJiraClient:
     """The REAL `UrllibJiraClient` over the fake transport (patched `_open`)."""
     client = UrllibJiraClient(
         email=EMAIL,
@@ -419,9 +416,7 @@ def test_e2e_jira_full_journey_never_reapplies_ready_label(
     # safety-net step): in-review state + `ai-pr` claim marker + PR link.
     jira_client.set_workflow_state("PROJ-42", config.jira.state_in_review)
     jira_client.add_labels("PROJ-42", [config.labels.ai_pr])
-    jira_client.post_issue_comment(
-        "PROJ-42", "PR [#18](https://github.com/org/repo/pull/18)"
-    )
+    jira_client.post_issue_comment("PROJ-42", "PR [#18](https://github.com/org/repo/pull/18)")
 
     # --- Stage 5: W2 `preflight-pr` — a healthy Jira-linked branch proceeds.
     fake_client.prs[18] = {
@@ -577,9 +572,7 @@ def test_e2e_jira_full_journey_never_reapplies_ready_label(
             }
         },
     ]
-    sweep = run_orphan_sweep(
-        fake_client, jira_client, REPO, config, dry_run=False, now=NOW
-    )
+    sweep = run_orphan_sweep(fake_client, jira_client, REPO, config, dry_run=False, now=NOW)
     actions = {c.issue_id: c.action for c in sweep.candidates}
     assert actions == {
         "PROJ-42": "skip_open_pr",
@@ -670,7 +663,9 @@ def test_e2e_jira_approval_outcome_mirror_idempotent_never_reapplies_ready_label
     assert pr_pf.linked_issue_labels == ("ai-pr", "ai-approved")
     # Re-running the mirror is idempotent: the label/state re-assert but the
     # PR-link comment is marker-gated (posted at most once per outcome).
-    mirror_tracker_outcome(jira_client, config, issue_id="PROJ-42", outcome="approved", pr_number=18)
+    mirror_tracker_outcome(
+        jira_client, config, issue_id="PROJ-42", outcome="approved", pr_number=18
+    )
     assert len(site.posted_comments) == 1
     assert site.removed_labels == []
     assert config.labels.ready_for_work not in jira_client.get_issue("PROJ-42").labels
@@ -686,8 +681,8 @@ def test_e2e_jira_list_ready_jql_escapes_label_and_orders_oldest_first(
     _jira_config(sample_config)
     # Insertion order deliberately reversed relative to `created` order; the
     # two-issue labels include a double quote so the JQL escape is load-bearing.
-    site.seed_issue("PROJ-7", labels=("weird\"label",), created="2026-10-10T08:00:00.000+0000")
-    site.seed_issue("PROJ-5", labels=("weird\"label",), created="2026-10-10T02:00:00.000+0000")
+    site.seed_issue("PROJ-7", labels=('weird"label',), created="2026-10-10T08:00:00.000+0000")
+    site.seed_issue("PROJ-5", labels=('weird"label',), created="2026-10-10T02:00:00.000+0000")
     issues = jira_client.list_ready_issues('weird"label')
     assert [issue.identifier for issue in issues] == ["PROJ-5", "PROJ-7"]
     jql = site.search_jql_bodies[-1]
