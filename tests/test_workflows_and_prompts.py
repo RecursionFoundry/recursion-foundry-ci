@@ -285,8 +285,7 @@ def test_all_config_references_route_through_rf_ci_config_path() -> None:
             continue
 
         assert ".agentic-ci.toml" not in stripped, (
-            f"{wf_path.name}: hardcoded config reference outside the "
-            "RF_CI_CONFIG_PATH switch"
+            f"{wf_path.name}: hardcoded config reference outside the RF_CI_CONFIG_PATH switch"
         )
         assert "vars.RF_CI_CONFIG_PATH" in text, (
             f"{wf_path.name} must define the RF_CI_CONFIG_PATH switch"
