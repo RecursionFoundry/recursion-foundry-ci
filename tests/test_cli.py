@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from recursion_foundry_ci.cli import run_cli, write_github_outputs
+from recursion_foundry_ci.jira import JiraAPIError, JiraNotFoundError
 from recursion_foundry_ci.linear import LinearAPIError, LinearNotFoundError
 from recursion_foundry_ci.markers import MARKER_DEFERRED_WORKFLOWS
 from recursion_foundry_ci.tracker import TrackerAPIError
@@ -626,6 +627,40 @@ def _write_linear_cfg(tmp_path: Path, *, team_key: str = "REC") -> Path:
         f'[linear]\nteam_key = "{team_key}"\nworker_author_name = "rf-ci-worker"\n'
         'state_needs_human = "Needs Human"\nstate_in_review = "In Review"\n'
         'state_ready = "Backlog"\n',
+        encoding="utf-8",
+    )
+    return cfg
+
+
+def _write_jira_cfg(
+    tmp_path: Path,
+    *,
+    project_key: str = "PROJ",
+    state_in_progress: str = "In Progress",
+    state_in_review: str = "In Review",
+    state_needs_human: str = "Needs Human",
+    state_done: str = "Done",
+    state_ready: str = "To Do",
+) -> Path:
+    """Jira-backend config mirroring `_write_linear_cfg`'s shape (REC-57).
+
+    The five `[jira]` state names are parameters; `ready_for_work` is
+    space-free ("ready-for-work") because Jira labels forbid spaces.
+    """
+    cfg = tmp_path / "jira.toml"
+    cfg.write_text(
+        '[repo]\nbranch_prefix = "agent/"\n'
+        '[checks]\nrequired = ["Guardrails"]\n'
+        '[hitl]\nbackend = "noop"\n'
+        '[tracker]\nbackend = "jira"\n'
+        '[labels]\nready_for_work = "ready-for-work"\n'
+        f'[jira]\nbase_url = "https://jira.example.com"\nproject_key = "{project_key}"\n'
+        'worker_author_id = "jira-worker-account-id"\n'
+        f'state_in_progress = "{state_in_progress}"\n'
+        f'state_in_review = "{state_in_review}"\n'
+        f'state_needs_human = "{state_needs_human}"\n'
+        f'state_done = "{state_done}"\n'
+        f'state_ready = "{state_ready}"\n',
         encoding="utf-8",
     )
     return cfg
@@ -1531,3 +1566,992 @@ def test_cli_watchdog_scan_linear_backend_runs_orphan_sweep(
     )
     assert code == 0, err
     assert json.loads(out)["orphan_sweep"] is None
+
+
+# ---------------------------------------------------------------------------
+# REC-57: Jira backend wired into rf-ci CLI subcommands and validate-config
+# ---------------------------------------------------------------------------
+
+
+def test_cli_validate_config_emits_jira_and_backend_agnostic_tracker_outputs(
+    tmp_path: Path,
+) -> None:
+    """REC-57: validate-config emits `jira_*` unconditionally plus the
+    backend-agnostic `tracker_*` keys while keeping every existing
+    `linear_*` / GitHub output key byte-identical."""
+    gh_out = tmp_path / "out.txt"
+    code, stdout, stderr = _invoke(
+        [
+            "--config",
+            str(_write_jira_cfg(tmp_path)),
+            "--github-output",
+            str(gh_out),
+            "validate-config",
+        ]
+    )
+    assert code == 0, stderr
+    data = json.loads(stdout)
+    assert data["valid"] is True
+    assert data["config"]["tracker"]["backend"] == "jira"
+    content = gh_out.read_text(encoding="utf-8")
+    # Jira keys emitted unconditionally.
+    assert "jira_base_url=https://jira.example.com\n" in content
+    assert "jira_project_key=PROJ\n" in content
+    assert "jira_worker_author_id=jira-worker-account-id\n" in content
+    assert "jira_state_in_progress=In Progress\n" in content
+    assert "jira_state_in_review=In Review\n" in content
+    assert "jira_state_needs_human=Needs Human\n" in content
+    assert "jira_state_done=Done\n" in content
+    assert "jira_state_ready=To Do\n" in content
+    assert "jira_poller_max_dispatch=5\n" in content
+    # Backend-agnostic keys mirror the [jira] section on this backend.
+    assert "tracker_poller_max_dispatch=5\n" in content
+    assert "tracker_state_in_progress=In Progress\n" in content
+    assert "tracker_state_in_review=In Review\n" in content
+    assert "tracker_state_needs_human=Needs Human\n" in content
+    assert "tracker_state_done=Done\n" in content
+    assert "tracker_state_ready=To Do\n" in content
+    assert "tracker_worker_author=jira-worker-account-id\n" in content
+    # Existing linear_* keys are preserved (empty values when unconfigured).
+    assert "linear_team_key=\n" in content
+    assert "linear_worker_author_name=\n" in content
+    assert "linear_poller_max_dispatch=5\n" in content
+
+    # GitHub control config: tracker_* neutral, worker author = bots.worker_login.
+    gh_out2 = tmp_path / "out_gh.txt"
+    code, _stdout, stderr = _invoke(
+        [
+            "--config",
+            str(_write_github_cfg(tmp_path)),
+            "--github-output",
+            str(gh_out2),
+            "validate-config",
+        ]
+    )
+    assert code == 0, stderr
+    gh_content = gh_out2.read_text(encoding="utf-8")
+    assert "jira_base_url=\n" in gh_content
+    assert "jira_project_key=\n" in gh_content
+    assert "jira_poller_max_dispatch=5\n" in gh_content
+    assert "tracker_poller_max_dispatch=0\n" in gh_content  # no poller dispatch on github
+    assert "tracker_state_in_progress=\n" in gh_content
+    assert "tracker_state_ready=\n" in gh_content
+    assert "tracker_worker_author=storytime-opencode-worker[bot]\n" in gh_content
+
+    # Linear control config: tracker_* mirrors the [linear] section.
+    gh_out3 = tmp_path / "out_linear.txt"
+    code, _stdout, stderr = _invoke(
+        [
+            "--config",
+            str(_write_linear_cfg(tmp_path)),
+            "--github-output",
+            str(gh_out3),
+            "validate-config",
+        ]
+    )
+    assert code == 0, stderr
+    lin_content = gh_out3.read_text(encoding="utf-8")
+    assert "tracker_poller_max_dispatch=5\n" in lin_content
+    assert "tracker_state_in_progress=\n" in lin_content  # _write_linear_cfg leaves it default
+    assert "tracker_state_needs_human=Needs Human\n" in lin_content
+    assert "tracker_state_ready=Backlog\n" in lin_content
+    assert "tracker_worker_author=rf-ci-worker\n" in lin_content
+    assert "linear_worker_author_name=rf-ci-worker\n" in lin_content
+
+
+def test_cli_issue_id_validation_jira_backend(
+    fake_client: FakeGitHubClient,
+    fake_tracker: FakeIssueTrackerClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("JIRA_EMAIL", raising=False)
+    monkeypatch.delenv("JIRA_API_TOKEN", raising=False)
+    jira_cfg = str(_write_jira_cfg(tmp_path))
+    fake_tracker.issues["PROJ-42"] = make_tracker_issue(
+        "PROJ-42",
+        labels=("ready-for-work",),
+        state_name="To Do",
+        state_type="new",
+    )
+
+    # Canonical uppercase PROJECT-N accepted across all issue-only subcommands
+    # (no --repo needed on the Jira backend).
+    for subcmd in ("preflight-issue", "decide-pr-body", "tracker-get-issue"):
+        code, _out, err = _invoke(
+            ["--config", jira_cfg, subcmd, "--issue", "PROJ-42"],
+            tracker_client=fake_tracker,
+        )
+        assert code == 0, (subcmd, err)
+
+    # Regex rejections: lowercase keys, leading zeros, whitespace, and
+    # hyphenated multi-segment keys all fail the canonical PROJECT-N regex
+    # BEFORE the project-scope prefix guard.
+    for bad_id in ("proj-42", "PROJ-0", "PROJ-007", "PROJ-FOO-42", "PROJ-1-2", " PROJ-42"):
+        for subcmd in ("preflight-issue", "decide-pr-body", "tracker-get-issue"):
+            code, _out, err = _invoke(
+                ["--config", jira_cfg, subcmd, "--issue", bad_id],
+                tracker_client=fake_tracker,
+            )
+            assert code == 1, (bad_id, subcmd, err)
+            assert "ERROR:" in err
+
+    # Prefix guard: canonical keys scoped to [jira].project_key (the regex
+    # alone accepts underscore keys and other projects' keys).
+    for bad_id in ("PROJ_2-42", "OTHER-1"):
+        code, _out, err = _invoke(
+            ["--config", jira_cfg, "tracker-get-issue", "--issue", bad_id],
+            tracker_client=fake_tracker,
+        )
+        assert code == 1, (bad_id, err)
+        assert "project_key" in err
+
+    # hitl-notify / hitl-ask on Jira accept BOTH canonical Jira keys (W1) AND
+    # numeric GitHub PR numbers (W2/W3/W5), while rejecting foreign projects
+    # and bad numeric forms. `--backend noop` is passed explicitly so a
+    # leaked RF_CI_HITL_BACKEND env override cannot change the contract.
+    code, out, err = _invoke(
+        [
+            "--config",
+            jira_cfg,
+            "hitl-notify",
+            "--backend",
+            "noop",
+            "--issue",
+            "PROJ-42",
+            "W1 alert",
+        ],
+        tracker_client=fake_tracker,
+    )
+    assert code == 0, err
+    assert json.loads(out)["delivered"] is True
+
+    code, out, err = _invoke(
+        ["--config", jira_cfg, "hitl-notify", "--backend", "noop", "--issue", "12", "W3 PR alert"],
+        tracker_client=fake_tracker,
+    )
+    assert code == 0, err
+    assert json.loads(out)["delivered"] is True
+
+    # hitl-ask with the noop backend always fails closed; the noop error
+    # (not a validation error) proves the identifier passed validation.
+    for good_id in ("PROJ-42", "12"):
+        code, _out, err = _invoke(
+            ["--config", jira_cfg, "hitl-ask", "--backend", "noop", "--issue", good_id, "q?"],
+            tracker_client=fake_tracker,
+        )
+        assert code == 1, (good_id, err)
+        assert "NoopBackend" in err
+
+    for bad_hitl_id in ("OTHER-1", "007", "0", "proj-42", "PROJ-007"):
+        code, _out, err = _invoke(
+            [
+                "--config",
+                jira_cfg,
+                "hitl-notify",
+                "--backend",
+                "noop",
+                "--issue",
+                bad_hitl_id,
+                "bad",
+            ],
+            tracker_client=fake_tracker,
+        )
+        assert code == 1, (bad_hitl_id, err)
+        assert "ERROR:" in err
+        assert "NoopBackend" not in err
+        code, _out, err = _invoke(
+            [
+                "--config",
+                jira_cfg,
+                "hitl-ask",
+                "--backend",
+                "noop",
+                "--issue",
+                bad_hitl_id,
+                "bad?",
+            ],
+            tracker_client=fake_tracker,
+        )
+        assert code == 1, (bad_hitl_id, err)
+        assert "NoopBackend" not in err
+
+    # With github_comment HITL on a Jira-tracked repo: numeric PR numbers
+    # (W2/W3/W5) post a PR comment cleanly, while a Jira key (W1) fails
+    # closed in GitHubCommentBackend with exit 1 — github behavior unchanged.
+    fake_client.issues[12] = {"number": 12, "state": "open"}
+    code, out, err = _invoke(
+        [
+            "--config",
+            jira_cfg,
+            "hitl-notify",
+            "--backend",
+            "github_comment",
+            "--repo",
+            "org/repo",
+            "--issue",
+            "12",
+            "PR escalation",
+        ],
+        client=fake_client,
+    )
+    assert code == 0, err
+    assert json.loads(out)["issue_number"] == 12
+
+    for hitl_cmd in ("hitl-notify", "hitl-ask"):
+        code, _out, err = _invoke(
+            [
+                "--config",
+                jira_cfg,
+                hitl_cmd,
+                "--backend",
+                "github_comment",
+                "--repo",
+                "org/repo",
+                "--issue",
+                "PROJ-42",
+                "Jira issue escalation",
+            ],
+            client=fake_client,
+        )
+        assert code == 1, (hitl_cmd, err)
+        assert "numeric GitHub issue or PR number" in err
+
+
+def test_cli_jira_preflight_issue_and_decide_pr_body(
+    fake_tracker: FakeIssueTrackerClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("JIRA_EMAIL", raising=False)
+    monkeypatch.delenv("JIRA_API_TOKEN", raising=False)
+    jira_cfg = str(_write_jira_cfg(tmp_path))
+    fake_tracker.issues["PROJ-42"] = make_tracker_issue(
+        "PROJ-42",
+        title="Wire Jira backend",
+        description="Line 1\nLine 2",
+        labels=("ready-for-work",),
+        state_name="To Do",
+        state_type="new",
+    )
+    # "indeterminate" is an actionable (open) category per jira.py, so it
+    # reaches the category allowlist and is blocked by it.
+    fake_tracker.issues["PROJ-5"] = make_tracker_issue(
+        "PROJ-5",
+        labels=("ready-for-work",),
+        state_name="Blocked",
+        state_type="indeterminate",
+    )
+    # "done" implies is_open=False per jira.py, so it trips the EARLIER
+    # issue_not_open guard — it must never be used to test the allowlist.
+    fake_tracker.issues["PROJ-7"] = make_tracker_issue(
+        "PROJ-7",
+        labels=("ready-for-work",),
+        state_name="Done",
+        state_type="done",
+        is_open=False,
+    )
+
+    # 1. preflight-issue via tracker_client seam (no JIRA_EMAIL or --repo needed).
+    gh_out = tmp_path / "pf_issue.txt"
+    code, out, err = _invoke(
+        [
+            "--config",
+            jira_cfg,
+            "--github-output",
+            str(gh_out),
+            "preflight-issue",
+            "--issue",
+            "PROJ-42",
+        ],
+        tracker_client=fake_tracker,
+    )
+    assert code == 0, err
+    pf_data = json.loads(out)
+    assert pf_data["proceed"] is True
+    assert pf_data["issue_id"] == "PROJ-42"
+    assert pf_data["issue_number"] is None
+    assert "issue_id=PROJ-42\n" in gh_out.read_text(encoding="utf-8")
+
+    # 2. Non-intake category (outside the default ("new",) allowlist) blocks.
+    code, out, err = _invoke(
+        ["--config", jira_cfg, "preflight-issue", "--issue", "PROJ-5"],
+        tracker_client=fake_tracker,
+    )
+    assert code == 0, err
+    pf_data = json.loads(out)
+    assert pf_data["proceed"] is False
+    assert pf_data["reason"] == "disallowed_state_type:indeterminate"
+
+    # 3. A "done" issue trips issue_not_open (guard order), not the allowlist.
+    code, out, err = _invoke(
+        ["--config", jira_cfg, "preflight-issue", "--issue", "PROJ-7"],
+        tracker_client=fake_tracker,
+    )
+    assert code == 0, err
+    pf_data = json.loads(out)
+    assert pf_data["proceed"] is False
+    assert pf_data["reason"] == "issue_not_open:Done"
+
+    # 4. decide-pr-body: a spoofed marker from another author is ignored
+    #    -> Closes PROJ-42. (issue_number stays None; issue_id carries the key).
+    fake_tracker.comments["PROJ-42"] = [
+        {
+            "user": {"login": "mallory@example.com"},
+            "body": f"{MARKER_DEFERRED_WORKFLOWS}\nSpoofed deferred section",
+        }
+    ]
+    code, out, err = _invoke(
+        ["--config", jira_cfg, "decide-pr-body", "--issue", "PROJ-42"],
+        tracker_client=fake_tracker,
+    )
+    assert code == 0, err
+    body_data = json.loads(out)
+    assert body_data["closes_issue"] is True
+    assert body_data["issue_id"] == "PROJ-42"
+    assert body_data["issue_number"] is None
+    assert body_data["body"].startswith("Closes PROJ-42.")
+
+    # 5. Authenticated marker from configured [jira].worker_author_id
+    #    -> Part of PROJ-42. (post-REC-60 author verification).
+    fake_tracker.comments["PROJ-42"].append(
+        {
+            "user": {"login": "jira-worker-account-id"},
+            "body": f"{MARKER_DEFERRED_WORKFLOWS}\nNeed human edit to .github/workflows/ci.yml",
+        }
+    )
+    code, out, err = _invoke(
+        ["--config", jira_cfg, "decide-pr-body", "--issue", "PROJ-42"],
+        tracker_client=fake_tracker,
+    )
+    assert code == 0, err
+    body_data = json.loads(out)
+    assert body_data["closes_issue"] is False
+    assert body_data["reason"] == "deferred_workflows_marker"
+    assert body_data["issue_number"] is None
+    assert body_data["issue_id"] == "PROJ-42"
+    assert body_data["body"].startswith("Part of PROJ-42.")
+    assert "Need human edit" in body_data["body"]
+
+    # 6. Missing Jira credentials fail closed with exit 1, clear stderr,
+    #    no traceback (no tracker_client injected).
+    code, _out, err = _invoke(["--config", jira_cfg, "preflight-issue", "--issue", "PROJ-42"])
+    assert code == 1
+    assert "ERROR:" in err
+    assert "Traceback" not in err
+    code, _out, err = _invoke(["--config", jira_cfg, "decide-pr-body", "--issue", "PROJ-42"])
+    assert code == 1
+    assert "ERROR:" in err
+    assert "Traceback" not in err
+
+
+def test_cli_jira_preflight_pr_lazy_and_fail_closed(
+    fake_client: FakeGitHubClient,
+    fake_tracker: FakeIssueTrackerClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("JIRA_EMAIL", raising=False)
+    monkeypatch.delenv("JIRA_API_TOKEN", raising=False)
+    jira_cfg = str(_write_jira_cfg(tmp_path))
+    fake_tracker.issues["PROJ-42"] = make_tracker_issue(
+        "PROJ-42",
+        labels=("ready-for-work",),
+        state_name="To Do",
+        state_type="new",
+    )
+
+    # 1. Jira-linked branch with the tracker reachable: linked_issue_id emitted.
+    fake_client.prs[9] = {
+        "number": 9,
+        "state": "OPEN",
+        "labels": [{"name": "ai-pr"}],
+        "head": {"ref": "agent/PROJ-42-cli", "sha": "sha-9", "repo": {"full_name": "org/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+    }
+    code, out, err = _invoke(
+        ["--config", jira_cfg, "preflight-pr", "--repo", "org/repo", "--pr", "9"],
+        client=fake_client,
+        tracker_client=fake_tracker,
+    )
+    assert code == 0, err
+    pr_pf = json.loads(out)
+    assert pr_pf["proceed"] is True
+    assert pr_pf["linked_issue_id"] == "PROJ-42"
+
+    # 2. Non-Jira-linked branch (e.g. Dependabot) does NOT touch Jira
+    #    credentials: the lazy client is never consulted (no tracker_client,
+    #    no JIRA_* env vars).
+    fake_client.prs[10] = {
+        "number": 10,
+        "state": "OPEN",
+        "labels": [{"name": "ai-pr"}],
+        "head": {"ref": "dependabot/pip/foo", "sha": "sha-10", "repo": {"full_name": "org/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+    }
+    code, out, err = _invoke(
+        ["--config", jira_cfg, "preflight-pr", "--repo", "org/repo", "--pr", "10"],
+        client=fake_client,
+    )
+    assert code == 0, err
+    pr_pf = json.loads(out)
+    assert pr_pf["proceed"] is True
+    assert pr_pf["linked_issue_id"] is None
+
+    # 3. Jira-linked branch WITHOUT credentials fails closed via
+    #    _LazyIssueTrackerClient (create_issue_tracker raises JiraAPIError).
+    fake_client.prs[99] = {
+        "number": 99,
+        "state": "OPEN",
+        "labels": [{"name": "ai-pr"}],
+        "head": {
+            "ref": "agent/PROJ-99-missing-key",
+            "sha": "sha-99",
+            "repo": {"full_name": "org/repo"},
+        },
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+    }
+    code, _out, err = _invoke(
+        ["--config", jira_cfg, "preflight-pr", "--repo", "org/repo", "--pr", "99"],
+        client=fake_client,
+    )
+    assert code == 1
+    assert "ERROR:" in err
+    assert "Traceback" not in err
+
+
+def test_cli_jira_tracker_subcommands_end_to_end(
+    fake_tracker: FakeIssueTrackerClient,
+    tmp_path: Path,
+) -> None:
+    jira_cfg = str(_write_jira_cfg(tmp_path))
+    fake_tracker.issues["PROJ-38"] = make_tracker_issue(
+        "PROJ-38",
+        title="Jira tracker subcommands",
+        description="Line 1\nLine 2",
+        url="https://jira.example.com/browse/PROJ-38",
+        state_name="To Do",
+        state_type="new",
+        labels=("ready-for-work", "Feature"),
+    )
+    fake_tracker.comments["PROJ-38"] = [
+        {
+            "user": {"login": "jira-worker-account-id"},
+            "body": "Deferred-work context lives here",
+            "created_at": "2026-11-29T00:00:00Z",
+        }
+    ]
+    fake_tracker.issues["PROJ-39"] = make_tracker_issue(
+        "PROJ-39",
+        title="Blocked container issue",
+        state_name="To Do",
+        state_type="new",
+        labels=("ready-for-work", "epic"),
+    )
+    fake_tracker.issues["PROJ-45"] = make_tracker_issue(
+        "PROJ-45",
+        title="Closed-PR retry loop candidate",
+        state_name="To Do",
+        state_type="new",
+        labels=("ready-for-work", "ai-pr"),
+    )
+
+    # 1. tracker-get-issue (including multi-line $GITHUB_OUTPUT heredoc safety)
+    get_out = tmp_path / "get_out.txt"
+    code, out, err = _invoke(
+        [
+            "--config",
+            jira_cfg,
+            "--github-output",
+            str(get_out),
+            "tracker-get-issue",
+            "--issue",
+            "PROJ-38",
+        ],
+        tracker_client=fake_tracker,
+    )
+    assert code == 0, err
+    issue_json = json.loads(out)
+    assert issue_json["identifier"] == "PROJ-38"
+    assert issue_json["title"] == "Jira tracker subcommands"
+    assert issue_json["state"] == "To Do"
+    assert issue_json["labels"] == ["ready-for-work", "Feature"]
+    assert issue_json["comments"] == [
+        {
+            "user": {"login": "jira-worker-account-id"},
+            "body": "Deferred-work context lives here",
+            "created_at": "2026-11-29T00:00:00Z",
+        }
+    ]
+    gh_text = get_out.read_text(encoding="utf-8")
+    assert "identifier=PROJ-38\n" in gh_text
+    assert "state=To Do\n" in gh_text
+    assert "description<<RF_CI_EOF_" in gh_text
+
+    # 2. tracker-comment with inline --body and stdin '-'
+    code, out, err = _invoke(
+        [
+            "--config",
+            jira_cfg,
+            "tracker-comment",
+            "--issue",
+            "PROJ-38",
+            "--body",
+            "Started W1 run",
+        ],
+        tracker_client=fake_tracker,
+    )
+    assert code == 0, err
+    assert json.loads(out)["ok"] is True
+
+    code, out, err = _invoke(
+        ["--config", jira_cfg, "tracker-comment", "--issue", "PROJ-38", "--body", "-"],
+        tracker_client=fake_tracker,
+        stdin_text="From stdin pipe\nwith newline",
+    )
+    assert code == 0, err
+    assert fake_tracker.posted_comments[-1][1] == "From stdin pipe\nwith newline"
+
+    # 3. tracker-label (--add and --remove, plus validation)
+    code, out, err = _invoke(
+        [
+            "--config",
+            jira_cfg,
+            "tracker-label",
+            "--issue",
+            "PROJ-38",
+            "--add",
+            "ai-pr",
+            "--remove",
+            "ready-for-work",
+        ],
+        tracker_client=fake_tracker,
+    )
+    assert code == 0, err
+    lbl_json = json.loads(out)
+    assert lbl_json["added"] == ["ai-pr"]
+    assert lbl_json["removed"] == ["ready-for-work"]
+    assert "ai-pr" in fake_tracker.issues["PROJ-38"].labels
+    assert "ready-for-work" not in fake_tracker.issues["PROJ-38"].labels
+
+    code, _out, err = _invoke(
+        ["--config", jira_cfg, "tracker-label", "--issue", "PROJ-38"],
+        tracker_client=fake_tracker,
+    )
+    assert code == 1
+    code, _out, err = _invoke(
+        [
+            "--config",
+            jira_cfg,
+            "tracker-label",
+            "--issue",
+            "PROJ-38",
+            "--add",
+            "needs-human",
+            "--remove",
+            "needs-human",
+        ],
+        tracker_client=fake_tracker,
+    )
+    assert code == 1
+
+    # 4. tracker-set-state (configured state and empty no-op). The fake's
+    #    `state_types` map is deliberately NOT populated with Jira categories
+    #    (it computes is_open from the Linear-only type tuple); only
+    #    state_name changes are asserted here.
+    code, out, err = _invoke(
+        [
+            "--config",
+            jira_cfg,
+            "tracker-set-state",
+            "--issue",
+            "PROJ-38",
+            "--state",
+            "In Progress",
+        ],
+        tracker_client=fake_tracker,
+    )
+    assert code == 0, err
+    st_json = json.loads(out)
+    assert st_json["state"] == "In Progress"
+    assert st_json["noop"] is False
+    assert fake_tracker.state_transitions == [("PROJ-38", "In Progress")]
+
+    code, out, err = _invoke(
+        ["--config", jira_cfg, "tracker-set-state", "--issue", "PROJ-38", "--state", ""],
+        tracker_client=fake_tracker,
+    )
+    assert code == 0, err
+    assert json.loads(out)["noop"] is True
+
+    # 5. tracker-list-ready: intake_allowed_state_categories + blocking labels
+    #    + canonical branch + $GITHUB_OUTPUT description stripping. Earlier
+    #    sections left PROJ-38 carrying the `ai-pr` mirror label with
+    #    `ready-for-work` removed; restore the intake-eligible shape.
+    fake_tracker.remove_label("PROJ-38", "ai-pr")
+    fake_tracker.add_labels("PROJ-38", ["ready-for-work"])
+    ready_out = tmp_path / "ready_out.txt"
+    code, out, err = _invoke(
+        [
+            "--config",
+            jira_cfg,
+            "--github-output",
+            str(ready_out),
+            "tracker-list-ready",
+            "--limit",
+            "10",
+        ],
+        tracker_client=fake_tracker,
+    )
+    assert code == 0, err
+    ready_json = json.loads(out)
+    assert ready_json["tracker_backend"] == "jira"
+    assert ready_json["branch_prefix"] == "agent/"
+    assert ready_json["default_branch"] == "main"
+    assert ready_json["count"] == 3
+    by_id = {item["identifier"]: item for item in ready_json["issues"]}
+    assert by_id["PROJ-38"]["branch"] == "agent/PROJ-38"
+    assert by_id["PROJ-38"]["eligible"] is True
+    assert by_id["PROJ-45"]["branch"] == "agent/PROJ-45"
+    # PROJ-45 carries the work-already-attempted `ai-pr` mirror label.
+    assert by_id["PROJ-45"]["eligible"] is False
+    # PROJ-39 carries container label "epic".
+    assert by_id["PROJ-39"]["eligible"] is False
+    assert "count=3\n" in ready_out.read_text(encoding="utf-8")
+    gh_ready_content = ready_out.read_text(encoding="utf-8")
+    assert "issues=" in gh_ready_content
+    assert "description" not in gh_ready_content
+    assert '"description"' in out
+
+    # 6. State-category gating: an eligible-label issue in a non-intake
+    #    category is reported but not eligible; an intake-category issue is.
+    fake_tracker.issues["PROJ-60"] = make_tracker_issue(
+        "PROJ-60",
+        title="Indeterminate category",
+        description="Attacker writable free text",
+        state_name="Waiting",
+        state_type="indeterminate",
+        labels=("ready-for-work",),
+    )
+    fake_tracker.issues["PROJ-61"] = make_tracker_issue(
+        "PROJ-61",
+        title="Intake category",
+        description="Also free text",
+        state_name="New",
+        state_type="new",
+        labels=("ready-for-work",),
+    )
+    code, out, err = _invoke(
+        ["--config", jira_cfg, "--github-output", str(ready_out), "tracker-list-ready"],
+        tracker_client=fake_tracker,
+    )
+    assert code == 0, err
+    ready_json = json.loads(out)
+    by_id = {item["identifier"]: item for item in ready_json["issues"]}
+    assert by_id["PROJ-60"]["eligible"] is False
+    assert by_id["PROJ-61"]["eligible"] is True
+    assert by_id["PROJ-61"]["state"] == "New"
+    assert by_id["PROJ-61"]["branch"] == "agent/PROJ-61"
+    gh_ready_content = ready_out.read_text(encoding="utf-8")
+    assert "description" not in gh_ready_content
+    assert '"description"' in out
+
+
+def test_cli_jira_tracker_mirror_outcome(
+    fake_tracker: FakeIssueTrackerClient,
+    fake_client: FakeGitHubClient,
+    tmp_path: Path,
+) -> None:
+    """REC-57: the mirror subcommand mirrors to Jira issues with
+    `resolve_outcome_config`'s Jira-aware state names; the GitHub no-op
+    string stays `backend_not_linear`."""
+    jira_cfg = str(_write_jira_cfg(tmp_path))
+    fake_tracker.issues["PROJ-42"] = make_tracker_issue(
+        "PROJ-42", labels=("ai-pr",), state_name="In Progress", state_type="started"
+    )
+
+    gh_out = tmp_path / "mirror_out.txt"
+    code, out, err = _invoke(
+        [
+            "--config",
+            jira_cfg,
+            "--github-output",
+            str(gh_out),
+            "tracker-mirror-outcome",
+            "--issue",
+            "PROJ-42",
+            "--outcome",
+            "needs-human",
+            "--pr",
+            "18",
+            "--pr-url",
+            "https://github.com/org/repo/pull/18",
+            "--reason",
+            "W3 round limit",
+        ],
+        tracker_client=fake_tracker,
+    )
+    assert code == 0, err
+    payload = json.loads(out)
+    assert payload["ok"] is True and payload["noop"] == ""
+    assert payload["added_labels"] == ["needs-human"]
+    assert payload["state_set"] == "Needs Human"
+    assert payload["commented"] is True
+    gh_text = gh_out.read_text(encoding="utf-8")
+    assert "ok=true\n" in gh_text
+    assert "issue_id=PROJ-42\n" in gh_text
+    assert "commented=true\n" in gh_text
+    assert "state_set=Needs Human\n" in gh_text
+
+    # approved outcome mirrors [jira].state_in_review.
+    fake_tracker.issues["PROJ-43"] = make_tracker_issue(
+        "PROJ-43", labels=("ai-pr",), state_name="In Progress", state_type="started"
+    )
+    code, out, err = _invoke(
+        [
+            "--config",
+            jira_cfg,
+            "tracker-mirror-outcome",
+            "--issue",
+            "PROJ-43",
+            "--outcome",
+            "approved",
+            "--pr",
+            "19",
+        ],
+        tracker_client=fake_tracker,
+    )
+    assert code == 0, err
+    assert json.loads(out)["state_set"] == "In Review"
+
+    # Re-run converges: no duplicate mirror comment.
+    code, out, err = _invoke(
+        [
+            "--config",
+            jira_cfg,
+            "tracker-mirror-outcome",
+            "--issue",
+            "PROJ-42",
+            "--outcome",
+            "needs-human",
+            "--pr",
+            "18",
+        ],
+        tracker_client=fake_tracker,
+    )
+    assert code == 0, err
+    assert json.loads(out)["commented"] is False
+    # The approved mirror on PROJ-43 also commented; the idempotence claim is
+    # per-issue: PROJ-42 carries exactly one mirror comment.
+    assert sum(1 for c in fake_tracker.posted_comments if c[0] == "PROJ-42") == 1
+
+    # GitHub backend keeps the documented no-op string, no tracker touched.
+    code, out, err = _invoke(
+        [
+            "--config",
+            str(_write_github_cfg(tmp_path)),
+            "tracker-mirror-outcome",
+            "--issue",
+            "42",
+            "--outcome",
+            "needs-human",
+            "--pr",
+            "5",
+        ],
+        client=FakeGitHubClient(),
+    )
+    assert code == 0, err
+    assert json.loads(out)["noop"] == "backend_not_linear"
+
+    # Tracker API failure -> fail-closed exit 1 with the API error surfaced.
+    err_tracker = FakeIssueTrackerClient()
+    err_tracker.issues["PROJ-1"] = make_tracker_issue("PROJ-1", labels=("ai-pr",))
+    err_tracker.errors["add_labels"] = JiraAPIError("Jira API boom in add_labels")
+    code, _out, err = _invoke(
+        [
+            "--config",
+            jira_cfg,
+            "tracker-mirror-outcome",
+            "--issue",
+            "PROJ-1",
+            "--outcome",
+            "needs-human",
+            "--pr",
+            "5",
+        ],
+        tracker_client=err_tracker,
+    )
+    assert code == 1
+    assert "Jira API boom" in err
+    assert "Traceback" not in err
+
+    # Out-of-project identifier is rejected by the shared validator.
+    code, _out, err = _invoke(
+        [
+            "--config",
+            jira_cfg,
+            "tracker-mirror-outcome",
+            "--issue",
+            "OTHER-7",
+            "--outcome",
+            "needs-human",
+            "--pr",
+            "5",
+        ],
+        tracker_client=fake_tracker,
+    )
+    assert code == 1
+    assert "project_key" in err
+
+
+def test_cli_jira_watchdog_scan_orphan_sweep_and_failures(
+    fake_client: FakeGitHubClient,
+    fake_tracker: FakeIssueTrackerClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REC-57: watchdog-scan on a Jira backend runs escalation mirroring and
+    the orphan sweep, preserving the Linear exit contracts exactly."""
+    from tests.test_watchdog import _cr_reviews
+
+    monkeypatch.delenv("JIRA_EMAIL", raising=False)
+    monkeypatch.delenv("JIRA_API_TOKEN", raising=False)
+    monkeypatch.delenv("RF_CI_HITL_BACKEND", raising=False)
+    jira_cfg = str(_write_jira_cfg(tmp_path))
+
+    # 1. Dry-run orphan sweep on Jira: the stranded claim is reported as
+    #    requeue (state_ready configured) with zero tracker mutations.
+    fake_tracker.issues["PROJ-7"] = make_tracker_issue(
+        "PROJ-7", labels=("ai-pr",), state_name="In Progress", state_type="started"
+    )
+    fake_client.graphql_responses = [
+        {
+            "data": {
+                "repository": {
+                    "openPrs": {"totalCount": 0},
+                    "mergedPrs": {"totalCount": 0},
+                    "closedPrs": {"totalCount": 0},
+                }
+            }
+        }
+    ]
+    code, out, err = _invoke(
+        ["--config", jira_cfg, "watchdog-scan", "--repo", "org/repo", "--dry-run"],
+        client=fake_client,
+        tracker_client=fake_tracker,
+    )
+    assert code == 0, err
+    report = json.loads(out)
+    assert report["orphan_sweep"]["dry_run"] is True
+    assert report["orphan_sweep"]["candidates"][0]["action"] == "requeue"
+    assert fake_tracker.added_labels == []
+    assert fake_tracker.removed_labels == []
+
+    # 2. Missing Jira credentials during the sweep degrade to exit 0 with
+    #    `skipped_reason = "tracker_unavailable: ..."`: the sweep runs
+    #    unconditionally on tracker-backed repos, so the lazy client is
+    #    constructed and raises JiraAPIError immediately — caught by the
+    #    CLI's TrackerAPIError handler.
+    code, out, err = _invoke(
+        ["--config", jira_cfg, "watchdog-scan", "--repo", "org/repo"],
+        client=fake_client,
+    )
+    assert code == 0, err
+    report = json.loads(out)
+    assert report["orphan_sweep"]["skipped_reason"].startswith("tracker_unavailable")
+
+    # 3. Stuck-PR escalation mirroring fails -> exit 1, no traceback
+    #    (WatchdogAllFetchesFailedError from the tracker mutation error).
+    fake_client.prs[88] = {
+        "number": 88,
+        "state": "OPEN",
+        "head": {"ref": "agent/PROJ-42", "sha": "sha-88"},
+        "labels": [{"name": "ai-pr"}],
+    }
+    fake_client.reviews[88] = _cr_reviews("2026-10-10T06:00:00Z")
+    fake_client.workflow_runs_by_sha["sha-88"] = []
+    fake_client.workflow_runs_by_branch["agent/PROJ-42"] = []
+    fake_client.check_runs["sha-88"] = []
+    fake_client.issue_events[88] = []
+    fake_client.comments[88] = []
+    # No issue seeded: the mirror's add_labels fails closed (TrackerNotFoundError).
+    err_tracker = FakeIssueTrackerClient()
+    code, out, err = _invoke(
+        ["--config", jira_cfg, "watchdog-scan", "--repo", "org/repo"],
+        client=fake_client,
+        tracker_client=err_tracker,
+    )
+    assert code == 1
+    assert "ERROR:" in err
+    assert "Traceback" not in err
+
+
+def test_cli_jira_tracker_api_errors_fail_closed_exit_1(
+    fake_tracker: FakeIssueTrackerClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("JIRA_EMAIL", raising=False)
+    monkeypatch.delenv("JIRA_API_TOKEN", raising=False)
+    jira_cfg = str(_write_jira_cfg(tmp_path))
+
+    # 1. Missing issue -> TrackerNotFoundError -> exit 1 without traceback.
+    code, _out, err = _invoke(
+        ["--config", jira_cfg, "tracker-get-issue", "--issue", "PROJ-404"],
+        tracker_client=fake_tracker,
+    )
+    assert code == 1
+    assert "ERROR:" in err
+    assert "Traceback" not in err
+
+    # 2. Injected JiraAPIError across all tracker-* subcommands +
+    #    preflight-issue + decide-pr-body -> exit 1 (assert behaviorally:
+    #    exit 1 + ERROR: + no traceback; message asserted since injected).
+    for method, argv in (
+        ("get_issue", ["tracker-get-issue", "--issue", "PROJ-1"]),
+        ("get_issue", ["preflight-issue", "--issue", "PROJ-1"]),
+        ("list_issue_comments", ["decide-pr-body", "--issue", "PROJ-1"]),
+        ("post_issue_comment", ["tracker-comment", "--issue", "PROJ-1", "--body", "hi"]),
+        ("add_labels", ["tracker-label", "--issue", "PROJ-1", "--add", "ai-pr"]),
+        ("remove_label", ["tracker-label", "--issue", "PROJ-1", "--remove", "ready-for-work"]),
+        ("set_workflow_state", ["tracker-set-state", "--issue", "PROJ-1", "--state", "In Review"]),
+        ("list_ready_issues", ["tracker-list-ready"]),
+    ):
+        err_tracker = FakeIssueTrackerClient()
+        err_tracker.issues["PROJ-1"] = make_tracker_issue(
+            "PROJ-1", labels=("ready-for-work",), state_type="new"
+        )
+        err_tracker.errors[method] = JiraAPIError(f"Jira API boom in {method}")
+        code, _out, err = _invoke(["--config", jira_cfg, *argv], tracker_client=err_tracker)
+        assert code == 1, (method, argv, err)
+        assert f"Jira API boom in {method}" in err
+        assert "Traceback" not in err
+
+    # 3. Injected JiraNotFoundError also caught cleanly -> exit 1.
+    err_tracker = FakeIssueTrackerClient()
+    err_tracker.errors["get_issue"] = JiraNotFoundError("deleted issue")
+    code, _out, err = _invoke(
+        ["--config", jira_cfg, "tracker-get-issue", "--issue", "PROJ-9"],
+        tracker_client=err_tracker,
+    )
+    assert code == 1
+    assert "deleted issue" in err
+    assert "Traceback" not in err
+
+    # 4. Missing JIRA_EMAIL / JIRA_API_TOKEN fail closed across
+    #    preflight-issue, decide-pr-body, and every tracker-* subcommand
+    #    (uninjected live-client path; behavior asserted, not message text).
+    for argv in (
+        ["preflight-issue", "--issue", "PROJ-42"],
+        ["decide-pr-body", "--issue", "PROJ-42"],
+        ["tracker-get-issue", "--issue", "PROJ-42"],
+        ["tracker-comment", "--issue", "PROJ-42", "--body", "hi"],
+        ["tracker-label", "--issue", "PROJ-42", "--add", "ai-pr"],
+        ["tracker-set-state", "--issue", "PROJ-42", "--state", "In Review"],
+        ["tracker-list-ready"],
+        ["tracker-mirror-outcome", "--issue", "PROJ-42", "--outcome", "needs-human", "--pr", "5"],
+    ):
+        code, _out, err = _invoke(["--config", jira_cfg, *argv])
+        assert code == 1, (argv, err)
+        assert "ERROR:" in err, argv
+        assert "Traceback" not in err, argv
