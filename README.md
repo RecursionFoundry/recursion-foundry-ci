@@ -318,6 +318,7 @@ Create and install two dedicated GitHub Apps on your repository (exact permissio
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | Secrets | — | Telegram HITL notifications + interactive `hitl-ask` |
 | `HITL_WEBHOOK_URL` | Secret | — | Webhook HITL notifications |
 | `LINEAR_API_KEY` | Secret | — | Linear API key (`[tracker].backend = "linear"` only; see [Optional: Linear Issue-Tracker Intake](#optional-linear-issue-tracker-intake)). Wired only to trusted `rf-ci` steps — never to the agent runtime |
+| `JIRA_EMAIL`, `JIRA_API_TOKEN` | Secrets | — | Jira Cloud basic-auth credentials (`[tracker].backend = "jira"` only). Wired only to trusted `rf-ci` steps — never to the agent runtime |
 | `LLM_BASE_URL` | Variable | — | OpenAI-compatible LLM gateway |
 | `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_BASE_URL` | Vars/Secrets | — | LLM tracing (Langfuse) |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | Variable | — | OTel tracing export |
@@ -384,7 +385,7 @@ state_ready = "Backlog"            # state the W6 orphan sweep restores on re-qu
 
 **Intake trigger — pick one:**
 
-- **Scheduled poller (recommended, zero infra).** [`linear-intake-poll.yml`](.github/workflows/linear-intake-poll.yml) runs on a best-effort 15-minute schedule (hosted-runner crons can be delayed or dropped — treat the cadence as "at most every 15 minutes"), lists `Ready for work` issues in dispatchable state types via `rf-ci tracker-list-ready`, skips issues that already have an open/merged PR, and dispatches W1 (capped by `[linear].poller_max_dispatch`, default 5 per tick). On a backend other than `linear` — or with `LINEAR_API_KEY` unset — the tick is a documented no-op that writes a step summary, never a page.
+- **Scheduled poller (recommended, zero infra).** [`tracker-intake-poll.yml`](.github/workflows/tracker-intake-poll.yml) runs on a best-effort 15-minute schedule (hosted-runner crons can be delayed or dropped — treat the cadence as "at most every 15 minutes"), lists `Ready for work` issues in dispatchable state types via `rf-ci tracker-list-ready`, skips issues that already have an open/merged PR, and dispatches W1 (capped by the backend-selected `tracker_poller_max_dispatch` — `[linear].poller_max_dispatch` / `[jira].poller_max_dispatch`, default 5 per tick). On the `github` backend — or with the backend's required credentials (`LINEAR_API_KEY` for Linear, `JIRA_EMAIL` + `JIRA_API_TOKEN` for Jira) unset — the tick is a documented no-op that writes a step summary, never a page.
 - **Webhook bridge.** A small external service fans Linear's webhooks into GitHub `repository_dispatch`. The bridge must validate the `Linear-Signature` HMAC, reject replays, and pass **only** the issue identifier — strip titles/descriptions/comments/state from the Linear webhook payload before dispatching (they can arrive and would smuggle attacker-influenced content into the workflow context), exactly as [`docs/threat-model.md`](docs/threat-model.md) §8 requires:
 
   ```json
@@ -393,8 +394,9 @@ state_ready = "Backlog"            # state the W6 orphan sweep restores on re-qu
     "client_payload": { "issue_id": "REC-42" }
   }
   ```
+  *(On a Jira backend the bridge dispatches `event_type: "jira-issue-ready"` with e.g. `"issue_id": "PROJ-42"`; W1 accepts both types.)*
 
-  W1 re-validates the identifier and re-fetches everything else live from Linear, so a spoofed dispatch can at most waste a run that fails preflight.
+  W1 re-validates the identifier and re-fetches everything else live from the configured tracker, so a spoofed dispatch can at most waste a run that fails preflight.
 
 **Branch naming:** workers branch as `<branch_prefix><TEAM>-<N>` — e.g. `agent/issue-REC-42` with the default `branch_prefix`. The `TEAM-N` identifier is parsed case-insensitively for the team key and scoped to `team_key`, so other teams' branches never trigger bogus lookups.
 

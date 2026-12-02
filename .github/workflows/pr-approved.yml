@@ -66,10 +66,13 @@ jobs:
         if: steps.cfg.outputs.is_bot_reviewer == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Needed when the tracker backend is 'linear': preflight-pr verifies
-          # the linked Linear issue (workflow-changes / needs-human guards)
-          # through the tracker client and fails closed without credentials.
+          # Needed when the tracker backend is 'linear' or 'jira': preflight-pr
+          # verifies the linked tracker issue (workflow-changes / needs-human
+          # guards) through the tracker client and fails closed without
+          # credentials.
           LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
@@ -209,6 +212,8 @@ jobs:
           # the linked tracker issue (needs-human paths are handled by the
           # other workflows; W4's blocked path dismisses and exits 0).
           LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
           LINKED_ISSUE_ID: ${{ steps.preflight.outputs.linked_issue_id }}
           PR_URL: ${{ github.event.pull_request.html_url }}
         run: |

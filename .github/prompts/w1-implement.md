@@ -4,9 +4,11 @@
   Required vars: ISSUE_ID, BRANCH, REPO, ISSUE_CONTENT, TRACKER_BACKEND
 
   A trusted pre-step fetched the issue from the ACTIVE issue tracker (GitHub
-  Issues or Linear) and rendered its title, description, and recent comments
+  Issues, Linear, or Jira) and rendered its title, description, and recent
+  comments
   into ISSUE_CONTENT. The agent shell holds NO tracker credentials
-  (LINEAR_API_KEY is never wired into run-agent), so it must never attempt to
+  (LINEAR_API_KEY and the JIRA_EMAIL/JIRA_API_TOKEN pair are never wired
+  into run-agent), so it must never attempt to
   fetch or mutate the tracker issue itself.
 -->
 Repository: ${REPO}
@@ -37,7 +39,7 @@ You MUST NOT push changes under protected paths configured in `.agentic-ci.toml`
 If the issue requires changes to protected paths, produce a **PARTIAL PR** following the deferral contract exactly:
 
 1. Implement, commit, and push only changes outside protected paths.
-2. Write the deferral marker to a sentinel file — do NOT post it to any tracker yourself (you hold no tracker credentials on Linear, and the workflow posts it with the trusted worker identity so the marker authorizes correctly):
+2. Write the deferral marker to a sentinel file — do NOT post it to any tracker yourself (you hold no tracker credentials on any tracker backend, and the workflow posts it with the trusted worker identity so the marker authorizes correctly):
    ```bash
    SENTINEL="${RUNNER_TEMP:-/tmp/opencode}/w1-deferred-work.md"
    cat > "$SENTINEL" <<'EOF'
@@ -50,7 +52,7 @@ If the issue requires changes to protected paths, produce a **PARTIAL PR** follo
    EOF
    ```
    The first line of the sentinel MUST be exactly `<!-- ai-deferred-workflows -->`. A trusted post-agent step reads it, posts it as a comment on the issue in the active tracker, and applies the `workflow-changes` label there.
-3. Open a follow-up tracking issue on GitHub referencing `Part of ${ISSUE_ID}` (never `Closes ${ISSUE_ID}`; on Linear intake the reference is textual — the tracking issue lives on GitHub):
+3. Open a follow-up tracking issue on GitHub referencing `Part of ${ISSUE_ID}` (never `Closes ${ISSUE_ID}`; on Linear/Jira intake the reference is textual — the tracking issue lives on GitHub):
    ```bash
    gh issue create --title "<summary of deferred protected-path work>" \
      --body "Part of ${ISSUE_ID}. Manual implementation required: ..."
@@ -68,7 +70,7 @@ If the issue requires changes to protected paths, produce a **PARTIAL PR** follo
 
 If you are genuinely blocked on a design or product decision you cannot reasonably resolve from repository context:
 
-1. If `${TRACKER_BACKEND}` is `github`, post an audit-trail comment on the issue (you cannot comment on Linear issues — the workflow owns all tracker writes):
+1. If `${TRACKER_BACKEND}` is `github`, post an audit-trail comment on the issue (you cannot comment on tracker-backed issues — the workflow owns all tracker writes):
    ```bash
    gh issue comment ${ISSUE_ID} --body "Question: <your question>"
    ```

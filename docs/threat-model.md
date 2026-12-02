@@ -21,6 +21,7 @@ It is written for security engineers, infrastructure reviewers, and platform mai
 | **LLM API / Gateway keys** | **High** | Medium | Medium | Unbounded inference spend or upstream data exfiltration |
 | **HITL credentials (`SLACK_BOT_TOKEN`, `SLACK_CHANNEL_ID`, `TELEGRAM_BOT_TOKEN`, `HITL_WEBHOOK_URL`)** | High | Medium | Low | Spoofed human approvals or alert suppression |
 | **`LINEAR_API_KEY` (Linear tracker backend)** | High | High | Medium | Workspace-scoped credential: issue content exfiltration, escalation-label/state tampering, and comment spoofing across **any team in the workspace** the key can reach (`rf-ci` enforces `[linear].team_key` client-side, but the key itself is not team-scoped) — **no code execution and no GitHub access** (never wired into `run-agent`) |
+| **`JIRA_EMAIL` + `JIRA_API_TOKEN` (Jira tracker backend)** | High | High | Medium | Site-scoped basic-auth credential pair: issue content exfiltration, escalation-label/state tampering, and comment spoofing across **any project in the Jira site** the account can reach (`rf-ci` enforces `[jira].project_key` client-side, but the token itself is not project-scoped) — **no code execution and no GitHub access** (never wired into `run-agent`) |
 | **Self-hosted Kubernetes node & internal services (ARC only)** | **Critical** | **Critical** | **Critical** | Lateral movement to cluster secrets, databases, or host kernel |
 
 ---
@@ -169,21 +170,23 @@ What the shipped implementation actually does (defense-in-depth, not isolation):
 
 ---
 
-## 8. Linear Tracker Integration (W1 Intake)
+## 8. Tracker Integration (W1 Intake)
 
-W1 (`issue-to-pr.yml`) accepts three intake triggers: GitHub `issues: [labeled]`, `repository_dispatch: [linear-issue-ready]` (a Linear webhook bridge), and `workflow_dispatch` (manual and scheduled-poller entry point). The `[tracker].backend` config selects which tracker the issue guards, comments, labels, and outcome mirroring address.
+W1 (`issue-to-pr.yml`) accepts three intake triggers: GitHub `issues: [labeled]`, `repository_dispatch: [linear-issue-ready, jira-issue-ready]` (a tracker webhook bridge), and `workflow_dispatch` (manual and scheduled-poller entry point). The `[tracker].backend` config selects which tracker the issue guards, comments, labels, and outcome mirroring address.
 
 ### Dispatch payload trust boundary
 
 `repository_dispatch` payloads (`github.event.client_payload.*`) are attacker-writable free-form JSON. The workflow treats them accordingly:
 
 1. **Only `issue_id` is consumed**, as an opaque string passed through a step `env:` — never interpolated into a `run:` block (no template injection surface).
-2. `rf-ci` re-validates the identifier strictly against the configured backend (canonical GitHub issue number, or team-key-scoped `TEAM-N` for Linear) and fails closed on anything else.
+2. `rf-ci` re-validates the identifier strictly against the configured backend (canonical GitHub issue number, team-key-scoped `TEAM-N` for Linear, or project-key-scoped `PROJ-123` for Jira) and fails closed on anything else.
 3. Everything else about the issue is **re-fetched live** from the configured tracker by `preflight-issue`, which enforces the same label/state/blocking-label guards as the GitHub path. A spoofed dispatch can therefore never inject content, labels, or state into the run — at most it wastes a run that fails its preflight.
 
-### `LINEAR_API_KEY` exposure posture
+### `LINEAR_API_KEY` / Jira credential exposure posture
 
 `LINEAR_API_KEY` is wired **only** to trusted steps that construct `rf-ci` tracker clients themselves: the identity/content resolution pre-step, `preflight-issue`, the W2–W5 `preflight-pr` guards (needed on a Linear backend to verify the linked issue's workflow-changes / needs-human state — the client is constructed lazily, so non-Linear-linked branches never touch Linear), and the trusted tracker-write steps (container guidance, safety-net escalation, branch-missing escalation, worker-failure escalation, cancellation breadcrumb, deferred-work posting, outcome mirroring). It is **never** passed to the `run-agent` composite action: the agent shell holds no tracker credentials on either backend, so a prompt-injected agent cannot read or mutate the tracker (on Linear it cannot even post the deferred-work marker directly).
+
+The Jira backend follows the identical isolation pattern: `JIRA_EMAIL` and `JIRA_API_TOKEN` (the Atlassian basic-auth pair — `UrllibJiraClient` authenticates with `email:token`) are wired **only** to the same trusted `rf-ci` steps (intake fetch, `preflight-issue`, `preflight-pr`, tracker writes, mirroring, watchdog scan) and **never** to `run-agent`. The credential pair is site-scoped: `rf-ci` enforces `[jira].project_key` client-side for issue scoping, but the token can read/write any project the account can reach — store and rotate it accordingly (same posture as `LINEAR_API_KEY` above).
 
 Mirrored outcome comments (`tracker-mirror-outcome`, REC-41) are gated by dedicated mirror markers counted over the tracker issue's existing comments **without author filtering** — distinct from the GitHub-side `<!-- ai-... -->` markers, which stay author-filtered to `github-actions[bot]`. The weaker tracker-side filter is a deliberate trade with bounded blast radius: any workspace member with comment access to the issue can post a marker and (a) permanently suppress future mirror **comments** (label and state mutations stay unconditional and idempotent, so an escalation can never be silenced) or (b) flip one orphan-sweep re-queue into a needs-human escalation (the more conservative outcome). Both effects are advisory and require interactive tracker write access; `count_marker`-based gating never gates a label or state mutation.
 
@@ -197,12 +200,13 @@ The `<!-- ai-deferred-workflows -->` marker authorizes `decide_pr_body`'s `Part 
 | --- | --- | --- |
 | GitHub | Worker App installation token (`orchestration-token` step) | `decide_pr_body` filters marker comments by `bots.worker_login`; posting via `GITHUB_TOKEN` (`github-actions[bot]`) would fail the author filter and flip the PR body to `Closes #N`, auto-closing issues with pending protected-path work |
 | Linear | `UrllibLinearClient` authenticated as the API-key identity | `decide_pr_body` filters by `[linear].worker_author_name`, which must name the API-key identity (see the Spoofing row in Section 5) |
+| Jira | `UrllibJiraClient` authenticated as the API-key identity | `decide_pr_body` filters by `[jira].worker_author_id`, which must name the API-key identity (the Atlassian `accountId` — a stable, immutable identifier; see the Spoofing row in Section 5) |
 
 The trusted step validates the sentinel's first line is exactly `<!-- ai-deferred-workflows -->` and refuses to post a malformed marker. Spoofing power is unchanged relative to the pre-Linear design: an agent could already post an issue comment under the worker identity via its GitHub App token; the sentinel just makes the Linear path (where the agent has no credentials at all) reach parity through a sanctioned channel.
 
 ### Scheduled poller checkout trust decision (REC-34)
 
-The scheduled poller (`linear-intake-poll.yml`, PR 3b) is **not** a PR workflow: the same-repo fork gate and the PR workflows' dedicated `_control_plane` checkout do not apply. Its checkout is trusted **by construction** — a scheduled run always executes against the default branch, the checkout step never overrides `ref:`, and it keeps `persist-credentials: false`. Pinning this property as a structural-test invariant (rather than adding a `_control_plane` copy) keeps the poller minimal without weakening the control-plane guarantee. A `ref:` override fails the invariant; the blind spot it does NOT cover is a workflow trigger that checks out a non-default ref *without* one (e.g. adding `push`, or a `workflow_dispatch` against a branch) — that change requires explicit trusted-ref treatment in the checkout.
+The scheduled poller (`tracker-intake-poll.yml`, PR 3b) is **not** a PR workflow: the same-repo fork gate and the PR workflows' dedicated `_control_plane` checkout do not apply. Its checkout is trusted **by construction** — a scheduled run always executes against the default branch, the checkout step never overrides `ref:`, and it keeps `persist-credentials: false`. Pinning this property as a structural-test invariant (rather than adding a `_control_plane` copy) keeps the poller minimal without weakening the control-plane guarantee. A `ref:` override fails the invariant; the blind spot it does NOT cover is a workflow trigger that checks out a non-default ref *without* one (e.g. adding `push`, or a `workflow_dispatch` against a branch) — that change requires explicit trusted-ref treatment in the checkout.
 
 ### Linear webhook bridge requirements (operational)
 
