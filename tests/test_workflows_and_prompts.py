@@ -272,6 +272,7 @@ def test_all_config_references_route_through_rf_ci_config_path() -> None:
 
     for wf_path in sorted(WORKFLOWS_DIR.glob("*.yml")):
         text = wf_path.read_text(encoding="utf-8")
+        parsed = _load_yaml_if_available(wf_path)
 
         # Delete every ${{ ... }} expression span; any leftover that names
         # the config file is a hardcoded reference the switch misses.
@@ -291,21 +292,32 @@ def test_all_config_references_route_through_rf_ci_config_path() -> None:
             f"{wf_path.name} must define the RF_CI_CONFIG_PATH switch"
         )
 
-        # A workflow consuming $RF_CI_CONFIG must define the job env from
+        # A job consuming $RF_CI_CONFIG must define the job-level env from
         # the switch expression (bare or format()-prefixed variant).
-        if "$RF_CI_CONFIG" in stripped:
-            env_def = re.search(r"^\s+RF_CI_CONFIG: \$\{\{.*\}\}$", text, re.MULTILINE)
-            assert env_def is not None, (
-                f"{wf_path.name} consumes $RF_CI_CONFIG without a job-level "
-                "RF_CI_CONFIG env defined from the switch expression"
+        # Structural check over the parsed jobs — NOT a regex over raw text
+        # (a first-match `re.MULTILINE` scan could hit a step-level `env:` or
+        # inspect only one job of a multi-job workflow): the env must sit at
+        # `jobs.<id>.env` in EVERY job whose body consumes `$RF_CI_CONFIG`.
+        for job_id, job in (parsed.get("jobs") or {}).items():
+            import yaml  # type: ignore[import-untyped]
+
+            job_text = yaml.safe_dump(job, sort_keys=False)
+            job_stripped = re.sub(r"\$\{\{.*?\}\}", "", job_text, flags=re.DOTALL)
+            if "$RF_CI_CONFIG" not in job_stripped:
+                continue
+            job_env = (job.get("env") or {}).get("RF_CI_CONFIG") or ""
+            assert "vars.RF_CI_CONFIG_PATH" in job_env, (
+                f"{wf_path.name} job {job_id!r} consumes $RF_CI_CONFIG without "
+                "a job-level RF_CI_CONFIG env defined from the switch expression"
             )
-            assert "vars.RF_CI_CONFIG_PATH" in env_def.group(0), env_def.group(0)
-            assert "'.agentic-ci.toml'" in env_def.group(0), env_def.group(0)
+            assert "'.agentic-ci.toml'" in job_env, (
+                f"{wf_path.name} job {job_id!r}: RF_CI_CONFIG env must fall back "
+                f"to the literal default, got {job_env!r}"
+            )
 
         # Every run-agent call site must pass the exact config-path
         # expression so the composite resolves it relative to
         # control-plane-dir (fail-closed if the file is missing).
-        parsed = _load_yaml_if_available(wf_path)
         for step in _iter_steps_from_parsed(parsed):
             if str(step.get("uses") or "").endswith("run-agent"):
                 with_cfg = step.get("with") or {}
