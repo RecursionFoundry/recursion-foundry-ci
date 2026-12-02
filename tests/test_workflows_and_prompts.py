@@ -422,9 +422,7 @@ def test_w1_multi_trigger_tracker_intake_invariants() -> None:
         assert secret not in str(worker_inputs), (
             f"run-agent's `with:` must never reference {secret}"
         )
-        assert secret not in str(worker_env), (
-            f"run-agent's `env:` must never reference {secret}"
-        )
+        assert secret not in str(worker_env), f"run-agent's `env:` must never reference {secret}"
     tracker_secrets = ("LINEAR_API_KEY", "JIRA_EMAIL", "JIRA_API_TOKEN")
     trusted_secret_steps = 0
     for step in _iter_steps_from_parsed(w1):
@@ -720,9 +718,7 @@ def test_outcome_mirroring_wiring_invariants() -> None:
         # and never in the run-agent composite's `with:`/`env:` either
         # (a Jira secret leaking from a step carrying no LINEAR_API_KEY
         # cannot slip past the independent per-secret loop).
-        run_agent_steps = [
-            s for s in steps if str(s.get("uses") or "").endswith("run-agent")
-        ]
+        run_agent_steps = [s for s in steps if str(s.get("uses") or "").endswith("run-agent")]
         for step in steps:
             env = step.get("env") or {}
             for secret in tracker_secrets:
@@ -830,7 +826,9 @@ def test_w1_claims_issue_before_worker() -> None:
     assert "JIRA_EMAIL" in (claim.get("env") or {})
     assert "JIRA_API_TOKEN" in (claim.get("env") or {})
     claim_env = claim.get("env") or {}
-    assert claim_env.get("STATE_IN_PROGRESS") == "${{ steps.cfg.outputs.tracker_state_in_progress }}"
+    assert (
+        claim_env.get("STATE_IN_PROGRESS") == "${{ steps.cfg.outputs.tracker_state_in_progress }}"
+    )
     assert "TRACKER_BACKEND" not in claim_env, (
         "The claim step must not branch on the backend in shell (REC-58)"
     )
