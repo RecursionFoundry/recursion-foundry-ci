@@ -230,7 +230,9 @@ class _FakeJiraSite:
                 else:
                     name = op["remove"]
                     self.removed_labels.append((issue_key, name))
-                    self.issues[issue_key]["labels"] = [l for l in labels if l != name]
+                    self.issues[issue_key]["labels"] = [
+                        existing for existing in labels if existing != name
+                    ]
                     labels = self.issues[issue_key]["labels"]
             return None
         if route == f"GET /rest/api/3/issue/{issue_key}/comment":
@@ -681,7 +683,7 @@ def test_e2e_jira_list_ready_jql_escapes_label_and_orders_oldest_first(
 ) -> None:
     """`tracker-list-ready`'s JQL is project-scoped, escapes the label literal
     (quotes/backslashes), and dispatches oldest-first deterministically."""
-    config = _jira_config(sample_config)
+    _jira_config(sample_config)
     # Insertion order deliberately reversed relative to `created` order; the
     # two-issue labels include a double quote so the JQL escape is load-bearing.
     site.seed_issue("PROJ-7", labels=("weird\"label",), created="2026-10-10T08:00:00.000+0000")
