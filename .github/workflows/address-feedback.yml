@@ -228,6 +228,7 @@ jobs:
           prompt-require-vars: PR_NUMBER,BRANCH,REPO,REVIEWER,REVIEW_ID,REVIEWER_LOGIN,WORKER_LOGIN
           control-plane-dir: _control_plane
           working-directory: _pr_worktree
+          config-path: ${{ vars.RF_CI_CONFIG_PATH || '.agentic-ci.toml' }}
           runtime: ${{ vars.AGENT_RUNTIME || 'opencode' }}
           model: ${{ vars.AGENT_MODEL || '' }}
           timeout-minutes: ${{ vars.WORKER_TIMEOUT_MINUTES || '120' }}

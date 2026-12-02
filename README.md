@@ -323,6 +323,7 @@ Create and install two dedicated GitHub Apps on your repository (exact permissio
 | `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_BASE_URL` | Vars/Secrets | — | LLM tracing (Langfuse) |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | Variable | — | OTel tracing export |
 | `AGENT_RUNTIME`, `AGENT_MODEL`, `REVIEWER_MODEL` | Variables | — | Runtime/model selection |
+| `RF_CI_CONFIG_PATH` | Variable | — | Config file selection for the agent workflows (W1–W5): path to an `.agentic-ci.toml`-schema config inside the trusted control plane (e.g. `.agentic-ci.qa.toml` for a Jira-backend QA tracker). Unset → `.agentic-ci.toml`. The file must exist in the **default-branch** checkout (fail-closed error otherwise), so merge the config file to `main` **before** setting the variable |
 | `RUNNER_LABEL`, `*_TIMEOUT_MINUTES`, `*_SETUP_COMMAND` | Variables | — | Runner and per-workflow tuning |
 | `TAILSCALE_OAUTH_CLIENT_ID`, `TAILSCALE_OAUTH_SECRET` | Secrets | — | Optional Tailscale join for GitHub-hosted runners: the agent runtime joins your tailnet via SHA-pinned [`tailscale/github-action`](https://github.com/tailscale/github-action) (pinned to commit `064b10558093f38325e838ddea35486bdc6b1d5c`, v4.4.0). When unset, all Tailscale steps are skipped entirely (join and teardown). |
 | `TAILSCALE_TAGS` | Variable | — | Comma-separated Tailscale tags for the ephemeral node (only used when both OAuth secrets above are set). |
