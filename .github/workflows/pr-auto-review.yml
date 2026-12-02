@@ -18,6 +18,13 @@ jobs:
   review:
     name: Automated PR review (W2)
     runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
+    env:
+      # REC-73: switchable config file for every trusted rf-ci step in this
+      # job. The repo variable RF_CI_CONFIG_PATH (admin-set only) names the
+      # config inside the trusted _control_plane checkout; unset -> the
+      # shipped default. Consumed via `--config "$RF_CI_CONFIG"` (rf-ci also
+      # honors $RF_CI_CONFIG natively when --config is omitted).
+      RF_CI_CONFIG: ${{ format('_control_plane/{0}', vars.RF_CI_CONFIG_PATH || '.agentic-ci.toml') }}
     # Worst case: wait-ci 35m + primary reviewer 65m + Tier-1 retry 65m + decision
     # steps; the job timeout must exceed the sum or the job dies mid-recovery and
     # strands the PR with ai-review-pending applied and no verdict.
@@ -67,7 +74,7 @@ jobs:
         id: cfg
         run: |
           set -euo pipefail
-          rf-ci --config _control_plane/.agentic-ci.toml --github-output "$GITHUB_OUTPUT" validate-config >/dev/null
+          rf-ci --config "$RF_CI_CONFIG" --github-output "$GITHUB_OUTPUT" validate-config >/dev/null
 
       - name: Live-API PR preflight guard (fork & terminal-label gate)
         id: preflight
@@ -83,7 +90,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
-          rf-ci --config _control_plane/.agentic-ci.toml --github-output "$GITHUB_OUTPUT" \
+          rf-ci --config "$RF_CI_CONFIG" --github-output "$GITHUB_OUTPUT" \
             preflight-pr --repo "$GH_REPO" --pr "$PR_NUMBER" --require-ai-pr
 
       - name: Consume trigger label
@@ -121,10 +128,10 @@ jobs:
           gh pr comment "$PR_NUMBER" \
             --body "W2 blocked (${REASON}): this PR or its linked issue requires protected-path / workflow changes and must be reviewed manually. Marked \`needs-human\`."
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_needs_human }}"
-          rf-ci --config _control_plane/.agentic-ci.toml tracker-mirror-outcome \
+          rf-ci --config "$RF_CI_CONFIG" tracker-mirror-outcome \
             --issue "$LINKED_ISSUE_ID" --outcome needs-human \
             --pr "$PR_NUMBER" --pr-url "$PR_URL" --reason "W2 blocked (${REASON})" >/dev/null || true
-          rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
+          rf-ci --config "$RF_CI_CONFIG" hitl-notify \
             "W2 blocked on PR #${PR_NUMBER} (${REASON}). Human review required." \
             --repo "$GH_REPO" --issue "$PR_NUMBER" || true
           exit 1
@@ -138,7 +145,7 @@ jobs:
           HEAD_SHA: ${{ steps.preflight.outputs.head_sha }}
         run: |
           set -euo pipefail
-          rf-ci --config _control_plane/.agentic-ci.toml --github-output "$GITHUB_OUTPUT" \
+          rf-ci --config "$RF_CI_CONFIG" --github-output "$GITHUB_OUTPUT" \
             evaluate-checks --repo "$GH_REPO" --ref "$HEAD_SHA" --wait
 
       - name: Handle non-green CI wait failure
@@ -270,7 +277,7 @@ jobs:
           if [ "$PRIMARY_OUTCOME" = "success" ]; then
             EXIT_CODE=0
           fi
-          rf-ci --config _control_plane/.agentic-ci.toml --github-output "$GITHUB_OUTPUT" \
+          rf-ci --config "$RF_CI_CONFIG" --github-output "$GITHUB_OUTPUT" \
             decide-no-verdict \
             --repo "$GH_REPO" \
             --pr "$PR_NUMBER" \
@@ -407,7 +414,7 @@ jobs:
             EXIT_CODE=0
           fi
 
-          CMD=(rf-ci --config _control_plane/.agentic-ci.toml decide-no-verdict
+          CMD=(rf-ci --config "$RF_CI_CONFIG" decide-no-verdict
             --repo "$GH_REPO"
             --pr "$PR_NUMBER"
             --head-sha "$HEAD_SHA"
@@ -439,11 +446,11 @@ jobs:
           Automated review produced no verdict for \`${HEAD_SHA}\` after ${MAX_RETRIES} retries. Please take over review manually.
 
           Run: ${RUN_URL}"
-                rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
+                rf-ci --config "$RF_CI_CONFIG" hitl-notify \
                   "PR #${PR_NUMBER}: automated review produced no verdict after ${MAX_RETRIES} retries. Human takeover required." \
                   --repo "$GH_REPO" --issue "$PR_NUMBER" || true
               fi
-              rf-ci --config _control_plane/.agentic-ci.toml tracker-mirror-outcome \
+              rf-ci --config "$RF_CI_CONFIG" tracker-mirror-outcome \
                 --issue "$LINKED_ISSUE_ID" --outcome needs-human \
                 --pr "$PR_NUMBER" --pr-url "$PR_URL" \
                 --reason "Automated review produced no verdict after ${MAX_RETRIES} retries" >/dev/null || true

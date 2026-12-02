@@ -18,6 +18,13 @@ jobs:
   address-feedback:
     name: Address review feedback (W3)
     runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
+    env:
+      # REC-73: switchable config file for every trusted rf-ci step in this
+      # job. The repo variable RF_CI_CONFIG_PATH (admin-set only) names the
+      # config inside the trusted _control_plane checkout; unset -> the
+      # shipped default. Consumed via `--config "$RF_CI_CONFIG"` (rf-ci also
+      # honors $RF_CI_CONFIG natively when --config is omitted).
+      RF_CI_CONFIG: ${{ format('_control_plane/{0}', vars.RF_CI_CONFIG_PATH || '.agentic-ci.toml') }}
     timeout-minutes: 180
     # Same-repo fork-PR gate: never execute secret-bearing worker runs on fork PRs.
     if: >-
@@ -66,7 +73,7 @@ jobs:
         id: cfg
         run: |
           set -euo pipefail
-          rf-ci --config _control_plane/.agentic-ci.toml --github-output "$GITHUB_OUTPUT" validate-config >/dev/null
+          rf-ci --config "$RF_CI_CONFIG" --github-output "$GITHUB_OUTPUT" validate-config >/dev/null
 
       # Identity gate: W3 runs a write-credentialed worker, so CHANGES_REQUESTED
       # reviews from arbitrary external users must never trigger it. Allowed
@@ -80,7 +87,7 @@ jobs:
           ASSOCIATION: ${{ github.event.review.author_association }}
         run: |
           set -euo pipefail
-          CONFIGURED="$(rf-ci --config _control_plane/.agentic-ci.toml validate-config | python3 -c 'import json,sys; print(json.load(sys.stdin)["config"]["bots"]["reviewer_login"])')"
+          CONFIGURED="$(rf-ci --config "$RF_CI_CONFIG" validate-config | python3 -c 'import json,sys; print(json.load(sys.stdin)["config"]["bots"]["reviewer_login"])')"
           ALLOWED=false
           if [ "$REVIEWER" = "$CONFIGURED" ]; then
             ALLOWED=true
@@ -106,7 +113,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
-          rf-ci --config _control_plane/.agentic-ci.toml --github-output "$GITHUB_OUTPUT" \
+          rf-ci --config "$RF_CI_CONFIG" --github-output "$GITHUB_OUTPUT" \
             preflight-pr --repo "$GH_REPO" --pr "$PR_NUMBER" --require-ai-pr
 
       - name: Clear pending review state
@@ -147,10 +154,10 @@ jobs:
           gh pr comment "$PR_NUMBER" \
             --body "W3 blocked (${REASON}): this PR or its linked issue requires protected-path / workflow changes and must be completed manually. Marked \`needs-human\`."
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_needs_human }}"
-          rf-ci --config _control_plane/.agentic-ci.toml tracker-mirror-outcome \
+          rf-ci --config "$RF_CI_CONFIG" tracker-mirror-outcome \
             --issue "$LINKED_ISSUE_ID" --outcome needs-human \
             --pr "$PR_NUMBER" --pr-url "$PR_URL" --reason "W3 blocked (${REASON})" >/dev/null || true
-          rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
+          rf-ci --config "$RF_CI_CONFIG" hitl-notify \
             "W3 blocked on PR #${PR_NUMBER} (${REASON}). Human implementation required." \
             --repo "$GH_REPO" --issue "$PR_NUMBER" || true
           exit 1
@@ -165,7 +172,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
-          rf-ci --config _control_plane/.agentic-ci.toml --github-output "$GITHUB_OUTPUT" \
+          rf-ci --config "$RF_CI_CONFIG" --github-output "$GITHUB_OUTPUT" \
             review-state --repo "$GH_REPO" --pr "$PR_NUMBER"
 
       - name: Escalate if bot review round limit reached
@@ -194,11 +201,11 @@ jobs:
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_needs_human }}"
           gh pr comment "$PR_NUMBER" \
             --body "The automated review loop reached its round limit (${ROUNDS} bot changes-requested rounds). Human review required."
-          rf-ci --config _control_plane/.agentic-ci.toml tracker-mirror-outcome \
+          rf-ci --config "$RF_CI_CONFIG" tracker-mirror-outcome \
             --issue "$LINKED_ISSUE_ID" --outcome needs-human \
             --pr "$PR_NUMBER" --pr-url "$PR_URL" \
             --reason "The automated review loop reached its round limit (${ROUNDS} bot changes-requested rounds)" >/dev/null || true
-          rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
+          rf-ci --config "$RF_CI_CONFIG" hitl-notify \
             "PR #${PR_NUMBER} escalated after ${ROUNDS} bot review rounds. Human review required." \
             --repo "$GH_REPO" --issue "$PR_NUMBER" || true
 
@@ -336,7 +343,7 @@ jobs:
         run: |
           set -euo pipefail
           set +e
-          SCAN_OUT="$(rf-ci --config _control_plane/.agentic-ci.toml scan-protected-paths \
+          SCAN_OUT="$(rf-ci --config "$RF_CI_CONFIG" scan-protected-paths \
             --repo "$GH_REPO" --pr "$PR_NUMBER")"
           SCAN_EXIT=$?
           set -e
@@ -352,11 +359,11 @@ jobs:
           EOF
             gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_needs_human }}"
             gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_pending }}" --method DELETE 2>/dev/null || true
-            rf-ci --config _control_plane/.agentic-ci.toml tracker-mirror-outcome \
+            rf-ci --config "$RF_CI_CONFIG" tracker-mirror-outcome \
               --issue "$LINKED_ISSUE_ID" --outcome needs-human \
               --pr "$PR_NUMBER" --pr-url "$PR_URL" \
               --reason "Protected-path changes detected during W3" >/dev/null || true
-            rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
+            rf-ci --config "$RF_CI_CONFIG" hitl-notify \
               "W3 blocked on PR #${PR_NUMBER}: protected-path diff detected. Human attention required." \
               --repo "$GH_REPO" --issue "$PR_NUMBER" || true
             exit 1
@@ -381,7 +388,7 @@ jobs:
           REVIEWER: ${{ github.event.review.user.login }}
         run: |
           set -euo pipefail
-          rf-ci --config _control_plane/.agentic-ci.toml --github-output "$GITHUB_OUTPUT" \
+          rf-ci --config "$RF_CI_CONFIG" --github-output "$GITHUB_OUTPUT" \
             decide-noop-round \
             --repo "$GH_REPO" \
             --pr "$PR_NUMBER" \
@@ -443,11 +450,11 @@ jobs:
 
           Run: ${RUN_URL}"
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_needs_human }}"
-          rf-ci --config _control_plane/.agentic-ci.toml tracker-mirror-outcome \
+          rf-ci --config "$RF_CI_CONFIG" tracker-mirror-outcome \
             --issue "$LINKED_ISSUE_ID" --outcome needs-human \
             --pr "$PR_NUMBER" --pr-url "$PR_URL" \
             --reason "Bot review round stalled: required checks are not green at head" >/dev/null || true
-          rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
+          rf-ci --config "$RF_CI_CONFIG" hitl-notify \
             "PR #${PR_NUMBER}: no-op bot review round stalled because required checks are not green. Human attention required." \
             --repo "$GH_REPO" --issue "$PR_NUMBER" || true
 
@@ -480,10 +487,10 @@ jobs:
           gh pr comment "$PR_NUMBER" \
             --body "W3 worker failed while addressing feedback on branch \`${BRANCH}\` (run: ${RUN_URL}). Marked \`needs-human\`."
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_needs_human }}"
-          rf-ci --config _control_plane/.agentic-ci.toml tracker-mirror-outcome \
+          rf-ci --config "$RF_CI_CONFIG" tracker-mirror-outcome \
             --issue "$LINKED_ISSUE_ID" --outcome needs-human \
             --pr "$PR_NUMBER" --pr-url "$PR_URL" \
             --reason "W3 worker failed while addressing feedback" >/dev/null || true
-          rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
+          rf-ci --config "$RF_CI_CONFIG" hitl-notify \
             "W3 worker failed on PR #${PR_NUMBER}. Human triage required." \
             --repo "$GH_REPO" --issue "$PR_NUMBER" || true

@@ -14,6 +14,13 @@ jobs:
   handle-approval:
     name: Validate bot approval (W4)
     runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
+    env:
+      # REC-73: switchable config file for every trusted rf-ci step in this
+      # job. The repo variable RF_CI_CONFIG_PATH (admin-set only) names the
+      # config inside the trusted _control_plane checkout; unset -> the
+      # shipped default. Consumed via `--config "$RF_CI_CONFIG"` (rf-ci also
+      # honors $RF_CI_CONFIG natively when --config is omitted).
+      RF_CI_CONFIG: ${{ format('_control_plane/{0}', vars.RF_CI_CONFIG_PATH || '.agentic-ci.toml') }}
     timeout-minutes: 15
     # Same-repo fork-PR gate: never mint app tokens or label fork PRs.
     if: >-
@@ -52,8 +59,8 @@ jobs:
           REVIEWER: ${{ github.event.review.user.login }}
         run: |
           set -euo pipefail
-          rf-ci --config _control_plane/.agentic-ci.toml --github-output "$GITHUB_OUTPUT" validate-config >/dev/null
-          CONFIGURED="$(rf-ci --config _control_plane/.agentic-ci.toml validate-config | python3 -c 'import json,sys; print(json.load(sys.stdin)["config"]["bots"]["reviewer_login"])')"
+          rf-ci --config "$RF_CI_CONFIG" --github-output "$GITHUB_OUTPUT" validate-config >/dev/null
+          CONFIGURED="$(rf-ci --config "$RF_CI_CONFIG" validate-config | python3 -c 'import json,sys; print(json.load(sys.stdin)["config"]["bots"]["reviewer_login"])')"
           if [ "$REVIEWER" = "$CONFIGURED" ]; then
             echo "is_bot_reviewer=true" >> "$GITHUB_OUTPUT"
           else
@@ -76,7 +83,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
-          rf-ci --config _control_plane/.agentic-ci.toml --github-output "$GITHUB_OUTPUT" \
+          rf-ci --config "$RF_CI_CONFIG" --github-output "$GITHUB_OUTPUT" \
             preflight-pr --repo "$GH_REPO" --pr "$PR_NUMBER" --require-ai-pr
 
       - name: Mint scoped reviewer token for approval verification and dismissal
@@ -128,7 +135,7 @@ jobs:
           REVIEW_COMMIT_ID: ${{ github.event.review.commit_id }}
         run: |
           set -euo pipefail
-          rf-ci --config _control_plane/.agentic-ci.toml --github-output "$GITHUB_OUTPUT" \
+          rf-ci --config "$RF_CI_CONFIG" --github-output "$GITHUB_OUTPUT" \
             review-state --repo "$GH_REPO" --pr "$PR_NUMBER" --review-commit-id "$REVIEW_COMMIT_ID"
 
       - name: Revalidate required CI checks at live head
@@ -140,7 +147,7 @@ jobs:
         run: |
           set -euo pipefail
           set +e
-          rf-ci --config _control_plane/.agentic-ci.toml --github-output "$GITHUB_OUTPUT" \
+          rf-ci --config "$RF_CI_CONFIG" --github-output "$GITHUB_OUTPUT" \
             evaluate-checks --repo "$GH_REPO" --ref "$HEAD_SHA"
           EVAL_EXIT=$?
           set -e
@@ -228,7 +235,7 @@ jobs:
             exit 1
           fi
           set +e
-          rf-ci --config _control_plane/.agentic-ci.toml --github-output "$GITHUB_OUTPUT" \
+          rf-ci --config "$RF_CI_CONFIG" --github-output "$GITHUB_OUTPUT" \
             evaluate-checks --repo "$GH_REPO" --ref "$LIVE_HEAD"
           RECHECK_EXIT=$?
           set -e
@@ -240,7 +247,7 @@ jobs:
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_pending }}" --method DELETE 2>/dev/null || true
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_approved }}"
           gh pr comment "$PR_NUMBER" --body "Automated reviewer approved and required checks are green. Ready for human review and merge."
-          rf-ci --config _control_plane/.agentic-ci.toml tracker-mirror-outcome \
+          rf-ci --config "$RF_CI_CONFIG" tracker-mirror-outcome \
             --issue "$LINKED_ISSUE_ID" --outcome approved \
             --pr "$PR_NUMBER" --pr-url "$PR_URL" \
             --reason "Automated reviewer approved and required checks are green" >/dev/null || true

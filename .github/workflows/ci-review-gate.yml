@@ -20,6 +20,13 @@ jobs:
   gate:
     name: CI gate and test-fix loop (W5)
     runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
+    env:
+      # REC-73: switchable config file for every trusted rf-ci step in this
+      # job. The repo variable RF_CI_CONFIG_PATH (admin-set only) names the
+      # config inside the trusted _control_plane checkout; unset -> the
+      # shipped default. Consumed via `--config "$RF_CI_CONFIG"` (rf-ci also
+      # honors $RF_CI_CONFIG natively when --config is omitted).
+      RF_CI_CONFIG: ${{ format('_control_plane/{0}', vars.RF_CI_CONFIG_PATH || '.agentic-ci.toml') }}
     timeout-minutes: 180
     # Same-repo fork-PR gate: never trigger secret-bearing orchestration on fork PRs.
     if: >-
@@ -62,7 +69,7 @@ jobs:
         id: cfg
         run: |
           set -euo pipefail
-          rf-ci --config _control_plane/.agentic-ci.toml --github-output "$GITHUB_OUTPUT" validate-config >/dev/null
+          rf-ci --config "$RF_CI_CONFIG" --github-output "$GITHUB_OUTPUT" validate-config >/dev/null
 
       - name: Resolve PR context from workflow_run payload
         id: pr
@@ -101,7 +108,7 @@ jobs:
           PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
         run: |
           set -euo pipefail
-          rf-ci --config _control_plane/.agentic-ci.toml --github-output "$GITHUB_OUTPUT" \
+          rf-ci --config "$RF_CI_CONFIG" --github-output "$GITHUB_OUTPUT" \
             preflight-pr --repo "$GH_REPO" --pr "$PR_NUMBER" --require-ai-pr
 
       - name: Escalate when preflight detected workflow-changes
@@ -134,10 +141,10 @@ jobs:
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_needs_human }}"
           gh pr comment "$PR_NUMBER" \
             --body "W5 blocked (${REASON}): this PR or its linked issue requires protected-path / workflow changes and must be completed manually. Marked \`needs-human\`."
-          rf-ci --config _control_plane/.agentic-ci.toml tracker-mirror-outcome \
+          rf-ci --config "$RF_CI_CONFIG" tracker-mirror-outcome \
             --issue "$LINKED_ISSUE_ID" --outcome needs-human \
             --pr "$PR_NUMBER" --pr-url "$PR_URL" --reason "W5 blocked (${REASON})" >/dev/null || true
-          rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
+          rf-ci --config "$RF_CI_CONFIG" hitl-notify \
             "W5 blocked on PR #${PR_NUMBER} (${REASON}). Human implementation required." \
             --repo "$GH_REPO" --issue "$PR_NUMBER" || true
           exit 1
@@ -158,7 +165,7 @@ jobs:
           PREFLIGHT_LABELS: ${{ steps.preflight.outputs.labels }}
         run: |
           set -euo pipefail
-          rf-ci --config _control_plane/.agentic-ci.toml --github-output "$GITHUB_OUTPUT" \
+          rf-ci --config "$RF_CI_CONFIG" --github-output "$GITHUB_OUTPUT" \
             decide-ci-gate \
             --repo "$GH_REPO" \
             --pr "$PR_NUMBER" \
@@ -200,7 +207,7 @@ jobs:
         run: |
           set -euo pipefail
           set +e
-          rf-ci --config _control_plane/.agentic-ci.toml --github-output "$GITHUB_OUTPUT" \
+          rf-ci --config "$RF_CI_CONFIG" --github-output "$GITHUB_OUTPUT" \
             evaluate-checks --repo "$GH_REPO" --ref "$HEAD_SHA"
           EVAL_EXIT=$?
           set -e
@@ -235,7 +242,7 @@ jobs:
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_requested }}" --method DELETE 2>/dev/null || true
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_pending }}" --method DELETE 2>/dev/null || true
 
-          rf-ci --config _control_plane/.agentic-ci.toml --github-output "$GITHUB_OUTPUT" \
+          rf-ci --config "$RF_CI_CONFIG" --github-output "$GITHUB_OUTPUT" \
             decide-ci-budget --repo "$GH_REPO" --pr "$PR_NUMBER" >/dev/null
 
       - name: Escalate when CI remediation budget is exhausted
@@ -277,11 +284,11 @@ jobs:
 
           Current check state:
           ${CI_DETAILS}"
-            rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
+            rf-ci --config "$RF_CI_CONFIG" hitl-notify \
               "PR #${PR_NUMBER}: automated CI remediation exhausted (${MAX_RETRIES} attempts). Human takeover required." \
               --repo "$GH_REPO" --issue "$PR_NUMBER" || true
           fi
-          rf-ci --config _control_plane/.agentic-ci.toml tracker-mirror-outcome \
+          rf-ci --config "$RF_CI_CONFIG" tracker-mirror-outcome \
             --issue "$LINKED_ISSUE_ID" --outcome needs-human \
             --pr "$PR_NUMBER" --pr-url "$PR_URL" \
             --reason "Automated CI remediation exhausted (${MAX_RETRIES} attempts); required checks still not green" >/dev/null || true
@@ -442,7 +449,7 @@ jobs:
         run: |
           set -euo pipefail
           set +e
-          SCAN_OUT="$(rf-ci --config _control_plane/.agentic-ci.toml scan-protected-paths \
+          SCAN_OUT="$(rf-ci --config "$RF_CI_CONFIG" scan-protected-paths \
             --repo "$GH_REPO" --pr "$PR_NUMBER")"
           SCAN_EXIT=$?
           set -e
@@ -457,11 +464,11 @@ jobs:
           Marked \`needs-human\`.
           EOF
             gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_needs_human }}"
-            rf-ci --config _control_plane/.agentic-ci.toml tracker-mirror-outcome \
+            rf-ci --config "$RF_CI_CONFIG" tracker-mirror-outcome \
               --issue "$LINKED_ISSUE_ID" --outcome needs-human \
               --pr "$PR_NUMBER" --pr-url "$PR_URL" \
               --reason "Protected-path changes detected during CI remediation" >/dev/null || true
-            rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
+            rf-ci --config "$RF_CI_CONFIG" hitl-notify \
               "W5 blocked on PR #${PR_NUMBER}: protected-path diff detected during CI remediation." \
               --repo "$GH_REPO" --issue "$PR_NUMBER" || true
             exit 1
@@ -496,7 +503,7 @@ jobs:
           PR_URL: ${{ github.server_url }}/${{ github.repository }}/pull/${{ steps.pr.outputs.pr_number }}
         run: |
           set -euo pipefail
-          DECISION_JSON="$(rf-ci --config _control_plane/.agentic-ci.toml decide-ci-post-run \
+          DECISION_JSON="$(rf-ci --config "$RF_CI_CONFIG" decide-ci-post-run \
             --repo "$GH_REPO" \
             --pr "$PR_NUMBER" \
             --before-sha "$BEFORE_SHA" \
@@ -517,10 +524,10 @@ jobs:
 
           Latest CI run: ${RUN_URL}"
           fi
-          rf-ci --config _control_plane/.agentic-ci.toml tracker-mirror-outcome \
+          rf-ci --config "$RF_CI_CONFIG" tracker-mirror-outcome \
             --issue "$LINKED_ISSUE_ID" --outcome needs-human \
             --pr "$PR_NUMBER" --pr-url "$PR_URL" \
             --reason "Automated CI remediation did not produce a pushed fix" >/dev/null || true
-          rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
+          rf-ci --config "$RF_CI_CONFIG" hitl-notify \
             "PR #${PR_NUMBER} needs human attention: automated CI remediation did not produce a pushed fix." \
             --repo "$GH_REPO" --issue "$PR_NUMBER" || true

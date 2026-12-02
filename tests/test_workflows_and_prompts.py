@@ -244,6 +244,89 @@ def test_composite_guard_detects_multiline_expression_evasion() -> None:
     assert COMPOSITE_VARS_SECRETS_RE.search(_join_expressions(evasive)) is not None
 
 
+RF_CI_CONFIG_PATH_EXPR = "${{ vars.RF_CI_CONFIG_PATH || '.agentic-ci.toml' }}"
+
+
+def test_all_config_references_route_through_rf_ci_config_path() -> None:
+    """REC-73: the RF_CI_CONFIG_PATH repo-variable switch must be COMPLETE.
+
+    Every config-file reference in `.github/workflows/*.yml` must route
+    through the switch — the exact `${{ vars.RF_CI_CONFIG_PATH || ... }}`
+    expression (run-agent's `config-path` input, and the job-level
+    `RF_CI_CONFIG:` env the trusted rf-ci orchestration steps consume) — so
+    the QA plan can point the whole pipeline at an alternate config and the
+    run can never be a mixed pipeline. Any hardcoded
+    `_control_plane/.agentic-ci.toml` / bare `.agentic-ci.toml` reference
+    fails this test.
+
+    The composite action itself must stay context-free: GitHub's expression
+    grammar offers an action input `default` only the
+    github/strategy/matrix/job/runner contexts, so a `vars.*` default there
+    is rejected at parse time — the caller-side expression is the only
+    supported mechanism, and the action's literal default remains the
+    fallback.
+    """
+    # ci.yml is the deliberate exemption: the repo's own CI must always
+    # validate the shipped default config, regardless of the QA switch.
+    switch_exempt = {"ci.yml"}
+
+    for wf_path in sorted(WORKFLOWS_DIR.glob("*.yml")):
+        text = wf_path.read_text(encoding="utf-8")
+
+        # Delete every ${{ ... }} expression span; any leftover that names
+        # the config file is a hardcoded reference the switch misses.
+        stripped = re.sub(r"\$\{\{.*?\}\}", "", text, flags=re.DOTALL)
+
+        if wf_path.name in switch_exempt:
+            assert ".agentic-ci.toml" in stripped, (
+                f"{wf_path.name}: stale exemption — it no longer pins the "
+                "default config; remove it from switch_exempt"
+            )
+            continue
+
+        assert ".agentic-ci.toml" not in stripped, (
+            f"{wf_path.name}: hardcoded config reference outside the "
+            "RF_CI_CONFIG_PATH switch"
+        )
+        assert "vars.RF_CI_CONFIG_PATH" in text, (
+            f"{wf_path.name} must define the RF_CI_CONFIG_PATH switch"
+        )
+
+        # A workflow consuming $RF_CI_CONFIG must define the job env from
+        # the switch expression (bare or format()-prefixed variant).
+        if "$RF_CI_CONFIG" in stripped:
+            env_def = re.search(r"^\s+RF_CI_CONFIG: \$\{\{.*\}\}$", text, re.MULTILINE)
+            assert env_def is not None, (
+                f"{wf_path.name} consumes $RF_CI_CONFIG without a job-level "
+                "RF_CI_CONFIG env defined from the switch expression"
+            )
+            assert "vars.RF_CI_CONFIG_PATH" in env_def.group(0), env_def.group(0)
+            assert "'.agentic-ci.toml'" in env_def.group(0), env_def.group(0)
+
+        # Every run-agent call site must pass the exact config-path
+        # expression so the composite resolves it relative to
+        # control-plane-dir (fail-closed if the file is missing).
+        parsed = _load_yaml_if_available(wf_path)
+        for step in _iter_steps_from_parsed(parsed):
+            if str(step.get("uses") or "").endswith("run-agent"):
+                with_cfg = step.get("with") or {}
+                assert with_cfg.get("config-path") == RF_CI_CONFIG_PATH_EXPR, (
+                    f"{wf_path.name} step {step.get('name')!r} must pass "
+                    f"config-path: {RF_CI_CONFIG_PATH_EXPR}"
+                )
+
+    action_path = ACTIONS_DIR / "run-agent" / "action.yml"
+    action_text = action_path.read_text(encoding="utf-8")
+    assert COMPOSITE_VARS_SECRETS_RE.search(_join_expressions(action_text)) is None, (
+        "run-agent action.yml must stay free of vars/secrets contexts "
+        "(an input default cannot reference them)"
+    )
+    action_parsed = _load_yaml_if_available(action_path)
+    assert action_parsed["inputs"]["config-path"]["default"] == ".agentic-ci.toml", (
+        "run-agent config-path default must remain the literal fallback"
+    )
+
+
 def test_pr_workflows_enforce_same_repo_fork_gate_and_trusted_control_plane() -> None:
     # Every workflow that invokes the run-agent composite action must reference it
     # from the trusted control-plane checkout — including W1 (whose root was split

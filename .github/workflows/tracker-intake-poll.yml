@@ -49,6 +49,12 @@ jobs:
   poll-and-dispatch:
     name: Poll ready issues and dispatch W1
     runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
+    env:
+      # REC-73: switchable config file for every trusted rf-ci step in this
+      # job (repo variable RF_CI_CONFIG_PATH, admin-set only); unset -> the
+      # shipped default at the repo root. rf-ci also honors $RF_CI_CONFIG
+      # natively when --config is omitted.
+      RF_CI_CONFIG: ${{ vars.RF_CI_CONFIG_PATH || '.agentic-ci.toml' }}
     timeout-minutes: 15
     permissions:
       contents: read
@@ -77,7 +83,7 @@ jobs:
           REPO_FULL: ${{ github.repository }}
         run: |
           set -euo pipefail
-          rf-ci --config .agentic-ci.toml --github-output "$GITHUB_OUTPUT" validate-config >/dev/null
+          rf-ci --config "$RF_CI_CONFIG" --github-output "$GITHUB_OUTPUT" validate-config >/dev/null
           echo "repo_name=${REPO_FULL#*/}" >> "$GITHUB_OUTPUT"
 
       # Explicit no-op gate: an intentionally-unconfigured poller is a
@@ -125,7 +131,7 @@ jobs:
           JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
         run: |
           set -euo pipefail
-          rf-ci --config .agentic-ci.toml --github-output "$GITHUB_OUTPUT" \
+          rf-ci --config "$RF_CI_CONFIG" --github-output "$GITHUB_OUTPUT" \
             tracker-list-ready --repo "$GH_REPO" >/dev/null
 
       # Eligibility + idempotency re-check BEFORE dispatching: `tracker-list-ready`
