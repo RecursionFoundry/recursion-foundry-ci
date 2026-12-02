@@ -40,7 +40,7 @@ Protected-path work (`.github/`, `.opencode/`, `.gitleaks.toml`,
 it, and W3/W5 re-scan live PR files for protected-path diffs as a safety net —
 so those changes ship through human-reviewed PRs without `ai-pr`.
 
-### Linear issue-tracker intake (multi-trigger)
+### Linear/Jira issue-tracker intake (multi-trigger)
 
 When `[tracker].backend` is `"linear"` or `"jira"`, W1 accepts three intake
 triggers and every tracker-facing mutation (issue content fetch, labels,

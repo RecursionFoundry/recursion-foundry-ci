@@ -439,14 +439,28 @@ def test_w1_multi_trigger_tracker_intake_invariants() -> None:
         assert uses == "", f"Step {step.get('name')!r} must be a `run:` step"
         trusted_secret_steps += 1
     assert trusted_secret_steps >= 3, "Expected tracker credentials on trusted rf-ci steps"
-    # Positive assertions: the Jira credential pair is wired on the trusted
-    # tracker steps (absorbed REC-64 direction).
-    trusted_jira_steps = 0
+    # Positive assertions: every trusted tracker step carries the FULL
+    # credential set — LINEAR_API_KEY and the JIRA_EMAIL/JIRA_API_TOKEN pair
+    # together, expanded exactly from `secrets.*` (absorbed REC-64 direction;
+    # exact parity rather than a loose count, so dropping one half of the
+    # Jira pair or omitting the pair from any trusted step fails this test).
+    full_credential_steps = 0
     for step in _iter_steps_from_parsed(w1):
         env = step.get("env") or {}
-        if "JIRA_EMAIL" in env or "JIRA_API_TOKEN" in env:
-            trusted_jira_steps += 1
-    assert trusted_jira_steps >= 3, "Expected JIRA_EMAIL/JIRA_API_TOKEN on trusted tracker steps"
+        has_linear = "LINEAR_API_KEY" in env
+        has_jira_pair = "JIRA_EMAIL" in env and "JIRA_API_TOKEN" in env
+        if not has_linear and not has_jira_pair:
+            continue
+        assert has_linear and has_jira_pair, (
+            f"Step {step.get('name')!r} must wire LINEAR_API_KEY and the JIRA_EMAIL/JIRA_API_TOKEN pair together"
+        )
+        assert env["LINEAR_API_KEY"] == "${{ secrets.LINEAR_API_KEY }}"
+        assert env["JIRA_EMAIL"] == "${{ secrets.JIRA_EMAIL }}"
+        assert env["JIRA_API_TOKEN"] == "${{ secrets.JIRA_API_TOKEN }}"
+        full_credential_steps += 1
+    assert full_credential_steps >= 3, (
+        "Expected >=3 trusted W1 steps wiring the full tracker credential set"
+    )
 
     # 5b. Every step invoking rf-ci commands that hit the tracker/API must set
     #     a GitHub token: the adapters read GH_TOKEN/GITHUB_TOKEN from the
@@ -532,6 +546,22 @@ def test_poller_scheduled_intake_invariants() -> None:
     assert gate_env.get("LINEAR_API_KEY") == "${{ secrets.LINEAR_API_KEY }}"
     assert gate_env.get("JIRA_EMAIL") == "${{ secrets.JIRA_EMAIL }}"
     assert gate_env.get("JIRA_API_TOKEN") == "${{ secrets.JIRA_API_TOKEN }}"
+    # The tracker-reading `ready` step carries the backend credential set for
+    # every supported backend: dropping a Jira secret there would silently
+    # fail-closed `tracker-list-ready` on the jira backend, starving the
+    # poller with green no-op ticks (positive assertion, not just
+    # leak-scanning).
+    ready = next(s for s in _iter_steps_from_parsed(poll) if s.get("id") == "ready")
+    ready_env = ready.get("env") or {}
+    assert ready_env.get("LINEAR_API_KEY") == "${{ secrets.LINEAR_API_KEY }}"
+    assert ready_env.get("JIRA_EMAIL") == "${{ secrets.JIRA_EMAIL }}"
+    assert ready_env.get("JIRA_API_TOKEN") == "${{ secrets.JIRA_API_TOKEN }}"
+    # And no poller step may reference `secrets.*` inside an `if:` expression
+    # (the secrets context is unavailable/masked there — REC-58 contract).
+    for step in _iter_steps_from_parsed(poll):
+        assert "secrets." not in str(step.get("if") or ""), (
+            f"Step {step.get('name')!r} references secrets.* in an if: expression"
+        )
     # Downstream steps are gated on the no-op decision, not on a hard exit.
     for step in _iter_steps_from_parsed(poll):
         if step.get("id") in (None, "cfg", "gate"):
