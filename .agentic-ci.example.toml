@@ -60,7 +60,7 @@ question_timeout_seconds = 5400
 # Optional issue-tracker integration used by the `tracker-*` subcommands and
 # multi-trigger issue intake. Defaults to GitHub Issues when the section is absent.
 # [tracker]
-# backend = "linear"                 # github | linear
+# backend = "linear"                 # github | linear | jira
 
 # Linear configuration — required when [tracker].backend = "linear".
 # [linear]
@@ -87,3 +87,40 @@ question_timeout_seconds = 5400
 # intake_allowed_state_types = ["backlog", "unstarted"]
 # Max W1 dispatches per scheduled Linear intake poller tick (integer >= 1):
 # poller_max_dispatch = 5
+
+# Jira Cloud configuration — required when [tracker].backend = "jira".
+# [jira]
+# base_url = "https://jira.example.com"  # clean https:// origin, no path/query
+# project_key = "PROJ"                   # must match ^[A-Z][A-Z0-9_]*$
+# worker_author_id = "712020:abc123def456ghi789"
+# Stable Atlassian accountId of the API-token identity — REQUIRED. It
+# authenticates comment authorship of `<!-- ai-deferred-workflows -->`
+# (the accountId is immutable, unlike a display name).
+# Optional outcome-mirroring state names (empty string = no-op). Needs-human
+# escalations (W2/W3/W5, W6 watchdog) mirror `state_needs_human`, and the W4
+# `ai-approved` outcome mirrors `state_in_review`:
+# state_in_progress = "In Progress"
+# state_in_review = "In Review"
+# state_needs_human = "Needs Human"
+# state_done = "Done"
+# Dispatchable state the W6 orphan sweep restores when re-qualifying a
+# stranded claim (set it when you configure state_in_progress, or the sweep
+# escalates instead of re-queuing non-`new`-category issues). The named
+# state's status *category* must be inside intake_allowed_state_categories
+# (e.g. a To Do state, never the In Progress state) — the sweep verifies this
+# at runtime and escalates when the reset would not make the issue
+# dispatchable:
+# state_ready = "To Do"
+# Jira status categories eligible for autonomous intake ("indeterminate" is
+# excluded by default: mid-flight/human-escalated states must not re-qualify
+# for the scheduled poller):
+# intake_allowed_state_categories = ["new"]
+# Max W1 dispatches per scheduled Jira intake poller tick (integer >= 1):
+# poller_max_dispatch = 5
+
+# JIRA LABEL CONSTRAINT (documentation-only today): Jira labels cannot contain
+# spaces and cannot exceed 255 characters. Neither `parse_config` nor
+# `UrllibJiraClient` rejects spaces (an invalid label surfaces as Jira's HTTP
+# 400), so when backend = "jira" set [labels].ready_for_work — and every label
+# the loop mutates — to a space-free token like "ready-for-work". The
+# committed "Ready for work" default stays unchanged for GitHub/Linear.
