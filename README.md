@@ -56,7 +56,7 @@ It deliberately separates two harness layers:
 
 **The 30-second lifecycle:** an issue is labeled `Ready for work` in your tracker (by a human, triage rule, or upstream agent), and the foundry harness takes over:
 
-1. **Implement (`W1`)** — a worker agent implements the issue on `agent/issue-N` (or `agent/issue-TEAM-N` for Linear) and opens an `ai-pr` pull request.
+1. **Implement (`W1`)** — a worker agent implements the issue on `agent/issue-N` (or `agent/issue-TEAM-N` for Linear, `agent/issue-PROJECT_KEY-N` for Jira) and opens an `ai-pr` pull request.
 2. **Verify (`W5`)** — required CI checks must be green; red CI gets an automated fix within a bounded retry budget before review is requested.
 3. **Independent Review (`W2` → `W3` → `W4`)** — an independent reviewer agent reviews the diff, the worker addresses `CHANGES_REQUESTED` feedback, and an approval is only accepted if the reviewed SHA still equals the live PR head.
 4. **Ready to Merge or Escalate** — the PR lands on `ai-approved` ready for your merge policy (human merge, merge queue, or auto-merge), or fails closed to `needs-human` (and notifies your HITL channel / mirrors back to your tracker) the moment any guard cannot prove the next step is safe.
@@ -72,7 +72,7 @@ Keep your issue tracker, your chat tool, your inner-loop agent harness, and your
 
 | Layer | Supported Today | Planned / Adapter-Ready | Notes |
 | --- | --- | --- | --- |
-| **Issue Trackers** *(Intake & Mirroring)* | **GitHub Issues**, **Linear** | **Jira** | Clean `IssueTrackerClient` protocol in [`src/recursion_foundry_ci/tracker.py`](src/recursion_foundry_ci/tracker.py). See [Optional: Linear Issue-Tracker Intake](#optional-linear-issue-tracker-intake). |
+| **Issue Trackers** *(Intake & Mirroring)* | **GitHub Issues**, **Linear**, **Jira** | — | Clean `IssueTrackerClient` protocol in [`src/recursion_foundry_ci/tracker.py`](src/recursion_foundry_ci/tracker.py). See [Optional: Linear Issue-Tracker Intake](#optional-linear-issue-tracker-intake) and [Optional: Jira Cloud Issue-Tracker Intake](#optional-jira-cloud-issue-tracker-intake). |
 | **Human-in-the-Loop** *(Questions & Escalations)* | **Slack** *(interactive)*, **Telegram** *(interactive)*, **GitHub Comments**, **Generic Webhook** *(notify — works with Discord webhooks today)*, **Noop** | Native interactive **Discord** adapter | Configured via `[hitl].backend` in [Configuration](#configuration). |
 | **Agent Harnesses (Inner Loop)** | **OpenCode**, **Claude Code**, **Codex**, **`custom-command`** *(built into `run-agent`; wire `custom-command:` in your workflow step to invoke any CLI harness today, including `pi` and `agy` / Antigravity CLI)* | Native runtime adapters for **`pi`** and **`agy`** *(Antigravity CLI)* | Built into [`.github/actions/run-agent/action.yml`](.github/actions/run-agent/action.yml). Shipped `W1`–`W5` select runtime/model via `AGENT_RUNTIME` / `AGENT_MODEL` / `REVIEWER_MODEL` repo variables (`claude-code` and `codex` expect their CLIs on `PATH`). |
 | **Models & Gateways** | **OpenAI-compatible gateways** (LiteLLM, direct providers, self-hosted) via `LLM_BASE_URL` / `LLM_API_KEY` on **OpenCode** (and `custom-command`); **CLI-native provider/auth** on **Claude Code** & **Codex** | — | Configured via `LLM_BASE_URL`, `LLM_API_KEY`, `AGENT_MODEL`, and `REVIEWER_MODEL` (or each CLI's own provider/auth config). |
@@ -203,10 +203,10 @@ Every guard below is implemented in `src/recursion_foundry_ci/`, verified offlin
 | **5** | **W5 `ai-approved` UTC timestamp staleness** | `rf-ci review-state --check-stale-approved` compares the latest bot `APPROVED` `submitted_at` against the head commit timestamp in UTC ISO-8601, failing closed if either timestamp is missing or the commit is newer. |
 | **6** | **W6 flag-only watchdog (`workflow_run` blind spots + `COMMENTED` hygiene)** | `rf-ci watchdog-scan` ignores `COMMENTED` inline thread-hygiene reviews, uses check-run recency as the proxy for `workflow_run` (W5) activity, never re-triggers loops, re-notifies only on newer `CHANGES_REQUESTED` verdicts, and fails loudly if every PR fetch errors. |
 | **7** | **Live-API TOCTOU label & fork-PR guards** | `rf-ci preflight-issue` and `rf-ci preflight-pr` re-read live labels and PR metadata instead of trusting stale webhook payloads — enforcing `allow_fork_prs = false`, container-label skips, terminal label skips, and PR + linked-issue `workflow-changes` checks. |
-| **8** | **Partial-PR `Part of #N` with spoofing protection (W1)** | `rf-ci decide-pr-body` prevents premature issue closure on crashes or deferred protected-path work by switching to `Part of #N` (`Part of TEAM-N` on Linear) — trusting `<!-- ai-deferred-workflows -->` strictly when authored by `bots.worker_login` (GitHub) or `[linear].worker_author_name` (Linear). |
+| **8** | **Partial-PR `Part of #N` with spoofing protection (W1)** | `rf-ci decide-pr-body` prevents premature issue closure on crashes or deferred protected-path work by switching to `Part of #N` (`Part of TEAM-N` on Linear, `Part of PROJ-N` on Jira) — trusting `<!-- ai-deferred-workflows -->` strictly when authored by `bots.worker_login` (GitHub), `[linear].worker_author_name` (Linear), or `[jira].worker_author_id` (Jira). |
 | **9** | **Composite-action `vars`/`secrets` load-time guard & safe prompt rendering** | Composite actions receive explicit inputs (never referencing `secrets.*`/`vars.*` directly), and `rf-ci render-prompt` performs single-pass allowlisted `${VAR}` substitution so shell `$VAR`, GraphQL `$owner`, and untrusted text cannot expand arbitrary variables. |
 | **10** | **Process-group `timeout -k 30s` & trusted control-plane checkout** | Bounded process-group timeouts prevent orphaned agent subshells from skipping post-run recovery, while orchestration scripts, `.agentic-ci.toml`, and prompts always execute from `repo.default_branch` — never an untrusted PR checkout. |
-| **11** | **Linear outcome mirroring & stranded-claim orphan sweep (W2–W6)** | Every `needs-human` escalation and the `ai-approved` path mirrors an add-only label, optional workflow state, and a marker-gated PR-link comment to the linked tracker issue (`rf-ci tracker-mirror-outcome`, unconditional call with a documented no-op off Linear); the W6 watchdog re-qualifies `ai-pr`-claimed tracker issues whose branch lost its PR — once, then escalates instead of looping — and never re-applies the intake label on an outcome mirror. |
+| **11** | **Linear/Jira outcome mirroring & stranded-claim orphan sweep (W2–W6)** | Every `needs-human` escalation and the `ai-approved` path mirrors an add-only label, optional workflow state, and a marker-gated PR-link comment to the linked tracker issue (`rf-ci tracker-mirror-outcome`, unconditional call with a documented no-op off Linear/Jira); the W6 watchdog re-qualifies `ai-pr`-claimed tracker issues whose branch lost its PR — once, then escalates instead of looping — and never re-applies the intake label on an outcome mirror. |
 
 </details>
 
@@ -244,7 +244,7 @@ protected_paths = [            # regexes: agent may never touch these paths
 ]
 ```
 
-The full schema — including `[labels]`, `[bots]`, `[tracker]`/`[linear]`, and HITL timeouts — is documented in [`docs/architecture.md`](docs/architecture.md).
+The full schema — including `[labels]`, `[bots]`, `[tracker]`/`[linear]`/`[jira]`, and HITL timeouts — is documented in [`docs/architecture.md`](docs/architecture.md).
 
 #### OpenCode runtime notes
 
@@ -404,6 +404,52 @@ state_ready = "Backlog"            # state the W6 orphan sweep restores on re-qu
 
 W2–W5 escalation and approval outcomes mirror back to the linked Linear issue through `rf-ci tracker-mirror-outcome` (add-only label + optional workflow state + marker-gated PR-link comment; W6's mirror runs inside `rf-ci watchdog-scan` via the same shared helper); W1's own failure escalations post a plain needs-human label + comment directly, and the W6 watchdog re-qualifies or escalates stranded claims. Tracker-side `ai-approved` is not a preflight gate — the PR-side label is the authoritative terminal guard (W4 stamps the PR before mirroring, so the inverse state is unreachable via W4) — and the W6 orphan sweep additionally treats it as a blocking marker that stops re-qualification. `github_comment` HITL notifications cannot deliver on Linear intake — configure a chat/webhook HITL backend (`[hitl].backend = slack|telegram|webhook`).
 
+### Optional: Jira Cloud Issue-Tracker Intake
+
+To instead drive intake from Jira Cloud (issues, labels, and workflow statuses live in Jira; the PR loop still runs on GitHub), enable the Jira backend in `.agentic-ci.toml`:
+
+```toml
+[tracker]
+backend = "jira"                   # github (default) | linear | jira
+
+[jira]
+base_url = "https://jira.example.com"   # clean https:// origin, no path/query
+project_key = "PROJ"                    # must match ^[A-Z][A-Z0-9_]*$
+worker_author_id = "712020:abc123def456ghi789"
+                                        # stable Atlassian accountId of the
+                                        # API-token identity (REQUIRED)
+# Optional outcome-mirroring status names ("" = no-op):
+state_in_progress = "In Progress"
+state_in_review = "In Review"
+state_needs_human = "Needs Human"
+state_ready = "To Do"              # status the W6 orphan sweep restores on re-queue
+```
+
+> [!IMPORTANT]
+> **Jira labels cannot contain spaces** (and cannot exceed 255 characters). When `backend = "jira"`, set `[labels].ready_for_work` — and every label the loop mutates — to a space-free token like `ready-for-work`. Neither config parsing nor the Jira client rejects spaces (an invalid label surfaces as Jira's HTTP 400 mid-loop), so fix the label names up front. The committed `Ready for work` default stays unchanged for GitHub/Linear.
+
+**Secret:** set `JIRA_EMAIL` + `JIRA_API_TOKEN` (the Atlassian basic-auth pair) — see the [secrets table](#5-set-secrets-and-variables). They are wired **only** to trusted `rf-ci` steps — the agent runtime never receives them, so a prompt-injected agent cannot read or mutate the tracker (see [`docs/threat-model.md`](docs/threat-model.md) §8).
+
+**Intake trigger — pick one:**
+
+- **Scheduled poller (recommended, zero infra).** [`tracker-intake-poll.yml`](.github/workflows/tracker-intake-poll.yml) runs on a best-effort 15-minute schedule, lists `ready_for_work`-labeled issues in allowed status categories via `rf-ci tracker-list-ready`, skips issues that already have an open/merged PR, and dispatches W1 (capped by `[jira].poller_max_dispatch`, default 5 per tick). With `JIRA_EMAIL`/`JIRA_API_TOKEN` unset, the tick is a documented no-op that writes a step summary, never a page.
+- **Webhook bridge.** A small external service fans Atlassian webhooks into GitHub `repository_dispatch`, dispatching `jira-issue-ready` with **only** the issue identifier:
+
+  ```json
+  {
+    "event_type": "jira-issue-ready",
+    "client_payload": { "issue_id": "PROJ-42" }
+  }
+  ```
+
+  W1 re-validates the identifier and re-fetches everything else live from Jira, so a spoofed dispatch can at most waste a run that fails preflight. Bridge hardening requirements are in [`docs/threat-model.md`](docs/threat-model.md) §8.
+
+**Branch naming:** workers branch as `<branch_prefix><PROJECT_KEY>-<N>` — e.g. `agent/issue-PROJ-42` with the default `branch_prefix`. The `PROJECT_KEY-N` identifier is parsed case-insensitively for the project key and scoped to `[jira].project_key`, so other projects' branches never trigger bogus lookups.
+
+**Magic keywords:** the worker opens the PR with `Closes PROJ-42.` or `Part of PROJ-42.` when work is partial — decided by `rf-ci decide-pr-body`, which switches to `Part of` when a `<!-- ai-deferred-workflows -->` marker comment authored by `worker_author_id` exists (posted through a sentinel file by a trusted step) or when the worker run failed. The `Part of`/`Closes` semantics are identical to Linear's, **but completion is not**: Linear's GitHub integration auto-closes linked issues on merge, while Jira has no such integration and this harness has **no merge-triggered mirroring today** — `[jira].state_done` is currently only emitted as the `tracker_state_done` output of `rf-ci validate-config` (available to a future consumer), never consumed. Closing or transitioning a Jira issue on merge remains manual (or via such a consumer) even when the PR body says `Closes PROJ-42.`.
+
+W2–W5 escalation and approval outcomes mirror back to the linked Jira issue through `rf-ci tracker-mirror-outcome` with the same add-only, marker-gated parity as Linear (label + optional status transition + PR-link comment); the W6 watchdog mirrors its needs-human flag and re-qualifies or escalates stranded claims. `github_comment` HITL notifications cannot deliver on Jira intake either — a `PROJ-123` identifier is not a GitHub issue number and fails closed — so configure a chat/webhook HITL backend (`[hitl].backend = slack|telegram|webhook`).
+
 ### Optional: Self-Hosted Kubernetes ARC Runners
 
 If you need self-hosted runners (for an internal LLM gateway, private registry, or high-RAM test jobs), see the hardened reference deployment in [`deploy/arc/README.md`](deploy/arc/README.md) — including `values-runner-scale-set.example.yaml`, default-deny `networkpolicy-runners.yaml`, and `psa-labels.sh`.
@@ -415,6 +461,8 @@ If you need self-hosted runners (for an internal LLM gateway, private registry, 
 The design goal is that every autonomous action fails **closed**: when a guard cannot prove the action is safe, the workflow escalates to `needs-human` instead of proceeding. The threat model is honest about what remains — prompt injection is treated as a *when*, not an *if*, and the architecture is built so a compromised agent still cannot escalate itself.
 
 When `[tracker].backend = "linear"` is enabled, comment-marker authentication (`<!-- ai-deferred-workflows -->`) compares normalized Linear comment authors (`botActor.name` → `user.email` → `user.id` → `user.name` → `user.displayName`) against `[linear].worker_author_name`. Configure `[linear].worker_author_name` to a stable identity — the OAuth/app `botActor.name`, an immutable user email, or a user UUID — **never** a mutable `user.name` or `displayName` that any workspace member could change to impersonate the worker. A user UUID is preferred over an email so PII does not land in `$GITHUB_OUTPUT`.
+
+When `[tracker].backend = "jira"` is enabled, the same authentication compares comment authors normalized by `UrllibJiraClient` to the raw `author.accountId` against `[jira].worker_author_id`. The Atlassian `accountId` is stable and immutable, so Linear's mutable-displayName WARNING stays Linear-specific — but you must configure the **API-token identity's own accountId** (visible via the Jira REST API for the account backing `JIRA_EMAIL`); configuring a different user's accountId would fail authentication in the same fail-open direction as the Linear case.
 
 > [!WARNING]
 > Runtime verification of `[linear].worker_author_name` (an API check that the configured value resolves to a stable identity, failing closed when it only matches a mutable `displayName`) is **not implemented**. The offline config validation guarantees only format sanity — getting the identity wrong fails open toward auto-close (the worker's own marker fails authentication, flipping the PR body to `Closes TEAM-N` and closing issues with pending protected-path work). Double-check the configured value against the bot/app name, email, or UUID in your Linear workspace, and prefer a user UUID over an email so PII does not land in `$GITHUB_OUTPUT`.

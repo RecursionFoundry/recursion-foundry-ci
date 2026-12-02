@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -596,3 +597,65 @@ def test_jira_and_linear_configs_coexist_backwards_compatible() -> None:
     assert cfg.tracker.backend == "github"
     assert cfg.linear.poller_max_dispatch == 5
     assert cfg.jira.project_key == "JRA"
+
+
+def _example_with_jira_block_enabled() -> dict[str, object]:
+    """Uncomment the documented `# [jira]` block of the committed example file
+    (keeping it commented out in the file itself, whose default GitHub backend
+    `validate-config` and `test_load_repo_example_and_dogfood_configs` rely
+    on) so the example cannot silently drift from the `[jira]` schema.
+
+    Only `key = value` lines are uncommented; prose comment lines stay
+    comments so the resulting document parses."""
+    import tomllib
+
+    root = Path(__file__).resolve().parent.parent
+    text = (root / ".agentic-ci.example.toml").read_text(encoding="utf-8")
+    out: list[str] = []
+    in_jira_block = False
+    for line in text.splitlines():
+        if line == "# [jira]":
+            in_jira_block = True
+            out.append("[jira]")
+            continue
+        if in_jira_block:
+            if line.startswith("# ") and re.match(r"^[A-Za-z_][A-Za-z0-9_]*\s*=", line[2:]):
+                # A documented `key = value` line: enable it.
+                out.append(line[2:])
+                continue
+            if line.startswith("#") and line != "#":
+                # Prose comment lines inside the block stay comments.
+                out.append(line)
+                continue
+            # A blank line (or the label-constraint note block after it) ends
+            # the schema block.
+            in_jira_block = False
+        out.append(line)
+    # Enable the tracker backend for the jira block (a commented `[tracker]`
+    # stays untouched; an active one appended at the end is its only
+    # definition in the parsed document).
+    out.append('[tracker]\nbackend = "jira"')
+    return tomllib.loads("\n".join(out))
+
+
+def test_example_jira_block_uncommented_parses_against_schema() -> None:
+    raw = _example_with_jira_block_enabled()
+    cfg = parse_config(raw)
+    assert cfg.tracker.backend == "jira"
+    assert cfg.jira.base_url == "https://jira.example.com"
+    assert cfg.jira.project_key == "PROJ"
+    # The documented worker identity must survive parse validation (no unsafe
+    # author characters, no surrounding whitespace).
+    assert cfg.jira.worker_author_id == "712020:abc123def456ghi789"
+    assert cfg.jira.state_in_progress == "In Progress"
+    assert cfg.jira.state_in_review == "In Review"
+    assert cfg.jira.state_needs_human == "Needs Human"
+    assert cfg.jira.state_done == "Done"
+    assert cfg.jira.state_ready == "To Do"
+    assert cfg.jira.intake_allowed_state_categories == ("new",)
+    assert cfg.jira.poller_max_dispatch == 5
+    # The comment block stays commented out in the committed file: the example
+    # as shipped still parses with the default GitHub backend.
+    example = load_config(Path(__file__).resolve().parent.parent / ".agentic-ci.example.toml")
+    assert example.tracker.backend == "github"
+    assert example.jira.base_url == ""
