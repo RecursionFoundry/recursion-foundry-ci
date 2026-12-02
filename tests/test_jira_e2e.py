@@ -672,13 +672,11 @@ def test_e2e_jira_approval_outcome_mirror_idempotent_never_reapplies_ready_label
 
 
 def test_e2e_jira_list_ready_jql_escapes_label_and_orders_oldest_first(
-    sample_config: Config,
     site: _FakeJiraSite,
     jira_client: UrllibJiraClient,
 ) -> None:
     """`tracker-list-ready`'s JQL is project-scoped, escapes the label literal
     (quotes/backslashes), and dispatches oldest-first deterministically."""
-    _jira_config(sample_config)
     # Insertion order deliberately reversed relative to `created` order; the
     # two-issue labels include a double quote so the JQL escape is load-bearing.
     site.seed_issue("PROJ-7", labels=('weird"label',), created="2026-10-10T08:00:00.000+0000")
