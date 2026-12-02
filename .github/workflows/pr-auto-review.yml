@@ -73,10 +73,13 @@ jobs:
         id: preflight
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Needed when the tracker backend is 'linear': preflight-pr verifies
-          # the linked Linear issue (workflow-changes / needs-human guards)
-          # through the tracker client and fails closed without credentials.
+          # Needed when the tracker backend is 'linear' or 'jira': preflight-pr
+          # verifies the linked tracker issue (workflow-changes / needs-human
+          # guards) through the tracker client and fails closed without
+          # credentials.
           LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
@@ -100,8 +103,10 @@ jobs:
           REASON: ${{ steps.preflight.outputs.reason }}
           # REC-41 outcome mirroring: needs-human escalations are mirrored to
           # the linked tracker issue. The CLI no-ops on an empty linked issue
-          # or a non-Linear backend, so the call is unconditional here.
+          # or the github backend, so the call is unconditional here.
           LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
           LINKED_ISSUE_ID: ${{ steps.preflight.outputs.linked_issue_id }}
           RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
@@ -383,6 +388,8 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           # REC-41 outcome mirroring (see the workflow-changes escalation).
           LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
           LINKED_ISSUE_ID: ${{ steps.preflight.outputs.linked_issue_id }}
           RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}

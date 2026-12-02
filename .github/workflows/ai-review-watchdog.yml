@@ -58,10 +58,12 @@ jobs:
         timeout-minutes: 15
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # REC-41: on a Linear-backed repo the scan mirrors stuck-PR
+          # REC-41: on a Linear/Jira-backed repo the scan mirrors stuck-PR
           # needs-human outcomes to the linked tracker issue and runs the
           # orphan sweep. Trusted rf-ci step only — never passed to run-agent.
           LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
           RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
           SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}

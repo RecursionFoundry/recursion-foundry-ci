@@ -3,20 +3,23 @@ name: Issue to PR (W1)
 on:
   issues:
     types: [labeled]
-  # Linear intake bridge: an authenticated bridge service validates the Linear
-  # webhook (HMAC `Linear-Signature`), dedupes replays, and dispatches with a
-  # payload carrying ONLY the opaque issue identifier. Everything else is
-  # re-fetched live by `rf-ci` from the configured tracker (fail-closed on
-  # bogus identifiers); the payload is treated as untrusted throughout.
+  # Tracker intake bridge: an authenticated bridge service validates the
+  # tracker webhook (HMAC signatures per backend — `Linear-Signature` for
+  # Linear, Atlassian's webhook signature for Jira), dedupes replays, and
+  # dispatches with a payload carrying ONLY the opaque issue identifier.
+  # Everything else is re-fetched live by `rf-ci` from the configured tracker
+  # (fail-closed on bogus identifiers); the payload is treated as untrusted
+  # throughout.
   repository_dispatch:
-    types: [linear-issue-ready]
+    types: [linear-issue-ready, jira-issue-ready]
   # Manual entry point and scheduled-poller target (PR 3b dispatches here):
-  # `issue_id` accepts the canonical GitHub issue number ("42") or Linear
-  # identifier ("REC-42") for the configured [tracker].backend.
+  # `issue_id` accepts the canonical GitHub issue number ("42") or a tracker
+  # identifier ("REC-42" for Linear, "PROJ-123" for Jira) for the configured
+  # [tracker].backend.
   workflow_dispatch:
     inputs:
       issue_id:
-        description: "Issue identifier ('42' for GitHub Issues, 'TEAM-123' for Linear)."
+        description: "Issue identifier ('42' for GitHub Issues, 'TEAM-123' for Linear, 'PROJ-123' for Jira)."
         required: true
         type: string
 
@@ -42,7 +45,7 @@ jobs:
     # routes events; it is not a security boundary.
     if: >-
       (github.event_name == 'issues' && github.event.label.name == (vars.LABEL_READY_FOR_WORK || 'Ready for work')) ||
-      (github.event_name == 'repository_dispatch' && github.event.action == 'linear-issue-ready') ||
+      (github.event_name == 'repository_dispatch' && (github.event.action == 'linear-issue-ready' || github.event.action == 'jira-issue-ready')) ||
       github.event_name == 'workflow_dispatch'
     permissions:
       contents: read
@@ -93,8 +96,9 @@ jobs:
 
       # Trusted tracker fetch: resolve the canonical issue identifier, URL,
       # and bounded prompt content from the CONFIGURED tracker (GitHub Issues
-      # adapter or UrllibLinearClient) before any guard consumes the
-      # identifier. The dispatch payload is attacker-writable and is consumed
+      # adapter, UrllibLinearClient, or UrllibJiraClient) before any guard
+      # consumes the identifier. The dispatch payload is attacker-writable
+      # and is consumed
       # ONLY as an opaque `--issue` string via env (never interpolated into
       # shell); `rf-ci` re-validates it strictly and `preflight-issue`
       # re-fetches the issue live, failing closed on bogus identifiers.
@@ -106,7 +110,12 @@ jobs:
           # tracker-get-issue fails closed with an empty-token error.
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT_ISSUE_ID: ${{ github.event.issue.number || inputs.issue_id || github.event.client_payload.issue_id }}
+          # Consumed by the backend-specific tracker clients (Linear fails
+          # closed on an empty key; Jira requires the basic-auth pair); the
+          # GitHub backend ignores both. NEVER wired into run-agent.
           LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
           CONTENT_CAP: '16000'
         run: |
           set -euo pipefail
@@ -168,9 +177,12 @@ jobs:
         id: preflight
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Consumed only when [tracker].backend = "linear" (UrllibLinearClient
-          # fails closed on an empty key; the GitHub backend ignores it).
+          # Consumed only by the backend-specific tracker clients
+          # (UrllibLinearClient/UrllibJiraClient fail closed on empty
+          # credentials; the GitHub backend ignores them).
           LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
           ISSUE_ID: ${{ steps.issue.outputs.issue_id }}
         run: |
           set -euo pipefail
@@ -182,18 +194,19 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
-          TRACKER_BACKEND: ${{ steps.cfg.outputs.tracker_backend }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
           ISSUE_ID: ${{ steps.issue.outputs.issue_id }}
           REASON: ${{ steps.preflight.outputs.reason }}
         run: |
           set -euo pipefail
           GUIDANCE="W1 skipped (${REASON}): container issues (epics/initiatives) are not implemented in a single PR. Decompose into child issues and apply the ready-for-work label to one child at a time."
-          if [ "$TRACKER_BACKEND" = "linear" ]; then
-            rf-ci --config _control_plane/.agentic-ci.toml tracker-comment \
-              --issue "$ISSUE_ID" --body "$GUIDANCE" >/dev/null
-          else
-            gh issue comment "$ISSUE_ID" --body "$GUIDANCE"
-          fi
+          # Backend-agnostic tracker write (REC-58): the configured tracker
+          # client owns every issue comment, so a GitHub-backend run posts
+          # through the GitHub Issues adapter with the job's GITHUB_TOKEN
+          # (non-recursive), and Linear/Jira route through their own clients.
+          rf-ci --config _control_plane/.agentic-ci.toml tracker-comment \
+            --issue "$ISSUE_ID" --body "$GUIDANCE" >/dev/null
 
       - name: Idempotency guard — skip if open or merged PR exists for branch
         id: idempotency
@@ -243,26 +256,28 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
-          TRACKER_BACKEND: ${{ steps.cfg.outputs.tracker_backend }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
           ISSUE_ID: ${{ steps.issue.outputs.issue_id }}
           READY_LABEL: ${{ steps.cfg.outputs.label_ready_for_work }}
-          STATE_IN_PROGRESS: ${{ steps.cfg.outputs.linear_state_in_progress }}
+          STATE_IN_PROGRESS: ${{ steps.cfg.outputs.tracker_state_in_progress }}
         run: |
           set -euo pipefail
           rf_ci() {
             rf-ci --config _control_plane/.agentic-ci.toml "$@"
           }
           # Best effort, with the same failure semantics as the mirror step:
-          # GitHub 404s on a missing label, Linear fails closed only when the
-          # configured label name does not resolve. The linear state
-          # transition (empty config = documented no-op) is the belt-and-
-          # braces signal: the poller's intake filter excludes started states.
+          # GitHub 404s on a missing label, and Linear/Jira fail closed only
+          # when the configured label name does not resolve. The workflow
+          # state transition (empty config = documented no-op) is the belt-
+          # and-braces signal: the poller's intake filter excludes started
+          # states.
           if ! rf_ci tracker-label --repo "$GH_REPO" --issue "$ISSUE_ID" --remove "$READY_LABEL" >/dev/null; then
-            echo "::warning::Could not remove '${READY_LABEL}' from tracker issue ${ISSUE_ID} — duplicate-work protection is degraded: the started-state intake filter only engages when [linear].state_in_progress is configured, and the idempotency guard only covers post-PR re-dispatch" >&2
+            echo "::warning::Could not remove '${READY_LABEL}' from tracker issue ${ISSUE_ID} — duplicate-work protection is degraded: the started-state intake filter only engages when a started state is configured for the tracker backend, and the idempotency guard only covers post-PR re-dispatch" >&2
           fi
-          if [ "$TRACKER_BACKEND" = "linear" ]; then
-            rf_ci tracker-set-state --issue "$ISSUE_ID" --state "$STATE_IN_PROGRESS" >/dev/null
-          fi
+          # Backend-agnostic state mirror (REC-58): empty `[tracker]` state
+          # config = documented no-op inside the CLI (GitHub backend too).
+          rf_ci tracker-set-state --issue "$ISSUE_ID" --state "$STATE_IN_PROGRESS" >/dev/null
 
       - name: Run worker agent
         id: worker
@@ -307,8 +322,9 @@ jobs:
           pr-url: ${{ steps.issue.outputs.issue_url }}
         env:
           # ISSUE_CONTENT is fetched in the trusted pre-step above: the agent
-          # shell never holds tracker credentials (LINEAR_API_KEY is NOT wired
-          # into this step — it must never reach the untrusted agent env).
+          # shell never holds tracker credentials (LINEAR_API_KEY and the
+          # JIRA_EMAIL/JIRA_API_TOKEN pair are NOT wired into this step —
+          # they must never reach the untrusted agent env).
           ISSUE_ID: ${{ steps.issue.outputs.issue_id }}
           ISSUE_CONTENT: ${{ steps.issue.outputs.content }}
           TRACKER_BACKEND: ${{ steps.cfg.outputs.tracker_backend }}
@@ -383,8 +399,10 @@ jobs:
       # step. On GitHub the marker is posted with the worker App identity
       # (see the orchestration-token step); on Linear the UrllibLinearClient
       # authenticates as the API-key identity, which [linear].
-      # worker_author_name must name (decide_pr_body's marker-author filter).
-      # See docs/threat-model.md, "Linear intake (W1)".
+      # worker_author_name must name, and on Jira the UrllibJiraClient
+      # authenticates as the API-key identity, which [jira].worker_author_id
+      # must name (decide_pr_body's marker-author filter).
+      # See docs/threat-model.md, "Tracker intake (W1)".
       - name: Post deferred-work marker from sentinel (trusted)
         if: >-
           always() &&
@@ -393,7 +411,8 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.orchestration-token.outputs.token }}
           LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
-          TRACKER_BACKEND: ${{ steps.cfg.outputs.tracker_backend }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
           ISSUE_ID: ${{ steps.issue.outputs.issue_id }}
           WORKFLOW_CHANGES_LABEL: ${{ steps.cfg.outputs.label_workflow_changes }}
           SENTINEL: ${{ runner.temp }}/w1-deferred-work.md
@@ -408,15 +427,13 @@ jobs:
             echo "::error::Deferred-work sentinel is present but its first line is not '<!-- ai-deferred-workflows -->' — refusing to post a malformed marker." >&2
             exit 1
           fi
-          if [ "$TRACKER_BACKEND" = "linear" ]; then
-            rf-ci --config _control_plane/.agentic-ci.toml tracker-comment \
-              --issue "$ISSUE_ID" --body-file "$SENTINEL" >/dev/null
-            rf-ci --config _control_plane/.agentic-ci.toml tracker-label \
-              --issue "$ISSUE_ID" --add "$WORKFLOW_CHANGES_LABEL" >/dev/null
-          else
-            gh issue comment "$ISSUE_ID" --body-file "$SENTINEL" >/dev/null
-            gh issue edit "$ISSUE_ID" --add-label "$WORKFLOW_CHANGES_LABEL" >/dev/null
-          fi
+          # Backend-agnostic tracker writes (REC-58): the configured tracker
+          # client owns every issue comment/label mutation on all backends
+          # (GitHub uses the step's GH_TOKEN above — the worker App identity).
+          rf-ci --config _control_plane/.agentic-ci.toml tracker-comment \
+            --issue "$ISSUE_ID" --body-file "$SENTINEL" >/dev/null
+          rf-ci --config _control_plane/.agentic-ci.toml tracker-label \
+            --issue "$ISSUE_ID" --add "$WORKFLOW_CHANGES_LABEL" >/dev/null
           rm -f "$SENTINEL"
 
       - name: Safety net — scan pushed branch for protected-path violations
@@ -428,7 +445,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
-          TRACKER_BACKEND: ${{ steps.cfg.outputs.tracker_backend }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
           ISSUE_ID: ${{ steps.issue.outputs.issue_id }}
           TARGET_BRANCH: ${{ steps.idempotency.outputs.branch }}
           DEFAULT_BRANCH: ${{ steps.cfg.outputs.default_branch }}
@@ -456,27 +474,19 @@ jobs:
           if [ "$SCAN_EXIT" -eq 2 ]; then
             VIOLATIONS="$(python3 -c 'import json,sys; print("\n".join(json.load(sys.stdin)["violations"]))' <<< "$SCAN_OUT")"
             escalate_tracker() {
-              if [ "$TRACKER_BACKEND" = "linear" ]; then
-                rf-ci --config _control_plane/.agentic-ci.toml tracker-comment \
-                  --issue "$ISSUE_ID" --body-file - <<EOF
+              # Backend-agnostic escalation (REC-58): the configured tracker
+              # client owns the escalation comment + label on every backend
+              # (GitHub posts via the step's GITHUB_TOKEN — non-recursive).
+              rf-ci --config _control_plane/.agentic-ci.toml tracker-comment \
+                --issue "$ISSUE_ID" --body-file - <<EOF
           Protected-path changes were detected on \`${TARGET_BRANCH}\`:
           \`\`\`
           ${VIOLATIONS}
           \`\`\`
           Run aborted before PR creation. Marked \`needs-human\`.
           EOF
-                rf-ci --config _control_plane/.agentic-ci.toml tracker-label \
-                  --issue "$ISSUE_ID" --add "$NEEDS_HUMAN_LABEL" >/dev/null
-              else
-                gh issue comment "$ISSUE_ID" --body-file - <<EOF
-          Protected-path changes were detected on \`${TARGET_BRANCH}\`:
-          \`\`\`
-          ${VIOLATIONS}
-          \`\`\`
-          Run aborted before PR creation. Marked \`needs-human\`.
-          EOF
-                gh issue edit "$ISSUE_ID" --add-label "$NEEDS_HUMAN_LABEL"
-              fi
+              rf-ci --config _control_plane/.agentic-ci.toml tracker-label \
+                --issue "$ISSUE_ID" --add "$NEEDS_HUMAN_LABEL" >/dev/null
             }
             escalate_tracker
             rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
@@ -499,7 +509,8 @@ jobs:
           GH_TOKEN: ${{ steps.orchestration-token.outputs.token }}
           WORKFLOW_GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
-          TRACKER_BACKEND: ${{ steps.cfg.outputs.tracker_backend }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
           ISSUE_ID: ${{ steps.issue.outputs.issue_id }}
           TARGET_BRANCH: ${{ steps.idempotency.outputs.branch }}
           DEFAULT_BRANCH: ${{ steps.cfg.outputs.default_branch }}
@@ -516,17 +527,17 @@ jobs:
           set -euo pipefail
 
           escalate_missing_branch() {
-            if [ "$TRACKER_BACKEND" = "linear" ]; then
-              rf-ci --config _control_plane/.agentic-ci.toml tracker-comment \
-                --issue "$ISSUE_ID" \
-                --body "W1 could not find branch \`${TARGET_BRANCH}\` after worker execution. Marked \`needs-human\`." >/dev/null
-              rf-ci --config _control_plane/.agentic-ci.toml tracker-label \
-                --issue "$ISSUE_ID" --add "$NEEDS_HUMAN_LABEL" >/dev/null
-            else
-              GH_TOKEN="$WORKFLOW_GH_TOKEN" gh issue comment "$ISSUE_ID" \
-                --body "W1 could not find branch \`${TARGET_BRANCH}\` after worker execution. Marked \`needs-human\`."
-              GH_TOKEN="$WORKFLOW_GH_TOKEN" gh issue edit "$ISSUE_ID" --add-label "$NEEDS_HUMAN_LABEL"
-            fi
+            # Backend-agnostic escalation (REC-58): the configured tracker
+            # client owns the escalation comment + label on every backend.
+            # Prefix GH_TOKEN with the workflow token: this step's env holds
+            # the Worker App token (GH_TOKEN above), and a GitHub-backend
+            # escalation must post non-recursively as github-actions[bot]
+            # (Linear/Jira clients ignore GH_TOKEN).
+            GH_TOKEN="$WORKFLOW_GH_TOKEN" rf-ci --config _control_plane/.agentic-ci.toml tracker-comment \
+              --issue "$ISSUE_ID" \
+              --body "W1 could not find branch \`${TARGET_BRANCH}\` after worker execution. Marked \`needs-human\`." >/dev/null
+            GH_TOKEN="$WORKFLOW_GH_TOKEN" rf-ci --config _control_plane/.agentic-ci.toml tracker-label \
+              --issue "$ISSUE_ID" --add "$NEEDS_HUMAN_LABEL" >/dev/null
             rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
               "W1 failed on issue ${ISSUE_ID}: expected branch ${TARGET_BRANCH} was not pushed." \
               --repo "$GH_REPO" --issue "$ISSUE_ID" || true
@@ -590,12 +601,13 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
-          TRACKER_BACKEND: ${{ steps.cfg.outputs.tracker_backend }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
           ISSUE_ID: ${{ steps.issue.outputs.issue_id }}
           PR_NUMBER: ${{ steps.pr-ensure.outputs.pr_number }}
           READY_LABEL: ${{ steps.cfg.outputs.label_ready_for_work }}
           AI_PR_LABEL: ${{ steps.cfg.outputs.label_ai_pr }}
-          STATE_IN_REVIEW: ${{ steps.cfg.outputs.linear_state_in_review }}
+          STATE_IN_REVIEW: ${{ steps.cfg.outputs.tracker_state_in_review }}
         run: |
           set -euo pipefail
 
@@ -607,25 +619,29 @@ jobs:
 
           # Remove the ready label so the issue leaves the intake pool. Best
           # effort: GitHub 404s when the issue does not carry the label, and
-          # Linear fails closed only when the configured label name does not
-          # resolve in the workspace — in both cases the W1 idempotency guard
-          # still prevents duplicate runs for this branch.
+          # Linear/Jira fail closed only when the configured label name does
+          # not resolve — in both cases the W1 idempotency guard still
+          # prevents duplicate runs for this branch.
           if ! rf_ci tracker-label --repo "$GH_REPO" --issue "$ISSUE_ID" --remove "$READY_LABEL" >/dev/null; then
             echo "::warning::Could not remove '${READY_LABEL}' from tracker issue ${ISSUE_ID} (the idempotency guard still prevents duplicate W1 runs)" >&2
           fi
 
-          if [ "$TRACKER_BACKEND" = "linear" ]; then
-            # Optional workflow-state transition; empty config = documented no-op.
-            rf_ci tracker-set-state --issue "$ISSUE_ID" --state "$STATE_IN_REVIEW" >/dev/null
-            # Optional ai-pr mirror label (best effort: the label may not exist
-            # in the Linear workspace yet).
-            if ! rf_ci tracker-label --issue "$ISSUE_ID" --add "$AI_PR_LABEL" >/dev/null; then
-              echo "::warning::Could not add '${AI_PR_LABEL}' to Linear issue ${ISSUE_ID} (create the label in the Linear workspace to enable the mirror)" >&2
-            fi
-            rf_ci tracker-comment \
-              --issue "$ISSUE_ID" \
-              --body "W1 opened PR [#${PR_NUMBER}](${PR_URL}) for this issue; the autonomous review loop takes over from here." >/dev/null
+          # Backend-agnostic outcome mirroring (REC-58): every backend (GitHub
+          # included) flows through the tracker CLI path — parity with the
+          # Linear/Jira intake.
+          # Optional workflow-state transition; empty config = documented no-op.
+          rf_ci tracker-set-state --issue "$ISSUE_ID" --state "$STATE_IN_REVIEW" >/dev/null
+          # Optional ai-pr mirror label (best effort: the label may not exist
+          # in the tracker workspace yet).
+          if ! rf_ci tracker-label --issue "$ISSUE_ID" --add "$AI_PR_LABEL" >/dev/null; then
+            echo "::warning::Could not add '${AI_PR_LABEL}' to tracker issue ${ISSUE_ID} (create the label in the tracker workspace to enable the mirror)" >&2
           fi
+          # Deliberately NOT `|| true`: a transient tracker API error fails
+          # the mirror step on every backend (parity — a missing PR handoff
+          # comment is a real signal, unlike the cancellation breadcrumb).
+          rf_ci tracker-comment \
+            --issue "$ISSUE_ID" \
+            --body "W1 opened PR [#${PR_NUMBER}](${PR_URL}) for this issue; the autonomous review loop takes over from here." >/dev/null
 
       - name: Notify human on worker failure
         if: >-
@@ -636,7 +652,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
-          TRACKER_BACKEND: ${{ steps.cfg.outputs.tracker_backend }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
           ISSUE_ID: ${{ steps.issue.outputs.issue_id }}
           TARGET_BRANCH: ${{ steps.idempotency.outputs.branch }}
           NEEDS_HUMAN_LABEL: ${{ steps.cfg.outputs.label_needs_human }}
@@ -659,15 +676,13 @@ jobs:
           else
             FAILURE_BODY="W1 implementation worker failed on branch \`${TARGET_BRANCH}\` (run: ${RUN_URL}). Marked \`needs-human\`."
           fi
-          if [ "$TRACKER_BACKEND" = "linear" ]; then
-            rf-ci --config _control_plane/.agentic-ci.toml tracker-comment \
-              --issue "$ISSUE_ID" --body "$FAILURE_BODY" >/dev/null
-            rf-ci --config _control_plane/.agentic-ci.toml tracker-label \
-              --issue "$ISSUE_ID" --add "$NEEDS_HUMAN_LABEL" >/dev/null
-          else
-            gh issue comment "$ISSUE_ID" --body "$FAILURE_BODY"
-            gh issue edit "$ISSUE_ID" --add-label "$NEEDS_HUMAN_LABEL"
-          fi
+          # Backend-agnostic escalation (REC-58): the configured tracker
+          # client owns the escalation comment + label on every backend
+          # (GitHub posts via the step's GITHUB_TOKEN — non-recursive).
+          rf-ci --config _control_plane/.agentic-ci.toml tracker-comment \
+            --issue "$ISSUE_ID" --body "$FAILURE_BODY" >/dev/null
+          rf-ci --config _control_plane/.agentic-ci.toml tracker-label \
+            --issue "$ISSUE_ID" --add "$NEEDS_HUMAN_LABEL" >/dev/null
           rf-ci --config _control_plane/.agentic-ci.toml hitl-notify \
             "W1 worker failed on issue ${ISSUE_ID}. Human triage required." \
             --repo "$GH_REPO" --issue "$ISSUE_ID" || true
@@ -680,7 +695,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
-          TRACKER_BACKEND: ${{ steps.cfg.outputs.tracker_backend }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
           ISSUE_ID: ${{ steps.issue.outputs.issue_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
@@ -690,9 +706,7 @@ jobs:
           # that the newer run is about to continue). Leave a visible
           # breadcrumb instead.
           CANCEL_BODY="W1 run was cancelled (run: ${RUN_URL}). If no newer W1 run is in progress for this issue, re-apply the ready-for-work label to retry."
-          if [ "$TRACKER_BACKEND" = "linear" ]; then
-            rf-ci --config _control_plane/.agentic-ci.toml tracker-comment \
-              --issue "$ISSUE_ID" --body "$CANCEL_BODY" >/dev/null || true
-          else
-            gh issue comment "$ISSUE_ID" --body "$CANCEL_BODY" || true
-          fi
+          # Backend-agnostic breadcrumb (REC-58). `|| true` is REQUIRED here:
+          # a best-effort breadcrumb must never mask the cancellation status.
+          rf-ci --config _control_plane/.agentic-ci.toml tracker-comment \
+            --issue "$ISSUE_ID" --body "$CANCEL_BODY" >/dev/null || true

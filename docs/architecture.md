@@ -42,19 +42,22 @@ so those changes ship through human-reviewed PRs without `ai-pr`.
 
 ### Linear issue-tracker intake (multi-trigger)
 
-When `[tracker].backend = "linear"`, W1 accepts three intake triggers and every
-tracker-facing mutation (issue content fetch, labels, comments, workflow
-states, outcome mirroring) is routed through the configured tracker client
-instead of GitHub Issues:
+When `[tracker].backend` is `"linear"` or `"jira"`, W1 accepts three intake
+triggers and every tracker-facing mutation (issue content fetch, labels,
+comments, workflow states, outcome mirroring) is routed through the configured
+tracker client instead of GitHub Issues:
 
 1. **`issues: [labeled]`** — GitHub-issue intake remains wired, but on a
-   `linear` backend the event's numeric issue number fails closed at `rf-ci`'s
-   identifier-grammar gate (`_validate_issue_id` in `cli.py` requires a
-   canonical `TEAM-N` identifier, so no tracker API call is ever made). The
-   `preflight.py` raise for a raw `GitHubClient` on a `linear` backend is the
-   programmatic-caller guard behind the same rule.
-2. **`repository_dispatch: [linear-issue-ready]`** — an external webhook
-   bridge fans Linear's `IssueLabel` webhooks into GitHub. The payload carries
+   `linear`/`jira` backend the event's numeric issue number fails closed at
+   `rf-ci`'s identifier-grammar gate (`_validate_issue_id` in `cli.py`
+   requires a canonical tracker identifier — `TEAM-N` for Linear, a
+   letter-first `PROJ-123`-style key for Jira — so no tracker API call is
+   ever made). The `preflight.py` raise for a raw `GitHubClient` on a
+   non-GitHub tracker backend is the programmatic-caller guard behind the
+   same rule.
+2. **`repository_dispatch: [linear-issue-ready, jira-issue-ready]`** — an
+   external webhook bridge fans the tracker's webhooks into GitHub. The
+   payload carries
    **only** the issue identifier; everything else is re-fetched live:
 
    ```json
@@ -63,19 +66,25 @@ instead of GitHub Issues:
      "client_payload": { "issue_id": "REC-42" }
    }
    ```
+   *(Jira backends dispatch `event_type: "jira-issue-ready"` with e.g.
+   `"issue_id": "PROJ-42"`; W1 accepts both types.)*
 
-   `rf-ci preflight-issue` re-validates the identifier against
-   `linear.team_key` and enforces the same label/state guards as the GitHub
+   `rf-ci preflight-issue` re-validates the identifier against the
+   backend-scoped config (`linear.team_key` / `jira.project_key`) and enforces
+   the same label/state guards as the GitHub
    path, so a spoofed dispatch wastes at most one failed run. Trust-boundary
    requirements for the bridge (HMAC validation, replay rejection) are in
    [`threat-model.md` §8](threat-model.md).
-3. **`workflow_dispatch` / scheduled poller** — `linear-intake-poll.yml` runs
+3. **`workflow_dispatch` / scheduled poller** — `tracker-intake-poll.yml` runs
    on a best-effort 15-minute schedule (hosted-runner crons can be delayed or
    dropped) under a shared cancel-in-progress concurrency slot,
    re-checks open/merged-PR idempotency per candidate before dispatching, and
    dispatches W1 through a GitHub App token (GitHub silently suppresses
-   `GITHUB_TOKEN` dispatches), capped by `[linear].poller_max_dispatch`. A tick
-   on a non-`linear` backend — or with `LINEAR_API_KEY` unset — is a
+   `GITHUB_TOKEN` dispatches), capped by the backend-selected
+   `tracker_poller_max_dispatch` cap (`[linear].poller_max_dispatch` /
+   `[jira].poller_max_dispatch`). A tick on the `github` backend — or with the
+   backend's required credentials (`LINEAR_API_KEY` for Linear,
+   `JIRA_EMAIL` + `JIRA_API_TOKEN` for Jira) unset — is a
    **successful no-op** that writes a step summary, never a page.
 
 **Branch naming:** workers branch as `<branch_prefix><TEAM>-<N>` (e.g.
@@ -205,7 +214,7 @@ Copy `.agentic-ci.example.toml` to `.agentic-ci.toml` at your repository root an
 | `[hitl]` | `question_timeout_seconds` | `5400` | Blocking reply timeout for `hitl-ask` (supported by `slack`, `telegram`) |
 | `[hitl]` | `slack_allowed_user_ids` | `[]` | Optional Slack sender allowlist (member IDs like `U012AB3CD`) enforced by the `slack` backend. When empty, `ask()` prints a stderr warning and any channel member can answer — set it for shared channels |
 | `[hitl]` | `telegram_allowed_user_ids` | `[]` | Optional Telegram sender allowlist (integer Telegram user IDs) enforced by the `telegram` backend. When empty, any user replying in the configured chat can answer |
-| `[tracker]` | `backend` | `"github"` | Issue-tracker adapter backing the `tracker-*` subcommands and multi-trigger issue intake: `github` or `linear` |
+| `[tracker]` | `backend` | `"github"` | Issue-tracker adapter backing the `tracker-*` subcommands and multi-trigger issue intake: `github`, `linear`, or `jira` |
 | `[linear]` | `team_key` | `""` | Linear team key (e.g. `"REC"`, must match `^[A-Z][A-Z0-9_-]*$`). **Required** when `[tracker].backend = "linear"` |
 | `[linear]` | `api_url` | `"https://api.linear.app/graphql"` | Linear GraphQL endpoint (must use `https://`) |
 | `[linear]` | `worker_author_name` | `""` | Stable identity of the worker bot's Linear comment author — app/bot `name`, immutable user `email`, or user UUID, **never** a mutable `name`/`displayName` any workspace member could change. **Required** when `[tracker].backend = "linear"`; matched against comment authors to authenticate `<!-- ai-deferred-workflows -->` (see README Security Posture) |
@@ -215,7 +224,8 @@ Copy `.agentic-ci.example.toml` to `.agentic-ci.toml` at your repository root an
 | `[linear]` | `state_done` | `""` (no-op) | Linear state mirrored on merge/close completion |
 | `[linear]` | `state_ready` | `""` (no-op) | Dispatchable state the W6 orphan sweep restores when re-qualifying a stranded claim. W1's claim moves an issue to a started state and the poller only dispatches `intake_allowed_state_types`, so a re-queue without a state reset would strand the issue permanently — when this is unconfigured, the sweep **escalates to needs-human instead of re-queuing** any issue sitting in a non-intake state (fail-safe, never a silent strand) |
 | `[linear]` | `intake_allowed_state_types` | `["backlog", "unstarted"]` | Linear state *types* from which a `Ready for work` issue is eligible for autonomous intake (the label state machine stays the primary gate; this narrows further). `"started"` is excluded by default: W1 claims an issue at dispatch by moving it in-progress, so a started issue must not re-qualify for the scheduled poller |
-| `[linear]` | `poller_max_dispatch` | `5` | Max W1 dispatches per scheduled Linear intake poller tick (integer ≥ 1); bounds agent fan-out per 15-minute cycle (best-effort — hosted-runner cron schedules can be delayed or dropped) |
+| `[linear]` | `poller_max_dispatch` | `5` | Max W1 dispatches per scheduled tracker intake poller tick (integer ≥ 1); bounds agent fan-out per 15-minute cycle (best-effort — hosted-runner cron schedules can be delayed or dropped). The poller consumes the backend-selected `tracker_poller_max_dispatch` output — `0` on the `github` backend (no poller dispatch), so the poller no-ops there |
+| `[jira]` | `poller_max_dispatch` | `5` | Max W1 dispatches per scheduled tracker intake poller tick on the `jira` backend (integer ≥ 1); mirrors `[linear].poller_max_dispatch` and feeds the backend-selected `tracker_poller_max_dispatch` cap (`0` on `github`) |
 
 > **Label renames — what is wired and what is constrained.** `rf-ci validate-config --github-output` emits every configured label name (`label_ai_pr`, `label_needs_human`, …), and all step-level label mutations in W1–W5 consume those outputs, so renaming a label in `[labels]` propagates. Two documented platform constraints remain: (1) job-level `if:` expressions run **before checkout** and cannot read this file, so the five job-level label filters keep the default literals — if you rename a loop label, update those job `if:` expressions too; (2) labels interpolated into REST URL paths (`DELETE …/labels/<name>`) must stay URL-safe (no spaces).
 

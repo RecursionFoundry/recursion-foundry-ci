@@ -26,7 +26,7 @@ EXPECTED_WORKFLOWS = (
     "pr-approved.yml",
     "ci-review-gate.yml",
     "ai-review-watchdog.yml",
-    "linear-intake-poll.yml",
+    "tracker-intake-poll.yml",
 )
 
 EXPECTED_PROMPTS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
@@ -367,15 +367,17 @@ def test_prompts_render_cleanly_and_preserve_shell_and_graphql_vars(filename: st
         )
 
 
-def test_w1_multi_trigger_linear_intake_invariants() -> None:
-    """PR 3a (REC-39): W1 accepts three intake triggers and keeps tracker
-    credentials and untrusted dispatch payloads out of the agent shell."""
+def test_w1_multi_trigger_tracker_intake_invariants() -> None:
+    """PR 3a (REC-39) + REC-58: W1 accepts three intake triggers for both
+    tracker backends (linear-issue-ready and jira-issue-ready dispatches) and
+    keeps tracker credentials and untrusted dispatch payloads out of the
+    agent shell."""
     w1 = _load_yaml_if_available(WORKFLOWS_DIR / "issue-to-pr.yml")
 
     # 1. Multi-trigger intake declaration.
     on = w1[True] if True in w1 else w1["on"]
     assert "issues" in on and on["issues"] == {"types": ["labeled"]}
-    assert on["repository_dispatch"] == {"types": ["linear-issue-ready"]}
+    assert on["repository_dispatch"] == {"types": ["linear-issue-ready", "jira-issue-ready"]}
     wf_dispatch = on["workflow_dispatch"]
     assert wf_dispatch["inputs"]["issue_id"]["required"] is True
 
@@ -385,6 +387,7 @@ def test_w1_multi_trigger_linear_intake_invariants() -> None:
     guard = str(job.get("if") or "")
     assert "github.event_name == 'issues'" in guard
     assert "linear-issue-ready" in guard
+    assert "jira-issue-ready" in guard
     assert "github.event_name == 'workflow_dispatch'" in guard
 
     # 3. Concurrency key resolves an identifier from every trigger context;
@@ -405,24 +408,46 @@ def test_w1_multi_trigger_linear_intake_invariants() -> None:
             f"Step {step.get('name')!r} interpolates client_payload into shell"
         )
 
-    # 5. LINEAR_API_KEY is wired only to trusted rf-ci steps — never into the
-    #    run-agent composite action (prompt injection must not reach it).
+    # 5. Tracker credentials are wired only to trusted rf-ci steps — never
+    #    into the run-agent composite action (prompt injection must not
+    #    reach them). LINEAR_API_KEY and the JIRA_EMAIL/JIRA_API_TOKEN pair
+    #    are checked independently: a Jira secret leaking from a step that
+    #    carries no LINEAR_API_KEY must not slip past.
     worker_step = next(
         s for s in _iter_steps_from_parsed(w1) if str(s.get("uses") or "").endswith("run-agent")
     )
     worker_inputs = worker_step.get("with") or {}
     worker_env = worker_step.get("env") or {}
-    assert "LINEAR_API_KEY" not in str(worker_inputs)
-    assert "LINEAR_API_KEY" not in str(worker_env)
-    trusted_linear_steps = 0
+    for secret in ("LINEAR_API_KEY", "JIRA_EMAIL", "JIRA_API_TOKEN"):
+        assert secret not in str(worker_inputs), (
+            f"run-agent's `with:` must never reference {secret}"
+        )
+        assert secret not in str(worker_env), (
+            f"run-agent's `env:` must never reference {secret}"
+        )
+    tracker_secrets = ("LINEAR_API_KEY", "JIRA_EMAIL", "JIRA_API_TOKEN")
+    trusted_secret_steps = 0
     for step in _iter_steps_from_parsed(w1):
         env = step.get("env") or {}
-        if "LINEAR_API_KEY" in env:
-            assert not str(step.get("uses") or "").startswith("actions/"), (
-                f"Step {step.get('name')!r} wires LINEAR_API_KEY into a third-party action"
-            )
-            trusted_linear_steps += 1
-    assert trusted_linear_steps >= 3, "Expected LINEAR_API_KEY on trusted tracker steps"
+        uses = str(step.get("uses") or "")
+        if not any(secret in env for secret in tracker_secrets):
+            continue
+        assert not uses.startswith("actions/"), (
+            f"Step {step.get('name')!r} wires a tracker credential into a third-party action"
+        )
+        assert not uses.endswith("run-agent"), (
+            f"Step {step.get('name')!r} wires a tracker credential into run-agent"
+        )
+        trusted_secret_steps += 1
+    assert trusted_secret_steps >= 3, "Expected tracker credentials on trusted rf-ci steps"
+    # Positive assertions: the Jira credential pair is wired on the trusted
+    # tracker steps (absorbed REC-64 direction).
+    trusted_jira_steps = 0
+    for step in _iter_steps_from_parsed(w1):
+        env = step.get("env") or {}
+        if "JIRA_EMAIL" in env or "JIRA_API_TOKEN" in env:
+            trusted_jira_steps += 1
+    assert trusted_jira_steps >= 3, "Expected JIRA_EMAIL/JIRA_API_TOKEN on trusted tracker steps"
 
     # 5b. Every step invoking rf-ci commands that hit the tracker/API must set
     #     a GitHub token: the adapters read GH_TOKEN/GITHUB_TOKEN from the
@@ -468,12 +493,14 @@ def test_w1_multi_trigger_linear_intake_invariants() -> None:
 
 
 def test_poller_scheduled_intake_invariants() -> None:
-    """PR 3b (REC-40): the scheduled Linear intake poller no-ops safely on an
-    unconfigured-but-intentional setup, re-checks open/merged-PR idempotency
+    """PR 3b (REC-40) + REC-58: the scheduled tracker intake poller
+    (`tracker-intake-poll.yml`) no-ops safely on an unconfigured-but-
+    intentional setup (github backend, or missing credentials for the
+    configured linear/jira backend), re-checks open/merged-PR idempotency
     before every dispatch, and dispatches W1 ONLY through a GitHub App token
     (GitHub suppresses `workflow_dispatch` created with `secrets.GITHUB_TOKEN`,
     which would silently break the whole poller)."""
-    poll = _load_yaml_if_available(WORKFLOWS_DIR / "linear-intake-poll.yml")
+    poll = _load_yaml_if_available(WORKFLOWS_DIR / "tracker-intake-poll.yml")
 
     # 1. Scheduled + manual triggers.
     on = poll[True] if True in poll else poll["on"]
@@ -486,16 +513,26 @@ def test_poller_scheduled_intake_invariants() -> None:
     #    scheduled runs would double-count the per-tick dispatch cap.
     job = poll["jobs"]["poll-and-dispatch"]
     concurrency = poll.get("concurrency") or job.get("concurrency") or {}
-    assert str(concurrency["group"]) == "linear-intake-poll"
+    assert str(concurrency["group"]) == "tracker-intake-poll"
     assert concurrency["cancel-in-progress"] is True
 
-    # 3. No-op contract: backend != "linear" or missing LINEAR_API_KEY is a
+    # 3. No-op contract: backend == "github" (no poller dispatch:
+    #    tracker_poller_max_dispatch = 0) or missing backend credentials is a
     #    SUCCESSFUL tick (exit 0) with a step-summary note — never a page.
     gate = next(s for s in _iter_steps_from_parsed(poll) if s.get("id") == "gate")
     gate_run = str(gate["run"])
-    assert '!= "linear"' in gate_run
-    assert '-z "$LINEAR_API_KEY"' in gate_run
+    assert '= "github"' in gate_run
+    assert '[ -z "$LINEAR_API_KEY" ]' in gate_run
+    # The Jira credential check must avoid `-o` (shellcheck SC2166): each
+    # secret is tested with its own bracket expression.
+    assert '[ -z "$JIRA_EMAIL" ] || [ -z "$JIRA_API_TOKEN" ]' in gate_run
     assert "GITHUB_STEP_SUMMARY" in gate_run
+    # Secrets referenced by the gate (and the rf-ci steps) go through `env:`
+    # only — never inside `if:` expressions (secrets context is masked there).
+    gate_env = gate.get("env") or {}
+    assert gate_env.get("LINEAR_API_KEY") == "${{ secrets.LINEAR_API_KEY }}"
+    assert gate_env.get("JIRA_EMAIL") == "${{ secrets.JIRA_EMAIL }}"
+    assert gate_env.get("JIRA_API_TOKEN") == "${{ secrets.JIRA_API_TOKEN }}"
     # Downstream steps are gated on the no-op decision, not on a hard exit.
     for step in _iter_steps_from_parsed(poll):
         if step.get("id") in (None, "cfg", "gate"):
@@ -531,8 +568,12 @@ def test_poller_scheduled_intake_invariants() -> None:
     #     (the dispatch step is gated off and would write nothing).
     assert "No dispatchable candidates this tick" in select_run
 
-    # 5. Per-tick cap is consumed from the parsed config, not hardcoded.
-    assert "linear_poller_max_dispatch" in str(select.get("env") or {})
+    # 5. Per-tick cap is consumed from the backend-selected validate-config
+    #    output (REC-57/REC-58), not hardcoded — `MAX_DISPATCH` keeps its
+    #    env-var name and is re-sourced (bash `:-` already respects an
+    #    explicit 0 from the github backend, which the no-op gate excludes).
+    assert "tracker_poller_max_dispatch" in str(select.get("env") or {})
+    assert "linear_poller_max_dispatch" not in str(select.get("env") or {})
 
     # 6. App-token-only dispatch: GITHUB_TOKEN dispatches are silently
     #    suppressed by GitHub.
@@ -629,12 +670,15 @@ _REC41_MIRROR_SITES: dict[str, list[tuple[str, str]]] = {
 
 
 def test_outcome_mirroring_wiring_invariants() -> None:
-    """PR 3c (REC-41): every escalation/approval site calls
+    """PR 3c (REC-41) + REC-58: every escalation/approval site calls
     `tracker-mirror-outcome` unconditionally (the CLI no-ops on an empty
-    linked issue or a non-Linear backend), carries only the tracker
-    credentials a trusted rf-ci step needs, and never wires LINEAR_API_KEY
-    into run-agent or third-party actions. The preflight-pr guards also get
-    the key so a Linear backend can verify linked-issue state."""
+    linked issue or the github backend), carries only the tracker
+    credentials a trusted rf-ci step needs (LINEAR_API_KEY plus the Jira
+    JIRA_EMAIL/JIRA_API_TOKEN pair), and never wires those credentials into
+    run-agent (`with:`/`env:`) or third-party actions. The preflight-pr
+    guards also get the credentials so a tracker backend can verify
+    linked-issue state."""
+    tracker_secrets = ("LINEAR_API_KEY", "JIRA_EMAIL", "JIRA_API_TOKEN")
     for filename, sites in _REC41_MIRROR_SITES.items():
         doc = _load_yaml_if_available(WORKFLOWS_DIR / filename)
         steps = _iter_steps_from_parsed(doc)
@@ -665,31 +709,47 @@ def test_outcome_mirroring_wiring_invariants() -> None:
             )
             assert env.get("LINEAR_API_KEY") == "${{ secrets.LINEAR_API_KEY }}"
 
-        # Credential scoping: LINEAR_API_KEY may appear ONLY in `run:` steps
-        # (trusted rf-ci invocations) — never in a third-party action or the
-        # run-agent composite.
+        # Credential scoping: every tracker secret may appear ONLY in `run:`
+        # steps (trusted rf-ci invocations) — never in a third-party action,
+        # and never in the run-agent composite's `with:`/`env:` either
+        # (a Jira secret leaking from a step carrying no LINEAR_API_KEY
+        # cannot slip past the independent per-secret loop).
+        run_agent_steps = [
+            s for s in steps if str(s.get("uses") or "").endswith("run-agent")
+        ]
         for step in steps:
             env = step.get("env") or {}
-            if "LINEAR_API_KEY" not in env:
-                continue
-            uses = str(step.get("uses") or "")
-            assert not uses.startswith("actions/"), (
-                f"{filename} step {step.get('name')!r} wires LINEAR_API_KEY into a third-party action"
-            )
-            assert not uses.endswith("run-agent"), (
-                f"{filename} step {step.get('name')!r} wires LINEAR_API_KEY into run-agent"
-            )
-            assert uses == "", f"{filename} step {step.get('name')!r} must be a run: step"
-        # Every preflight-pr step carries the key (Linear backend linked-issue
-        # guard) — it fails closed without credentials on a linear backend.
+            for secret in tracker_secrets:
+                if secret not in env:
+                    continue
+                uses = str(step.get("uses") or "")
+                assert not uses.startswith("actions/"), (
+                    f"{filename} step {step.get('name')!r} wires {secret} into a third-party action"
+                )
+                assert not uses.endswith("run-agent"), (
+                    f"{filename} step {step.get('name')!r} wires {secret} into run-agent"
+                )
+                assert uses == "", f"{filename} step {step.get('name')!r} must be a run: step"
+        for secret in tracker_secrets:
+            for step in run_agent_steps:
+                assert secret not in str(step.get("with") or {}), (
+                    f"{filename}: run-agent `with:` must never reference {secret}"
+                )
+                assert secret not in str(step.get("env") or {}), (
+                    f"{filename}: run-agent `env:` must never reference {secret}"
+                )
+        # Every preflight-pr step carries the tracker credentials (tracker
+        # backends fail closed without them on the linked-issue guard).
         preflight_steps = [
             s for s in steps if re.search(r"\bpreflight-pr\b", str(s.get("run") or ""))
         ]
         assert preflight_steps, f"{filename}: expected at least one preflight-pr step"
         for step in preflight_steps:
-            assert "LINEAR_API_KEY" in (step.get("env") or {}), (
-                f"{filename} preflight step {step.get('name')!r} must wire LINEAR_API_KEY"
-            )
+            env = step.get("env") or {}
+            for secret in tracker_secrets:
+                assert secret in env, (
+                    f"{filename} preflight step {step.get('name')!r} must wire {secret}"
+                )
 
     # W4 never mirrors needs-human (its blocked path dismisses + exits 0).
     w4 = _load_yaml_if_available(WORKFLOWS_DIR / "pr-approved.yml")
@@ -701,14 +761,18 @@ def test_outcome_mirroring_wiring_invariants() -> None:
 
 
 def test_watchdog_workflow_linear_sync_and_orphan_sweep_invariants() -> None:
-    """PR 3c (REC-41): W6's scan step carries the tracker credentials, and its
-    step summary surfaces mirror targets/paths plus the orphan sweep report."""
+    """PR 3c (REC-41) + REC-58: W6's scan step carries the tracker
+    credentials (LINEAR_API_KEY plus the Jira JIRA_EMAIL/JIRA_API_TOKEN
+    pair), and its step summary surfaces mirror targets/paths plus the
+    orphan sweep report."""
     doc = _load_yaml_if_available(WORKFLOWS_DIR / "ai-review-watchdog.yml")
     scan = next(
         s for s in _iter_steps_from_parsed(doc) if "watchdog-scan" in str(s.get("run") or "")
     )
     env = scan.get("env") or {}
     assert env.get("LINEAR_API_KEY") == "${{ secrets.LINEAR_API_KEY }}"
+    assert env.get("JIRA_EMAIL") == "${{ secrets.JIRA_EMAIL }}"
+    assert env.get("JIRA_API_TOKEN") == "${{ secrets.JIRA_API_TOKEN }}"
     assert not str(scan.get("uses") or ""), "The scan must stay a trusted run: step"
 
     summary = str(scan["run"])
@@ -745,7 +809,8 @@ def test_w1_claims_issue_before_worker() -> None:
     # Claim REMOVES the ready label (never re-applies it).
     assert '--remove "$READY_LABEL"' in claim_run
     assert '--add "$READY_LABEL"' not in claim_run
-    # Linear claim also mirrors the in-progress state (empty config = no-op).
+    # Claim also mirrors the in-progress state through the backend-agnostic
+    # `tracker_state_in_progress` output (empty config = no-op).
     assert '--state "$STATE_IN_PROGRESS"' in claim_run
     # Claim re-verifies the same guard the worker consumes, and the guard's
     # env wiring carries the tracker credentials (adapter contract).
@@ -753,6 +818,16 @@ def test_w1_claims_issue_before_worker() -> None:
     assert "steps.idempotency.outputs.skip != 'true'" in claim_if
     assert "GH_TOKEN" in (claim.get("env") or {})
     assert "LINEAR_API_KEY" in (claim.get("env") or {})
+    # REC-58: the Jira credential pair rides the same trusted claim step,
+    # and the state mirror consumes the backend-agnostic output (never the
+    # linear-specific one).
+    assert "JIRA_EMAIL" in (claim.get("env") or {})
+    assert "JIRA_API_TOKEN" in (claim.get("env") or {})
+    claim_env = claim.get("env") or {}
+    assert claim_env.get("STATE_IN_PROGRESS") == "${{ steps.cfg.outputs.tracker_state_in_progress }}"
+    assert "TRACKER_BACKEND" not in claim_env, (
+        "The claim step must not branch on the backend in shell (REC-58)"
+    )
 
     # The mirror step keeps its post-PR removal (idempotent no-op after claim)
     # and still never re-applies the ready label.
@@ -1041,19 +1116,20 @@ def test_tailscale_join_is_optional_sha_pinned_and_secret_isolated() -> None:
 
 
 def test_zero_dep_smoke_install_covers_tracker_modules() -> None:
-    """REC-34: the ci.yml `--no-deps` smoke install must import-probe the
-    tracker seam (`tracker.py` + `linear.py`). Defense-in-depth: `rf-ci`'s
-    module-scope imports (`cli.py`) already load both modules today, but this
-    explicit probe keeps the zero-dep guarantee pinned even if those imports
-    ever become lazy."""
+    """REC-34 + REC-58: the ci.yml `--no-deps` smoke install must import-probe
+    the tracker seam (`tracker.py` + `linear.py` + `jira.py`). Defense-in-
+    depth: `rf-ci`'s module-scope imports (`cli.py`) already load all three
+    modules today, but this explicit probe keeps the zero-dep guarantee
+    pinned even if those imports ever become lazy."""
     ci = _load_yaml_if_available(WORKFLOWS_DIR / "ci.yml")
     smoke_steps = [s for s in _iter_steps_from_parsed(ci) if "--no-deps" in str(s.get("run") or "")]
     assert len(smoke_steps) == 1, "Expected exactly one zero-deps smoke-test step in ci.yml"
     run = str(smoke_steps[0]["run"])
     assert "pip install --no-cache-dir --no-deps ." in run
-    assert "import recursion_foundry_ci.tracker, recursion_foundry_ci.linear" in run, (
-        "The --no-deps smoke step must import-probe both tracker modules"
-    )
+    assert (
+        "import recursion_foundry_ci.tracker, recursion_foundry_ci.linear, "
+        "recursion_foundry_ci.jira" in run
+    ), "The --no-deps smoke step must import-probe all three tracker modules"
 
 
 def test_deploy_arc_yaml_manifests_parse_cleanly() -> None:
