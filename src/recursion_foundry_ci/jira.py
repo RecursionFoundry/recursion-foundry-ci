@@ -25,6 +25,14 @@ write/transition endpoint) map HTTP 404 to `JiraNotFoundError`, because
 there the 404 IS the issue. A 404 on the search endpoint
 (`/rest/api/3/search/jql`) indicates a bad `base_url`/server, not a missing
 issue, and raises plain `JiraAPIError`.
+
+Jira also hides auth death (verified live against Jira Cloud): the search
+endpoint answers an INVALID Basic credential with HTTP 200 and an EMPTY
+issues list (fail-open intake), and issue-rooted endpoints report
+no-permission as HTTP 404 (indistinguishable from a deleted issue).
+`GET /rest/api/3/myself` is the only read that answers 401/403 correctly,
+so `verify_credentials()` exists as the explicit fail-closed auth probe,
+raising `JiraAuthError` on a rejected credential.
 """
 
 from __future__ import annotations
@@ -213,6 +221,34 @@ class JiraNotFoundError(JiraAPIError, TrackerNotFoundError):
         body: str | None = None,
     ) -> None:
         super().__init__(message, status_code=404, url=url, body=body)
+
+
+class JiraAuthError(JiraAPIError):
+    """Raised when the Jira credential itself is rejected (HTTP 401/403).
+
+    Dedicated type (not plain `JiraAPIError`) so callers can distinguish a
+    dead/revoked API token from any other API failure, because the REST v3
+    endpoints otherwise hide auth death: `POST /rest/api/3/search/jql`
+    answers an INVALID Basic credential with HTTP 200 and an EMPTY issues
+    list (verified live against Jira Cloud — `list_ready_issues` would
+    return `[]` and the poller would silently idle), and issue-rooted
+    endpoints report no-permission as HTTP 404 (indistinguishable from a
+    deleted issue). Only `GET /rest/api/3/myself` answers 401/403 on bad
+    auth, so this error is raised exclusively by `verify_credentials` and
+    carries the disambiguating HTTP status (`status_code` is REQUIRED, so
+    an auth rejection can never masquerade as a status-less transport
+    failure).
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int,
+        url: str | None = None,
+        body: str | None = None,
+    ) -> None:
+        super().__init__(message, status_code=status_code, url=url, body=body)
 
 
 def _translate_issue_404(exc: JiraAPIError, trimmed: str) -> NoReturn:
@@ -575,6 +611,49 @@ class UrllibJiraClient:
                 url=url,
             )
         return decoded
+
+    def verify_credentials(self) -> str:
+        """One-shot auth probe against `GET /rest/api/3/myself` (fail-closed).
+
+        Returns the credential's own `accountId` on success. Exists because
+        every other read path fails OPEN on dead auth: the JQL search
+        endpoint answers an INVALID Basic credential with HTTP 200 and an
+        empty `issues` list (so `list_ready_issues` would return `[]` and a
+        scheduled poller would silently idle), while issue-rooted endpoints
+        report no-permission as HTTP 404 (`JiraNotFoundError` —
+        indistinguishable from a deleted issue). `GET /rest/api/3/myself` is
+        the disambiguator: it answers HTTP 401 on bad auth correctly. On
+        401/403 this raises `JiraAuthError` with an auth-specific message;
+        every other failure (network, 5xx, malformed payload) raises inside
+        the normal `JiraAPIError` hierarchy. `myself` is same-origin, so the
+        hardened opener applies unchanged (HTTPS-only, no cross-origin
+        Authorization forwarding) and the credential never appears in any
+        exception message.
+        """
+        url = f"{self._base_url}/rest/api/3/myself"
+        try:
+            payload = self._request(method="GET", url=url)
+        except JiraAPIError as exc:
+            if exc.status_code in (401, 403):
+                raise JiraAuthError(
+                    f"Jira credential rejected by {url} with HTTP {exc.status_code}; "
+                    "check JIRA_EMAIL / JIRA_API_TOKEN against the configured "
+                    "[jira] site (failing closed: Jira's search endpoint answers "
+                    "a dead token with an empty 200, so intake must not proceed)",
+                    status_code=exc.status_code,
+                    url=url,
+                    body=exc.body,
+                ) from exc
+            raise
+        assert payload is not None  # `_request` raises on empty reads
+        raw_account_id = payload.get("accountId")
+        if not isinstance(raw_account_id, str) or not raw_account_id.strip():
+            # A missing/blank/non-string accountId means the payload is not
+            # the identity document we probed for: fail closed rather than
+            # return "" (which would silently match nothing in caller-side
+            # identity comparisons).
+            raise JiraAPIError(f"Jira API {url} response must carry a non-blank accountId")
+        return raw_account_id.strip()
 
     def _issue_ref(self, issue_id: str) -> str:
         """Trim and percent-encode an issue reference as one path segment.
