@@ -9,10 +9,13 @@ from pathlib import Path
 import pytest
 
 from recursion_foundry_ci.cli import run_cli, write_github_outputs
-from recursion_foundry_ci.jira import JiraAPIError, JiraNotFoundError
+from recursion_foundry_ci.jira import JiraAPIError, JiraAuthError, JiraNotFoundError
 from recursion_foundry_ci.linear import LinearAPIError, LinearNotFoundError
 from recursion_foundry_ci.markers import MARKER_DEFERRED_WORKFLOWS
-from recursion_foundry_ci.tracker import TrackerAPIError
+from recursion_foundry_ci.tracker import (
+    IssueTrackerClient,
+    TrackerAPIError,
+)
 from tests.conftest import FakeGitHubClient, FakeIssueTrackerClient, make_tracker_issue
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -23,7 +26,7 @@ def _invoke(
     argv: list[str],
     *,
     client: FakeGitHubClient | None = None,
-    tracker_client: FakeIssueTrackerClient | None = None,
+    tracker_client: IssueTrackerClient | None = None,
     stdin_text: str = "",
 ) -> tuple[int, str, str]:
     inp = io.StringIO(stdin_text)
@@ -2402,6 +2405,159 @@ def test_cli_jira_tracker_mirror_outcome(
     )
     assert code == 1
     assert "project_key" in err
+
+
+# ---------------------------------------------------------------------------
+# REC-77: tracker-list-ready fail-closed Jira auth probe
+# ---------------------------------------------------------------------------
+
+
+def test_cli_jira_list_ready_probe_runs_once_and_listing_succeeds(
+    fake_tracker: FakeIssueTrackerClient,
+    tmp_path: Path,
+) -> None:
+    """REC-77: the probe runs exactly once per invocation, then listing proceeds."""
+    jira_cfg = str(_write_jira_cfg(tmp_path))
+    fake_tracker.issues["PROJ-70"] = make_tracker_issue(
+        "PROJ-70", labels=("ready-for-work",), state_type="new"
+    )
+    code, out, err = _invoke(
+        ["--config", jira_cfg, "tracker-list-ready"],
+        tracker_client=fake_tracker,
+    )
+    assert code == 0, err
+    assert fake_tracker.verify_credentials_calls == ["jira-worker-account-id"]
+    assert json.loads(out)["count"] == 1
+
+    # A second invocation probes again (exactly once per tick, never cached
+    # across invocations — a token can be revoked between ticks).
+    code, _out, _err = _invoke(
+        ["--config", jira_cfg, "tracker-list-ready"],
+        tracker_client=fake_tracker,
+    )
+    assert code == 0
+    assert fake_tracker.verify_credentials_calls == [
+        "jira-worker-account-id",
+        "jira-worker-account-id",
+    ]
+
+
+def test_cli_jira_list_ready_probe_failure_aborts_listing(
+    fake_tracker: FakeIssueTrackerClient,
+    tmp_path: Path,
+) -> None:
+    """REC-77: a dead token fails the tick loudly BEFORE any listing."""
+    jira_cfg = str(_write_jira_cfg(tmp_path))
+    fake_tracker.issues["PROJ-70"] = make_tracker_issue(
+        "PROJ-70", labels=("ready-for-work",), state_type="new"
+    )
+    fake_tracker.errors["verify_credentials"] = JiraAuthError(
+        "Jira credential rejected ... HTTP 401; check JIRA_EMAIL / JIRA_API_TOKEN",
+        status_code=401,
+    )
+    code, _out, err = _invoke(
+        ["--config", jira_cfg, "tracker-list-ready"],
+        tracker_client=fake_tracker,
+    )
+    assert code == 1
+    assert "HTTP 401" in err
+    assert "Traceback" not in err
+    # No listing happened: the poller tick failed loudly instead of idling
+    # on an empty (fail-open) result.
+    assert fake_tracker.ready_listed_labels == []
+
+
+def test_cli_jira_list_ready_probe_identity_mismatch_fails_closed(
+    fake_tracker: FakeIssueTrackerClient,
+    tmp_path: Path,
+) -> None:
+    """REC-77: a probe from the WRONG accountId fails closed, naming both ids."""
+    jira_cfg = str(_write_jira_cfg(tmp_path))
+    fake_tracker.issues["PROJ-70"] = make_tracker_issue(
+        "PROJ-70", labels=("ready-for-work",), state_type="new"
+    )
+    fake_tracker.verify_account_id = "wrong-account-id"
+    code, _out, err = _invoke(
+        ["--config", jira_cfg, "tracker-list-ready"],
+        tracker_client=fake_tracker,
+    )
+    assert code == 1
+    assert "wrong-account-id" in err
+    assert "jira-worker-account-id" in err
+    assert "Traceback" not in err
+    # No listing happened: comment-authorship checks depend on this identity.
+    assert fake_tracker.ready_listed_labels == []
+
+
+def test_cli_jira_list_ready_real_client_probe_route_counts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REC-77 routed-transport check: exactly one /myself probe per tick, and
+    a probe failure aborts BEFORE any search request is issued."""
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+
+    from recursion_foundry_ci.jira import UrllibJiraClient
+    from tests.test_jira import MYSELF_ROUTE, SEARCH_ROUTE, _FakeResponse
+
+    calls: list[urllib.request.Request] = []
+
+    def fake_open(req: urllib.request.Request) -> _FakeResponse:
+        calls.append(req)
+        key = f"{req.get_method()} {urllib.parse.urlsplit(req.full_url).path}"
+        if key == MYSELF_ROUTE:
+            return _FakeResponse({"accountId": "jira-worker-account-id"})
+        if key == SEARCH_ROUTE:
+            return _FakeResponse({"issues": [], "isLast": True})
+        raise AssertionError(f"Unexpected request: {key}")
+
+    client = UrllibJiraClient(
+        email="worker@example.com",
+        api_token="t0ken",
+        base_url="https://jira.example.com",
+        project_key="PROJ",
+    )
+    monkeypatch.setattr(client, "_open", fake_open)
+    jira_cfg = str(_write_jira_cfg(tmp_path))
+    code, out, err = _invoke(
+        ["--config", jira_cfg, "tracker-list-ready"],
+        tracker_client=client,
+    )
+    assert code == 0, err
+    route_keys = [f"{req.get_method()} {urllib.parse.urlsplit(req.full_url).path}" for req in calls]
+    assert route_keys.count(MYSELF_ROUTE) == 1
+    assert route_keys.count(SEARCH_ROUTE) == 1
+
+    # Dead token: the /myself route answers 401 -> the tick aborts and the
+    # search route is never hit.
+    dead_calls: list[urllib.request.Request] = []
+
+    def dead_open(req: urllib.request.Request) -> _FakeResponse:
+        dead_calls.append(req)
+        raise urllib.error.HTTPError(
+            req.full_url, 401, "Unauthorized", {}, io.BytesIO(b"Unauthorized")
+        )
+
+    dead_client = UrllibJiraClient(
+        email="worker@example.com",
+        api_token="t0ken",
+        base_url="https://jira.example.com",
+        project_key="PROJ",
+    )
+    monkeypatch.setattr(dead_client, "_open", dead_open)
+    code, _out, err = _invoke(
+        ["--config", jira_cfg, "tracker-list-ready"],
+        tracker_client=dead_client,
+    )
+    assert code == 1
+    assert "HTTP 401" in err
+    dead_routes = [
+        f"{req.get_method()} {urllib.parse.urlsplit(req.full_url).path}" for req in dead_calls
+    ]
+    assert dead_routes.count(MYSELF_ROUTE) == 1
+    assert SEARCH_ROUTE not in dead_routes
 
 
 def test_cli_jira_watchdog_scan_orphan_sweep_and_failures(

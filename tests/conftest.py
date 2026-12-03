@@ -374,6 +374,20 @@ class FakeIssueTrackerClient:
             updates["is_open"] = resolved_type in ("backlog", "unstarted", "started")
         self.issues[issue_id] = replace(self.issues[issue_id], **updates)
 
+    # REC-77 auth-probe fake: `verify_account_id` is the accountId the probe
+    # reports (default matches `_write_jira_cfg`'s worker_author_id so
+    # existing Jira CLI tests keep passing the identity gate); the call log
+    # lets CLI tests assert the probe runs exactly once per invocation and
+    # aborts listing on failure.
+    verify_account_id: str = "jira-worker-account-id"
+    verify_credentials_calls: list[str] = field(default_factory=list)
+
+    def verify_credentials(self) -> str:
+        """Mirror `UrllibJiraClient.verify_credentials` (REC-77 auth gate)."""
+        self._maybe_fail("verify_credentials")
+        self.verify_credentials_calls.append(self.verify_account_id)
+        return self.verify_account_id
+
 
 def make_tracker_issue(
     identifier: str,

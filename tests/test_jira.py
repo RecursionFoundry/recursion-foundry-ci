@@ -25,6 +25,7 @@ from recursion_foundry_ci import markers
 from recursion_foundry_ci._http import _SameOriginRedirectHandler
 from recursion_foundry_ci.jira import (
     JiraAPIError,
+    JiraAuthError,
     JiraNotFoundError,
     UrllibJiraClient,
     adf_to_text,
@@ -46,6 +47,7 @@ ISSUE_ROUTE = "GET /rest/api/3/issue/REC-42"
 COMMENTS_ROUTE = "GET /rest/api/3/issue/REC-42/comment"
 SEARCH_ROUTE = "POST /rest/api/3/search/jql"
 COMMENT_POST_ROUTE = "POST /rest/api/3/issue/REC-42/comment"
+MYSELF_ROUTE = "GET /rest/api/3/myself"
 ISSUE_PUT_ROUTE = "PUT /rest/api/3/issue/REC-42"
 TRANSITIONS_ROUTE = "GET /rest/api/3/issue/REC-42/transitions"
 TRANSITION_POST_ROUTE = "POST /rest/api/3/issue/REC-42/transitions"
@@ -663,6 +665,86 @@ def test_non_object_json_envelope_fails_closed(monkeypatch: pytest.MonkeyPatch) 
     client = _patch_client(monkeypatch, lambda req: _FakeResponse([1, 2]))
     with pytest.raises(JiraAPIError, match="non-object JSON payload"):
         client.get_issue("REC-42")
+
+
+# ---------------------------------------------------------------------------
+# verify_credentials auth probe (REC-77)
+# ---------------------------------------------------------------------------
+
+
+def test_verify_credentials_returns_account_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[Any] = []
+    client = _routed_client(
+        monkeypatch,
+        {MYSELF_ROUTE: {"accountId": "712020:abc123"}},
+        calls,
+    )
+    assert client.verify_credentials() == "712020:abc123"
+    # Exactly one request, a GET to the same-origin /myself path, carrying
+    # the Basic credential.
+    assert len(calls) == 1
+    assert _route_key(calls[0]) == MYSELF_ROUTE
+    assert _header(calls[0], "Authorization") == AUTH
+
+
+def test_verify_credentials_401_fails_closed_with_auth_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_urlopen(req: Any) -> Any:
+        raise _http_error(req, 401, b"Unauthorized")
+
+    client = _patch_client(monkeypatch, fake_urlopen)
+    with pytest.raises(JiraAuthError, match="credential rejected") as excinfo:
+        client.verify_credentials()
+    assert excinfo.value.status_code == 401
+    assert isinstance(excinfo.value, JiraAPIError)
+    rendered = str(excinfo.value)
+    assert "HTTP 401" in rendered
+    # The credential itself must never leak into the message.
+    assert TOKEN not in rendered
+    assert AUTH not in rendered
+
+
+def test_verify_credentials_403_fails_closed_with_auth_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_urlopen(req: Any) -> Any:
+        raise _http_error(req, 403, b"Forbidden")
+
+    client = _patch_client(monkeypatch, fake_urlopen)
+    with pytest.raises(JiraAuthError, match="HTTP 403") as excinfo:
+        client.verify_credentials()
+    assert excinfo.value.status_code == 403
+
+
+def test_verify_credentials_non_auth_error_stays_plain_api_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Only 401/403 mean "dead credential"; a 5xx (or any other failure)
+    # re-raises inside the normal JiraAPIError hierarchy, NOT JiraAuthError.
+    def fake_urlopen(req: Any) -> Any:
+        raise _http_error(req, 500, b"internal error")
+
+    client = _patch_client(monkeypatch, fake_urlopen)
+    with pytest.raises(JiraAPIError, match="HTTP 500") as excinfo:
+        client.verify_credentials()
+    assert not isinstance(excinfo.value, JiraAuthError)
+
+
+def test_verify_credentials_missing_account_id_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _routed_client(monkeypatch, {MYSELF_ROUTE: {"displayName": "x"}}, [])
+    with pytest.raises(JiraAPIError, match="non-blank accountId"):
+        client.verify_credentials()
+
+
+def test_verify_credentials_blank_account_id_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _routed_client(monkeypatch, {MYSELF_ROUTE: {"accountId": "  "}}, [])
+    with pytest.raises(JiraAPIError, match="non-blank accountId"):
+        client.verify_credentials()
 
 
 def test_error_messages_are_secret_free(monkeypatch: pytest.MonkeyPatch) -> None:

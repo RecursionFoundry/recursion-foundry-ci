@@ -1423,6 +1423,30 @@ def run_cli(
             if args.limit < 0:
                 raise ValueError(f"--limit must be non-negative, got {args.limit}")
             tracker = get_tracker(config, args.repo)
+            if config.tracker.backend == "jira":
+                # REC-77 fail-closed auth gate (the poller's tick probe):
+                # Jira's JQL search answers a DEAD Basic credential with
+                # HTTP 200 and an empty issues list, and issue-rooted
+                # endpoints report no-permission as HTTP 404 — listing alone
+                # cannot detect auth death, so a scheduled poller would
+                # silently idle instead of alarming. `verify_credentials`
+                # probes `GET /rest/api/3/myself` (the one endpoint that
+                # answers 401 on bad auth) exactly once per invocation. When
+                # [jira].worker_author_id is configured, the probe's
+                # accountId must match it: comment-authorship checks
+                # (markers.py) compare that identity, so a token belonging
+                # to the WRONG account must fail this tick closed, never
+                # list issues. The linear path is untouched (Linear answers
+                # bad bearer keys with a real HTTP 401 on every endpoint).
+                account_id = tracker.verify_credentials()
+                expected_account_id = config.jira.worker_author_id
+                if expected_account_id and account_id != expected_account_id:
+                    raise JiraAPIError(
+                        f"Jira credential accountId {account_id!r} does not match "
+                        f"configured [jira].worker_author_id "
+                        f"{expected_account_id!r}; failing closed "
+                        "(comment-authorship checks depend on this identity)"
+                    )
             ready_issues = tracker.list_ready_issues(
                 config.labels.ready_for_work,
                 limit=args.limit,

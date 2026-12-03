@@ -30,6 +30,12 @@ jobs:
   watchdog:
     name: Scan for dead-ended review loops (W6)
     runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
+    env:
+      # REC-73: switchable config file for every trusted rf-ci step in this
+      # job (repo variable RF_CI_CONFIG_PATH, admin-set only); unset -> the
+      # shipped default at the repo root. rf-ci also honors $RF_CI_CONFIG
+      # natively when --config is omitted.
+      RF_CI_CONFIG: ${{ vars.RF_CI_CONFIG_PATH || '.agentic-ci.toml' }}
     timeout-minutes: 20
     permissions:
       contents: read
@@ -72,7 +78,7 @@ jobs:
           HITL_WEBHOOK_URL: ${{ secrets.HITL_WEBHOOK_URL }}
         run: |
           set -euo pipefail
-          CMD=(rf-ci --config .agentic-ci.toml --github-output "$GITHUB_OUTPUT" watchdog-scan --repo "$GH_REPO")
+          CMD=(rf-ci --config "$RF_CI_CONFIG" --github-output "$GITHUB_OUTPUT" watchdog-scan --repo "$GH_REPO")
           if [ "$DRY_RUN" = "true" ]; then
             CMD+=(--dry-run)
           fi
@@ -137,6 +143,6 @@ jobs:
           HITL_WEBHOOK_URL: ${{ secrets.HITL_WEBHOOK_URL }}
         run: |
           set -euo pipefail
-          rf-ci --config .agentic-ci.toml hitl-notify \
+          rf-ci --config "$RF_CI_CONFIG" hitl-notify \
             "Review-loop watchdog (W6) scan failed — review loop backstop requires attention. Run: ${RUN_URL}" \
             --repo "$GH_REPO" || true
