@@ -1,6 +1,8 @@
 # QA-orchestration configuration for recursion-foundry-ci (Jira backend).
 #
-# Select with `--config .agentic-ci.qa.toml` or `RF_CI_CONFIG=.agentic-ci.qa.toml`.
+# Select with `--config .agentic-ci.qa.toml` / `RF_CI_CONFIG=.agentic-ci.qa.toml`
+# (CLI), or the repo variable `RF_CI_CONFIG_PATH=.agentic-ci.qa.toml`
+# (GitHub Actions switch — repo-relative, no leading `/`).
 # The default `.agentic-ci.toml` stays on the Linear backend; this file
 # switches intake/mirroring/watchdog to the QA Testing project on the
 # truevibedc.atlassian.net Jira Cloud site. Credentials come from the
@@ -67,8 +69,7 @@ protected_paths = [
   "^\\.github/",
   "^\\.opencode/",
   "^\\.gitleaks\\.toml$",
-  "^\\.agentic-ci\\.toml$",
-  "^\\.agentic-ci\\.qa\\.toml$",
+  "^\\.agentic-ci(?:\\.[^/]+)?\\.toml$",
 ]
 
 [agent]

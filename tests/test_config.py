@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from recursion_foundry_ci.config import ConfigError, load_config, parse_config
+from recursion_foundry_ci.protected_paths import find_protected_path_violations
 
 
 def test_load_repo_example_and_dogfood_configs() -> None:
@@ -24,7 +25,7 @@ def test_load_repo_example_and_dogfood_configs() -> None:
         "^\\.github/",
         "^\\.opencode/",
         "^\\.gitleaks\\.toml$",
-        "^\\.agentic-ci\\.toml$",
+        "^\\.agentic-ci(?:\\.[^/]+)?\\.toml$",
     )
     assert dogfood.checks.required == ("Guardrails", "Secret Scan")
     assert dogfood.to_dict()["repo"]["default_branch"] == "main"
@@ -44,14 +45,64 @@ def test_load_qa_dogfood_config_tracks_jira_backend() -> None:
     assert qa.tracker.backend == "jira"
     assert qa.jira.base_url == "https://truevibedc.atlassian.net"
     assert qa.jira.project_key == "KAN"
-    # Jira labels cannot contain spaces; the intake label must stay space-free.
-    assert " " not in qa.labels.ready_for_work
-    # Every variant config must self-protect: `.agentic-ci.qa.toml` (and any
-    # sibling variant) must be matched as a protected path by the QA config
-    # itself — patterns are regexes with escaped dots, so assert semantically.
-    assert any(
-        re.fullmatch(pattern, ".agentic-ci.qa.toml") for pattern in qa.security.protected_paths
-    )
+
+    # Jira labels cannot contain spaces (Jira's label API rejects them with
+    # HTTP 400 — see the label-constraint note in .agentic-ci.example.toml),
+    # so every label the loop mutates — not just the intake label — must
+    # stay a space-free token.
+    for label in (
+        qa.labels.ready_for_work,
+        qa.labels.ai_pr,
+        qa.labels.review_requested,
+        qa.labels.review_pending,
+        qa.labels.approved,
+        qa.labels.needs_human,
+        qa.labels.workflow_changes,
+        *qa.labels.container_labels,
+    ):
+        assert " " not in label, f"Jira label {label!r} must be space-free"
+
+
+# Every `.agentic-ci*.toml` variant the repo ships (or may add at the root):
+# each active config must fail-closed-protect the whole family.
+_VARIANT_TOMLS = (
+    ".agentic-ci.toml",
+    ".agentic-ci.qa.toml",
+    ".agentic-ci.example.toml",
+    ".agentic-ci.staging.toml",
+)
+
+
+def test_agentic_ci_variant_tomls_are_protected_paths() -> None:
+    """Every shipped config must protect ALL root-level `.agentic-ci*.toml`
+    variants, including itself — asserted through the production scanner.
+
+    Regression guard for the broadened-pattern shape: `^\\.agentic-ci\\..*\\.
+    toml$` requires TWO dots after `agentic-ci`, so it matches
+    `.agentic-ci.qa.toml` but NOT `.agentic-ci.toml` itself — while the
+    dogfood config was active, an agent-authored PR editing
+    `.agentic-ci.toml` (emptying protected_paths, weakening
+    [checks].required, swapping [bots]/[hitl]) would have sailed past the
+    W1/W3 protected-path scanners into auto-merge.
+
+    Assertions go through find_protected_path_violations — the code the
+    W1/W3 scanners actually run (re.search over normalized repo-relative
+    paths) — rather than ad-hoc regex calls that can diverge from
+    enforcement semantics.
+    """
+    root = Path(__file__).resolve().parent.parent
+    # Nested lookalikes must stay clean: the `[^/]+` guard keeps the pattern
+    # from crossing a directory boundary, so `.agentic-ci.foo/bar.toml` (a
+    # config in a subdir) is not a root-relative config-path match.
+    negatives = ("README.md", "src/recursion_foundry_ci/config.py", ".agentic-ci.foo/bar.toml")
+    for name in (".agentic-ci.toml", ".agentic-ci.qa.toml", ".agentic-ci.example.toml"):
+        cfg = load_config(root / name)
+        result = find_protected_path_violations(
+            [*_VARIANT_TOMLS, *negatives], cfg.security.protected_paths
+        )
+        assert result.violations == _VARIANT_TOMLS, (
+            f"{name}: expected exactly {_VARIANT_TOMLS} as violations, got {result.violations!r}"
+        )
 
 
 def test_parse_empty_config_uses_defaults() -> None:
@@ -138,7 +189,7 @@ def test_missing_security_section_gets_hardened_defaults() -> None:
         "^\\.github/",
         "^\\.opencode/",
         "^\\.gitleaks\\.toml$",
-        "^\\.agentic-ci\\.toml$",
+        "^\\.agentic-ci(?:\\.[^/]+)?\\.toml$",
     )
 
 

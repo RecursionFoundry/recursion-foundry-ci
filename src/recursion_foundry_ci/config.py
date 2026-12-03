@@ -111,7 +111,7 @@ class SecurityConfig:
         r"^\.github/",
         r"^\.opencode/",
         r"^\.gitleaks\.toml$",
-        r"^\.agentic-ci\.toml$",
+        r"^\.agentic-ci(?:\.[^/]+)?\.toml$",
     )
 
 
