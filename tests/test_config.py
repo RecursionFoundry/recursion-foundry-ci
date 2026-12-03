@@ -45,6 +45,15 @@ def test_load_qa_dogfood_config_tracks_jira_backend() -> None:
     assert qa.tracker.backend == "jira"
     assert qa.jira.base_url == "https://truevibedc.atlassian.net"
     assert qa.jira.project_key == "KAN"
+    # Pin the full workflow state machine and intake category allowlist so
+    # drift cannot silently strand W6 re-queued issues (state_ready must map
+    # to a `new`-category status in KAN, matching intake_allowed_state_categories).
+    assert qa.jira.state_ready == "To Do"
+    assert qa.jira.state_in_progress == "In Progress"
+    assert qa.jira.state_in_review == "In Review"
+    assert qa.jira.state_needs_human == "Needs Human"
+    assert qa.jira.state_done == "Done"
+    assert qa.jira.intake_allowed_state_categories == ("new",)
 
     # Jira labels cannot contain spaces (Jira's label API rejects them with
     # HTTP 400 — see the label-constraint note in .agentic-ci.example.toml),
@@ -61,16 +70,6 @@ def test_load_qa_dogfood_config_tracks_jira_backend() -> None:
         *qa.labels.container_labels,
     ):
         assert " " not in label, f"Jira label {label!r} must be space-free"
-
-
-# Every `.agentic-ci*.toml` variant the repo ships (or may add at the root):
-# each active config must fail-closed-protect the whole family.
-_VARIANT_TOMLS = (
-    ".agentic-ci.toml",
-    ".agentic-ci.qa.toml",
-    ".agentic-ci.example.toml",
-    ".agentic-ci.staging.toml",
-)
 
 
 def test_agentic_ci_variant_tomls_are_protected_paths() -> None:
@@ -91,17 +90,22 @@ def test_agentic_ci_variant_tomls_are_protected_paths() -> None:
     enforcement semantics.
     """
     root = Path(__file__).resolve().parent.parent
+    shipped = tuple(sorted(p.name for p in root.glob(".agentic-ci*.toml")))
+    assert {".agentic-ci.toml", ".agentic-ci.qa.toml", ".agentic-ci.example.toml"}.issubset(shipped)
+    # Include a synthetic future variant alongside every shipped root config.
+    expected_protected = (*shipped, ".agentic-ci.staging.toml")
     # Nested lookalikes must stay clean: the `[^/]+` guard keeps the pattern
     # from crossing a directory boundary, so `.agentic-ci.foo/bar.toml` (a
     # config in a subdir) is not a root-relative config-path match.
     negatives = ("README.md", "src/recursion_foundry_ci/config.py", ".agentic-ci.foo/bar.toml")
-    for name in (".agentic-ci.toml", ".agentic-ci.qa.toml", ".agentic-ci.example.toml"):
+    for name in shipped:
         cfg = load_config(root / name)
         result = find_protected_path_violations(
-            [*_VARIANT_TOMLS, *negatives], cfg.security.protected_paths
+            [*expected_protected, *negatives], cfg.security.protected_paths
         )
-        assert result.violations == _VARIANT_TOMLS, (
-            f"{name}: expected exactly {_VARIANT_TOMLS} as violations, got {result.violations!r}"
+        assert result.violations == expected_protected, (
+            f"{name}: expected exactly {expected_protected} as violations, "
+            f"got {result.violations!r}"
         )
 
 

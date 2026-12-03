@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -157,6 +158,38 @@ def test_expected_workflows_and_support_files_exist() -> None:
     assert (OPENCODE_DIR / "agents" / "reviewer.md").is_file()
     assert (OPENCODE_DIR / "skills" / "pr-review" / "SKILL.md").is_file()
     assert (OPENCODE_DIR / "skills" / "batch-fix" / "SKILL.md").is_file()
+
+
+def test_project_opencode_config_is_not_tracked() -> None:
+    """No project-level opencode.json(c) may be committed to the repo.
+
+    OpenCode deep-merges project-level config over `OPENCODE_CONFIG_CONTENT`,
+    and `run-agent` copies the control-plane `.opencode/` verbatim into the
+    sandbox. A committed `.opencode/opencode.json` (e.g. carrying local MCP
+    servers) would silently inject those servers into every CI agent run,
+    violating tracker isolation. Developers may still keep an untracked local
+    copy; only tracked files fail this guard.
+    """
+    candidates = (
+        ".opencode/opencode.json",
+        ".opencode/opencode.jsonc",
+        "opencode.json",
+        "opencode.jsonc",
+        ".opencode.json",
+        ".opencode.jsonc",
+    )
+    proc = subprocess.run(  # noqa: S603 - fixed argv, no shell
+        ["git", "ls-files", "--", *candidates],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    tracked = [line for line in proc.stdout.splitlines() if line.strip()]
+    assert tracked == [], (
+        f"Project-level OpenCode config must never be tracked in git (found: {tracked}); "
+        ".opencode/opencode.ci.template.json is the sole authority for CI agent config"
+    )
 
 
 def test_workflows_and_actions_parse_cleanly_and_have_no_id_token_write() -> None:
