@@ -1,0 +1,85 @@
+# QA-orchestration configuration for recursion-foundry-ci (Jira backend).
+#
+# Select with `--config .agentic-ci.qa.toml` / `RF_CI_CONFIG=.agentic-ci.qa.toml`
+# (CLI), or the repo variable `RF_CI_CONFIG_PATH=.agentic-ci.qa.toml`
+# (GitHub Actions switch — repo-relative, no leading `/`).
+# The default `.agentic-ci.toml` stays on the Linear backend; this file
+# switches intake/mirroring/watchdog to the QA Testing project on the
+# truevibedc.atlassian.net Jira Cloud site. Credentials come from the
+# environment: JIRA_EMAIL and JIRA_API_TOKEN (held in the host secret
+# manager; never committed to this repository).
+
+[repo]
+default_branch = "main"
+branch_prefix = "agent/issue-"
+allow_fork_prs = false
+
+[tracker]
+# Jira backend: the scheduled poller (tracker-intake-poll.yml) dispatches W1
+# for issues in the QA Testing project carrying the ready-for-work label.
+backend = "jira"
+
+[jira]
+base_url = "https://truevibedc.atlassian.net"
+project_key = "KAN"
+# Stable worker identity for comment-authorship checks: the accountId of the
+# API-token identity (verified via `GET /rest/api/3/myself`), so agent-posted
+# comments authored through the token are recognized as the worker's.
+worker_author_id = "557058:bb137723-107d-495e-942c-79ad416a8ad7"
+state_in_progress = "In Progress"
+state_in_review = "In Review"
+state_needs_human = "Needs Human"
+state_done = "Done"
+# Dispatchable intake state: "To Do" is a `new`-category status on KAN.
+state_ready = "To Do"
+
+[bots]
+worker_login = "storytime-opencode-worker[bot]"
+reviewer_login = "storytime-reviewer[bot]"
+commit_author_name = "storytime-opencode-worker[bot]"
+commit_author_email = "storytime-opencode-worker[bot]@users.noreply.github.com"
+
+[labels]
+# Jira labels cannot contain spaces, so the intake label is a space-free token
+# (unlike the Linear "Ready for work" label in the default config).
+ready_for_work = "ready-for-work"
+ai_pr = "ai-pr"
+review_requested = "ai-review-requested"
+review_pending = "ai-review-pending"
+approved = "ai-approved"
+needs_human = "needs-human"
+workflow_changes = "workflow-changes"
+container_labels = ["epic", "initiative"]
+
+[checks]
+required = ["Guardrails", "Secret Scan"]
+green_conclusions = ["success", "neutral", "skipped"]
+poll_interval_seconds = 15
+poll_timeout_seconds = 1800
+
+[limits]
+review_no_verdict_retries = 2
+ci_fix_retries = 2
+review_round_limit = 7
+watchdog_grace_minutes = 180
+watchdog_max_prs = 25
+
+[security]
+protected_paths = [
+  "^\\.github/",
+  "^\\.opencode/",
+  "^\\.gitleaks\\.toml$",
+  "^\\.agentic-ci(?:\\.[^/]+)?\\.toml$",
+]
+
+[agent]
+runtime = "opencode"
+model = ""
+timeout_minutes = 120
+
+[hitl]
+# Slack HITL backend inherited from the default config; swap to another
+# backend if the QA workflow should ask humans elsewhere.
+backend = "slack"
+slack_allowed_user_ids = ["U0CN4NYL2H4"]
+question_timeout_seconds = 5400

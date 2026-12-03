@@ -24,3 +24,6 @@ htmlcov/
 *.swo
 .vscode/
 .idea/
+
+# Playwright MCP output (screenshots, console logs, page snapshots)
+.playwright-mcp/
