@@ -60,6 +60,12 @@ class WatchdogCandidateEvaluation:
     # Populated only when a tracker mirror was attempted and failed
     # (fail-loud: the scan run exits non-zero via `mutation_errors`).
     tracker_mirror_error: str | None = None
+    # REC-88: True when the candidate's head cannot be merged into its base
+    # (REST `mergeable: false` / `mergeable_state: "dirty"`, or the GraphQL
+    # `CONFLICTING`/`DIRTY` enums). Surfaced in the flag comment so the
+    # escalation points at the merge conflict itself instead of a suspected
+    # webhook/event-delivery outage.
+    mergeable_conflicting: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -81,6 +87,7 @@ class WatchdogCandidateEvaluation:
             "fetch_error": self.fetch_error,
             "linked_issue_id": self.linked_issue_id,
             "tracker_mirror_error": self.tracker_mirror_error,
+            "mergeable_conflicting": self.mergeable_conflicting,
         }
 
 
@@ -184,6 +191,25 @@ def _format_recent_runs(runs: Sequence[dict[str, Any]], limit: int = 5) -> tuple
     return tuple(lines)
 
 
+def _pr_merge_conflict(pr_data: dict[str, Any]) -> bool:
+    """True when the PR head cannot be merged into its base branch (REC-88).
+
+    Accepts both payload shapes the scan path produces: the REST pull-request
+    object (`mergeable: bool | null`, `mergeable_state: "dirty" | ...`) and
+    the GraphQL object (`mergeable: "MERGEABLE" | "CONFLICTING" | "UNKNOWN"`,
+    `mergeableState: "DIRTY" | ...`). Unresolved states (`null`/`UNKNOWN`) are
+    NOT conflicts — detection never escalates on unknown data (W2's guard
+    fails closed the same way; the wording here only sharpens the comment).
+    """
+    mergeable = pr_data.get("mergeable")
+    state = (
+        str(pr_data.get("mergeableState") or pr_data.get("mergeable_state") or "").strip().lower()
+    )
+    if mergeable is False:
+        return True
+    return state in {"dirty", "conflicting"}
+
+
 def format_watchdog_comment(
     evaluation: WatchdogCandidateEvaluation,
     config: Config,
@@ -196,6 +222,14 @@ def format_watchdog_comment(
         else "none found"
     )
     labels_display = ", ".join(evaluation.labels) if evaluation.labels else "none"
+    conflict_line = (
+        f"- Mergeable state: **CONFLICTING with the base branch** — the loop likely "
+        f"stalled because this PR cannot be merged; resolving the conflict requires a "
+        f"human (merge/rebase the base branch into the PR branch, remove "
+        f"`{config.labels.needs_human}`, then re-add the trigger label).\n"
+        if evaluation.mergeable_conflicting
+        else ""
+    )
     return (
         f"{MARKER_WATCHDOG_FLAGGED}\n"
         "Watchdog (W6): this review loop looks dead-ended. This is a flag-only escalation — "
@@ -204,6 +238,7 @@ def format_watchdog_comment(
         f"(submitted {evaluation.latest_verdict_at or 'unknown'}, "
         f"review id {evaluation.latest_verdict_id or 'unknown'})\n"
         f"- Current labels: [{labels_display}]\n"
+        f"{conflict_line}"
         f"- Head: `{evaluation.head_sha}`\n"
         f"- Grace window: no loop-label change, workflow run, or check-run activity in the last "
         f"{config.limits.watchdog_grace_minutes} minutes (cutoff {cutoff_iso}).\n\n"
@@ -265,6 +300,9 @@ def evaluate_watchdog_candidate(
     head_sha = str(pr_data.get("headRefOid") or head.get("sha") or "")
     labels = extract_label_names(pr_data)
     label_set = set(labels)
+    # REC-88: pure payload derivation (no API call, no failure path) — only
+    # the flag comment wording depends on it.
+    mergeable_conflicting = _pr_merge_conflict(pr_data)
 
     if config.labels.ai_pr not in label_set or any(
         lbl in label_set for lbl in config.labels.active_or_terminal_loop_labels
@@ -382,6 +420,7 @@ def evaluate_watchdog_candidate(
         flag_count=flag_count,
         recent_runs_summary=_format_recent_runs(workflow_runs),
         linked_issue_id=linked_issue_id,
+        mergeable_conflicting=mergeable_conflicting,
     )
 
 
