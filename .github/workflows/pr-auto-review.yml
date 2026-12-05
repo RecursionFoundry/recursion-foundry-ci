@@ -43,9 +43,10 @@ jobs:
     # Same-repo fork-PR gate: never execute secret-bearing agent runs on fork PRs.
     # REC-88: event-aware — under `labeled` the gate reads the event payload;
     # under `workflow_dispatch` the PR identity is untrusted input, so the ctx
-    # step below re-derives it from the API and re-applies the same-repo gate
-    # (preflight-pr --require-ai-pr then re-checks the trigger label
-    # server-side for both paths).
+    # step below re-derives it from the API and re-applies the same-repo +
+    # open-PR gates (preflight-pr --require-ai-pr then enforces `ai-pr`,
+    # terminal labels, and `workflow-changes` server-side; manual dispatch
+    # intentionally does not require `ai-review-requested` to be present).
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (
@@ -60,7 +61,7 @@ jobs:
       checks: read
       statuses: read
     concurrency:
-      group: pr-auto-review-${{ github.event.pull_request.number || github.event.inputs.pr_number }}
+      group: pr-auto-review-${{ github.event.pull_request.number || inputs.pr_number || github.run_id }}
       cancel-in-progress: true
     steps:
       # Trusted control-plane checkout from default branch: never execute actions,
@@ -81,7 +82,7 @@ jobs:
         id: ctx
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_NUMBER: ${{ github.event.pull_request.number || github.event.inputs.pr_number }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
         run: |
           set -euo pipefail
           # Canonical numeric gate in bash (single-line check before anything
@@ -91,38 +92,31 @@ jobs:
             exit 1
           fi
           PR_JSON="$(gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}")"
-          eval "$(python3 - "$PR_JSON" "$GITHUB_OUTPUT" <<'PY'
+          python3 - "$PR_JSON" "$GH_REPO" "$PR_NUMBER" "$GITHUB_OUTPUT" <<'PY'
           import json, sys
 
           pr = json.loads(sys.argv[1])
+          gh_repo, pr_number, output_path = sys.argv[2], sys.argv[3], sys.argv[4]
           head = pr.get("head") or {}
           head_repo = str((head.get("repo") or {}).get("full_name") or "")
           pr_state = str(pr.get("state") or "")
-          with open(sys.argv[2], "a", encoding="utf-8") as fh:
+          if head_repo != gh_repo:
+              print(
+                  f"::error::PR #{pr_number} is a fork PR (head repo: {head_repo or 'unknown'}); W2 never runs on fork PRs.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          if pr_state != "open":
+              print(
+                  f"::error::PR #{pr_number} is not open (state: {pr_state or 'unknown'}).",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          with open(output_path, "a", encoding="utf-8") as fh:
+              fh.write(f"pr_number={pr_number}\n")
               fh.write(f"head_sha={head.get('sha', '')}\n")
               fh.write(f"pr_url={pr.get('html_url', '')}\n")
-          # Single-line, shell-safe gate facts (owner/repo grammar and the
-          # closed REST state enum) consumed by the bash checks below.
-          print(f"ctx_head_repo={head_repo}")
-          print(f"ctx_pr_state={pr_state}")
           PY
-          )"
-          if [ "$ctx_head_repo" != "$GH_REPO" ]; then
-            echo "::error::PR #${PR_NUMBER} is a fork PR (head repo: ${ctx_head_repo:-unknown}); W2 never runs on fork PRs." >&2
-            exit 1
-          fi
-          if [ "$ctx_pr_state" != "open" ]; then
-            echo "::error::PR #${PR_NUMBER} is not open (state: ${ctx_pr_state:-unknown})." >&2
-            exit 1
-          fi
-          echo "pr_number=${PR_NUMBER}" >> "$GITHUB_OUTPUT"
-
-      - name: Checkout PR head into isolated worktree
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ steps.ctx.outputs.head_sha }}
-          path: _pr_worktree
-          persist-credentials: false
 
       - name: Set up Python 3.11 and rf-ci from trusted control plane
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
@@ -199,6 +193,7 @@ jobs:
             CONFLICTING="true"
           elif [ "$MERGEABLE" = "None" ] || [ "$MERGEABLE" = "" ] || [ "$MERGEABLE_STATE" = "unknown" ] || [ -z "$MERGEABLE_STATE" ]; then
             UNRESOLVED="true"
+            echo "::warning::PR #${PR_NUMBER} mergeable state did not resolve after 5 attempts (mergeable=${MERGEABLE:-empty}, state=${MERGEABLE_STATE:-empty}); skipping conflict guard (W6 owns stranding escalation)."
           fi
           {
             echo "conflicting=${CONFLICTING}"
@@ -244,9 +239,9 @@ jobs:
           set -euo pipefail
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_pending }}" --method DELETE 2>/dev/null || true
           gh pr comment "$PR_NUMBER" \
-            --body "W2 cannot review this PR: it conflicts with the base branch, so the automated review would run against an unmergeable head. Marked \`needs-human\`.
+            --body "W2 cannot review this PR: it conflicts with the base branch, so the automated review would run against an unmergeable head. Marked \`${{ steps.cfg.outputs.label_needs_human }}\`.
 
-          To re-arm: merge or rebase the base branch into this PR branch, remove \`needs-human\`, then re-add \`ai-review-requested\`."
+          To re-arm: merge or rebase the base branch into this PR branch, remove \`${{ steps.cfg.outputs.label_needs_human }}\`, then re-add \`${{ steps.cfg.outputs.label_review_requested }}\` (or trigger W2 via \`workflow_dispatch\`)."
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_needs_human }}"
           rf-ci --config "$RF_CI_CONFIG" tracker-mirror-outcome \
             --issue "$LINKED_ISSUE_ID" --outcome needs-human \
@@ -320,6 +315,14 @@ jobs:
           # (workflow_run blind spot), the W6 watchdog's no-verdict stuck
           # signature flags the PR for a human after the grace window instead
           # of looping.
+
+      - name: Checkout PR head into isolated worktree
+        if: steps.preflight.outputs.proceed == 'true' && steps.wait-ci.outcome == 'success'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.preflight.outputs.head_sha }}
+          path: _pr_worktree
+          persist-credentials: false
 
       - name: Mark review in progress
         if: steps.preflight.outputs.proceed == 'true' && steps.wait-ci.outcome == 'success'
@@ -634,7 +637,7 @@ jobs:
           esac
 
       - name: Clear pending label on external cancellation
-        if: cancelled()
+        if: cancelled() && steps.ctx.outputs.pr_number != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ steps.ctx.outputs.pr_number }}

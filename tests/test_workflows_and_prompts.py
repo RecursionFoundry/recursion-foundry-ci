@@ -1090,22 +1090,24 @@ def test_w2_conflicting_pr_retrigger_invariants() -> None:
 
     # 4. Event-agnostic context derivation: canonical numeric validation of
     #    the dispatch input, API-sourced head SHA, and the same-repo +
-    #    open-PR gates re-applied fail-closed.
+    #    open-PR gates re-applied fail-closed (without shell `eval`).
     steps = _iter_steps_from_parsed(doc)
     ctx = next(s for s in steps if s.get("id") == "ctx")
     ctx_run = str(ctx["run"])
+    assert "eval " not in ctx_run, "ctx step must not use shell eval on API-derived values"
     assert '[[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]' in ctx_run, (
         "pr_number input must be validated fail-closed before any API call"
     )
     assert 'gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}"' in ctx_run, (
         "PR identity must be derived from the API, never from (null) dispatch event fields"
     )
-    assert '"$ctx_head_repo" != "$GH_REPO"' in ctx_run, (
+    assert "head_repo != gh_repo" in ctx_run, (
         "same-repo fork gate must re-apply under workflow_dispatch"
     )
-    assert '"$ctx_pr_state" != "open"' in ctx_run, (
+    assert 'pr_state != "open"' in ctx_run, (
         "non-open PRs must be rejected fail-closed under workflow_dispatch"
     )
+    assert "inputs.pr_number || github.run_id" in str(job["concurrency"]["group"])
 
     # 5. Downstream steps source PR identity from the resolved context —
     #    never from the event payload (null under workflow_dispatch). The ctx
@@ -1121,12 +1123,22 @@ def test_w2_conflicting_pr_retrigger_invariants() -> None:
                     f"{step.get('name')!r}: {key} must come from the ctx step, got {value!r}"
                 )
 
-    # 6. The CONFLICTING guard runs BEFORE the CI wait: conflict escalation in
-    #    seconds beats a 35-minute wait on an unmergeable head.
+    # 6. The CONFLICTING guard runs BEFORE the CI wait, and _pr_worktree is
+    #    checked out AFTER mergeable + wait-ci at steps.preflight.outputs.head_sha
+    #    (eliminating SHA skew and skipping worktree checkouts on conflicts).
     ids = [s.get("id") for s in steps]
     assert ids.index("mergeable") < ids.index("wait-ci"), (
         "mergeable detection must run before wait-ci"
     )
+    worktree_idx = next(
+        i
+        for i, s in enumerate(steps)
+        if isinstance(s.get("with"), dict) and s["with"].get("path") == "_pr_worktree"
+    )
+    assert ids.index("mergeable") < worktree_idx, (
+        "_pr_worktree checkout must run after mergeable detection"
+    )
+    assert steps[worktree_idx]["with"]["ref"] == "${{ steps.preflight.outputs.head_sha }}"
     mergeable = next(s for s in steps if s.get("id") == "mergeable")
     mergeable_run = str(mergeable["run"])
     assert 'get("mergeable")' in mergeable_run and "mergeable_state" in mergeable_run, (
@@ -1138,14 +1150,17 @@ def test_w2_conflicting_pr_retrigger_invariants() -> None:
     assert mergeable_run.count("sleep 10") == 1 and "for attempt in 1 2 3 4 5" in mergeable_run, (
         "the UNKNOWN retry must stay bounded (5 attempts)"
     )
+    assert "::warning::" in mergeable_run, (
+        "unresolved mergeable state must emit a warning when skipping the guard"
+    )
 
     # 7. Explicit CONFLICTING escalation (Option A): needs-human label +
     #    re-arm instructions + tracker mirror + HITL notify.
     escalate = next(s for s in steps if "conflicts with the base branch" in str(s.get("run") or ""))
     escalate_run = str(escalate["run"])
-    assert escalate_run.index("gh pr comment") < escalate_run.index("label_needs_human"), (
-        "the re-arm instructions must reach the PR before needs-human is applied"
-    )
+    assert escalate_run.index("gh pr comment") < escalate_run.index(
+        '-f "labels[]=${{ steps.cfg.outputs.label_needs_human }}"'
+    ), "the re-arm instructions must reach the PR before needs-human is applied"
     assert "--outcome needs-human" in escalate_run
     assert "hitl-notify" in escalate_run
     escalate_env = escalate.get("env") or {}

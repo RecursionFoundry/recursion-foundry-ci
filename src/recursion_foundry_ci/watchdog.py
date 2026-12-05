@@ -202,11 +202,13 @@ def _pr_merge_conflict(pr_data: dict[str, Any]) -> bool:
     fails closed the same way; the wording here only sharpens the comment).
     """
     mergeable = pr_data.get("mergeable")
+    if mergeable is False:
+        return True
+    if isinstance(mergeable, str) and mergeable.strip().lower() == "conflicting":
+        return True
     state = (
         str(pr_data.get("mergeableState") or pr_data.get("mergeable_state") or "").strip().lower()
     )
-    if mergeable is False:
-        return True
     return state in {"dirty", "conflicting"}
 
 
@@ -591,11 +593,16 @@ def run_watchdog_scan(
                             fetch_error=f"watchdog flag comment failed: {exc}",
                         )
                     if notify_callback is not None:
+                        conflict_note = (
+                            " PR conflicts with the base branch."
+                            if evaluation.mergeable_conflicting
+                            else ""
+                        )
                         with contextlib.suppress(Exception):
                             notify_callback(
                                 pr_number,
-                                f"PR #{pr_number}: review-loop watchdog flagged a silent dead-end. "
-                                f"Latest bot verdict "
+                                f"PR #{pr_number}: review-loop watchdog flagged a silent dead-end."
+                                f"{conflict_note} Latest bot verdict "
                                 f"({evaluation.latest_verdict_state or 'none'} @ "
                                 f"{evaluation.latest_verdict_at or 'unknown'}); no loop labels; "
                                 f"no workflow activity for {config.limits.watchdog_grace_minutes} "
@@ -609,6 +616,15 @@ def run_watchdog_scan(
                 # and the PR-link comment is marker-gated, so re-runs converge
                 # instead of duplicating.
                 if tracker_client is not None and evaluation.linked_issue_id:
+                    mirror_reason = (
+                        "Watchdog (W6) flagged the review loop for this PR as "
+                        "silently dead-ended: PR conflicts with the base branch "
+                        "(no verdict progress or workflow activity inside the grace window)."
+                        if evaluation.mergeable_conflicting
+                        else "Watchdog (W6) flagged the review loop for this PR as "
+                        "silently dead-ended (no verdict progress or workflow "
+                        "activity inside the grace window)."
+                    )
                     try:
                         mirror_tracker_outcome(
                             tracker_client,
@@ -617,11 +633,7 @@ def run_watchdog_scan(
                             outcome="needs-human",
                             pr_number=pr_number,
                             pr_url=f"https://github.com/{repo}/pull/{pr_number}",
-                            reason=(
-                                "Watchdog (W6) flagged the review loop for this PR as "
-                                "silently dead-ended (no verdict progress or workflow "
-                                "activity inside the grace window)."
-                            ),
+                            reason=mirror_reason,
                         )
                     except TrackerAPIError as exc:
                         # Fail-loud, same contract as the GitHub mutations: a
