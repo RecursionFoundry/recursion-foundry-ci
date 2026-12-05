@@ -798,10 +798,13 @@ def test_poller_scheduled_intake_invariants() -> None:
 _REC41_MIRROR_SITES: dict[str, list[tuple[str, str]]] = {
     # workflow file -> list of (unique run-block snippet identifying the step,
     # expected mirror outcome). Each entry is an escalation point that applies
-    # needs-human on GitHub (W2 x2, W3 x5, W5 x4) or ai-approved (W4 x1).
+    # needs-human on GitHub (W2 x3, W3 x5, W5 x4) or ai-approved (W4 x1).
     "pr-auto-review.yml": [
         ("W2 blocked (${REASON})", "needs-human"),
         ("Automated review produced no verdict for", "needs-human"),
+        # REC-88: the explicit CONFLICTING escalation is a third needs-human
+        # site in W2 (mirroring is pinned by the same invariants).
+        ("conflicts with the base branch", "needs-human"),
     ],
     "address-feedback.yml": [
         ("W3 blocked (${REASON})", "needs-human"),
@@ -1050,6 +1053,103 @@ def test_app_token_mints_never_request_none_permissions() -> None:
                     f"{path.name}: step {step.get('name')!r} passes {key}={value!r}; "
                     "'none' is rejected by the installation-token API — use '' instead"
                 )
+
+
+def test_w2_conflicting_pr_retrigger_invariants() -> None:
+    """REC-88: W2 must still fire while a PR is CONFLICTING (pull_request_target
+    `labeled` trigger — plain `pull_request` events die on the missing
+    refs/pull/<N>/merge ref), must escalate an unmergeable PR explicitly and
+    BEFORE the 35-minute CI wait, and must accept a deterministic manual
+    re-trigger via workflow_dispatch with fail-closed context derivation."""
+    path = WORKFLOWS_DIR / "pr-auto-review.yml"
+    doc = _load_yaml_if_available(path)
+    on = doc[True] if True in doc else doc["on"]
+
+    # 1. Trigger switch: pull_request_target only (never plain pull_request),
+    #    same single `labeled` type, plus the manual dispatch input.
+    assert set(on) == {"pull_request_target", "workflow_dispatch"}, (
+        f"W2 triggers changed: {sorted(on)}"
+    )
+    assert on["pull_request_target"]["types"] == ["labeled"]
+    dispatch_input = on["workflow_dispatch"]["inputs"]["pr_number"]
+    assert dispatch_input["required"] is True
+    assert str(dispatch_input["type"]) == "string"
+
+    # 2. The dangerous trigger must be declared intentional so ci.yml's
+    #    `zizmor --offline --min-severity medium` gate stays green.
+    assert "# zizmor: ignore[dangerous-triggers]" in path.read_text(encoding="utf-8")
+
+    # 3. Event-aware job gate: dispatch must be admitted explicitly, and the
+    #    same-repo fork gate stays anchored on the event payload (the API-side
+    #    re-application lives in the ctx step below).
+    job = doc["jobs"]["review"]
+    job_if = str(job["if"])
+    assert "workflow_dispatch" in job_if, "W2 job gate must be event-aware"
+    assert "github.event.pull_request.head.repo.full_name == github.repository" in job_if
+    assert "github.event.label.name == 'ai-review-requested'" in job_if
+
+    # 4. Event-agnostic context derivation: canonical numeric validation of
+    #    the dispatch input, API-sourced head SHA, and the same-repo +
+    #    open-PR gates re-applied fail-closed.
+    steps = _iter_steps_from_parsed(doc)
+    ctx = next(s for s in steps if s.get("id") == "ctx")
+    ctx_run = str(ctx["run"])
+    assert '[[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]' in ctx_run, (
+        "pr_number input must be validated fail-closed before any API call"
+    )
+    assert 'gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}"' in ctx_run, (
+        "PR identity must be derived from the API, never from (null) dispatch event fields"
+    )
+    assert '"$ctx_head_repo" != "$GH_REPO"' in ctx_run, (
+        "same-repo fork gate must re-apply under workflow_dispatch"
+    )
+    assert '"$ctx_pr_state" != "open"' in ctx_run, (
+        "non-open PRs must be rejected fail-closed under workflow_dispatch"
+    )
+
+    # 5. Downstream steps source PR identity from the resolved context —
+    #    never from the event payload (null under workflow_dispatch). The ctx
+    #    step itself is the single legitimate event consumer (input selection).
+    for step in steps:
+        if step.get("id") == "ctx":
+            continue
+        env = step.get("env") or {}
+        for key in ("PR_NUMBER", "PR_URL"):
+            value = str(env.get(key) or "")
+            if value:
+                assert value.startswith("${{ steps.ctx.outputs."), (
+                    f"{step.get('name')!r}: {key} must come from the ctx step, got {value!r}"
+                )
+
+    # 6. The CONFLICTING guard runs BEFORE the CI wait: conflict escalation in
+    #    seconds beats a 35-minute wait on an unmergeable head.
+    ids = [s.get("id") for s in steps]
+    assert ids.index("mergeable") < ids.index("wait-ci"), (
+        "mergeable detection must run before wait-ci"
+    )
+    mergeable = next(s for s in steps if s.get("id") == "mergeable")
+    mergeable_run = str(mergeable["run"])
+    assert 'get("mergeable")' in mergeable_run and "mergeable_state" in mergeable_run, (
+        "the guard must read the PR's mergeability verdict"
+    )
+    assert "sleep 10" in mergeable_run, (
+        "UNKNOWN mergeable state must be polled with a bounded retry"
+    )
+    assert mergeable_run.count("sleep 10") == 1 and "for attempt in 1 2 3 4 5" in mergeable_run, (
+        "the UNKNOWN retry must stay bounded (5 attempts)"
+    )
+
+    # 7. Explicit CONFLICTING escalation (Option A): needs-human label +
+    #    re-arm instructions + tracker mirror + HITL notify.
+    escalate = next(s for s in steps if "conflicts with the base branch" in str(s.get("run") or ""))
+    escalate_run = str(escalate["run"])
+    assert escalate_run.index("gh pr comment") < escalate_run.index("label_needs_human"), (
+        "the re-arm instructions must reach the PR before needs-human is applied"
+    )
+    assert "--outcome needs-human" in escalate_run
+    assert "hitl-notify" in escalate_run
+    escalate_env = escalate.get("env") or {}
+    assert "RF_CI_HITL_BACKEND" in escalate_env
 
 
 def test_public_oss_hygiene_in_github_opencode_and_gitleaks() -> None:
