@@ -86,6 +86,8 @@ GitHub Actions intentionally suppresses workflow triggers caused by `GITHUB_TOKE
 
 `recursion-foundry-ci` defends against pwn requests with six layered controls:
 
+> W2 intentionally uses the `pull_request_target` `labeled` trigger (annotated `# zizmor: ignore[dangerous-triggers]`) so the review trigger still fires while a PR is CONFLICTING — plain `pull_request` events die on the missing merge ref and strand the loop silently. The trigger is protected by the same controls as W5's `workflow_run`: the job-level same-repo fork gate, `rf-ci preflight-pr` re-verification, the trusted default-branch control-plane checkout, and a fail-closed event-agnostic context step that re-derives the PR identity from the API under `workflow_dispatch` (never executing dispatch-input-controlled code or refs).
+
 | Control | Mechanism | Enforcement Point |
 | --- | --- | --- |
 | **1. Same-repo fork-PR gate** | `[repo].allow_fork_prs = false` (default) verifies `head.repo.full_name == base.repo.full_name` via live GitHub API. Deleted/null `head.repo` fails closed as a fork. | `rf-ci preflight-pr` (`src/recursion_foundry_ci/preflight.py`) |

@@ -19,6 +19,7 @@ from recursion_foundry_ci.tracker import TrackerAPIError
 from recursion_foundry_ci.watchdog import (
     WatchdogAllFetchesFailedError,
     evaluate_watchdog_candidate,
+    format_watchdog_comment,
     run_orphan_sweep,
     run_watchdog_scan,
 )
@@ -82,6 +83,150 @@ def test_watchdog_detects_stuck_signature_ignoring_commented_hygiene_and_upperca
     assert ev.should_ensure_label is True
     assert ev.should_notify is True
     assert ev.reflag is False
+
+
+def test_watchdog_surfaces_merge_conflict_in_flag_comment(sample_config: Config) -> None:
+    """REC-88: a stuck candidate whose head cannot be merged into its base is
+    surfaced as CONFLICTING in the flag comment (both REST and GraphQL payload
+    shapes), and unresolved/mergeable heads keep the comment unchanged."""
+    # REST payload shape: mergeable=false + mergeable_state="dirty".
+    rest_pr = {**_stuck_pr(10), "mergeable": False, "mergeable_state": "dirty"}
+    ev_rest = evaluate_watchdog_candidate(
+        pr_number=10,
+        branch="agent/issue-10",
+        pr_data=rest_pr,
+        reviews=_cr_reviews(OLD_TS),
+        workflow_runs=[],
+        check_runs=[],
+        issue_events=[],
+        comments=[],
+        config=sample_config,
+        now=NOW,
+    )
+    assert ev_rest.stuck is True
+    assert ev_rest.mergeable_conflicting is True
+    comment = format_watchdog_comment(ev_rest, sample_config, OLD_TS)
+    assert "CONFLICTING with the base branch" in comment
+    assert "needs-human" in comment and "re-add the trigger label" in comment
+
+    # GraphQL payload shape: enum mergeable/mergeableState, AND mergeable
+    # alone ("CONFLICTING" without mergeableState).
+    gql_pr = {
+        "number": 10,
+        "state": "OPEN",
+        "headRefOid": "sha-10",
+        "headRefName": "agent/issue-10",
+        "labels": [{"name": "ai-pr"}],
+        "mergeable": "CONFLICTING",
+        "mergeableState": "DIRTY",
+    }
+    ev_gql = evaluate_watchdog_candidate(
+        pr_number=10,
+        branch="agent/issue-10",
+        pr_data=gql_pr,
+        reviews=_cr_reviews(OLD_TS),
+        workflow_runs=[],
+        check_runs=[],
+        issue_events=[],
+        comments=[],
+        config=sample_config,
+        now=NOW,
+    )
+    assert ev_gql.mergeable_conflicting is True
+
+    gql_mergeable_only = {k: v for k, v in gql_pr.items() if k != "mergeableState"}
+    ev_gql_only = evaluate_watchdog_candidate(
+        pr_number=10,
+        branch="agent/issue-10",
+        pr_data=gql_mergeable_only,
+        reviews=_cr_reviews(OLD_TS),
+        workflow_runs=[],
+        check_runs=[],
+        issue_events=[],
+        comments=[],
+        config=sample_config,
+        now=NOW,
+    )
+    assert ev_gql_only.mergeable_conflicting is True
+
+    # Unresolved mergeable state (async computation in flight) is NOT a
+    # conflict — detection never escalates on unknown data.
+    unknown_pr = {**_stuck_pr(10), "mergeable": None, "mergeable_state": "unknown"}
+    ev_unknown = evaluate_watchdog_candidate(
+        pr_number=10,
+        branch="agent/issue-10",
+        pr_data=unknown_pr,
+        reviews=_cr_reviews(OLD_TS),
+        workflow_runs=[],
+        check_runs=[],
+        issue_events=[],
+        comments=[],
+        config=sample_config,
+        now=NOW,
+    )
+    assert ev_unknown.mergeable_conflicting is False
+
+    # Mergeable head: the legacy comment body stays byte-identical (no
+    # conflict line inserted).
+    ev_plain = evaluate_watchdog_candidate(
+        pr_number=10,
+        branch="agent/issue-10",
+        pr_data=_stuck_pr(10),
+        reviews=_cr_reviews(OLD_TS),
+        workflow_runs=[],
+        check_runs=[],
+        issue_events=[],
+        comments=[],
+        config=sample_config,
+        now=NOW,
+    )
+    assert ev_plain.mergeable_conflicting is False
+    plain_comment = format_watchdog_comment(ev_plain, sample_config, OLD_TS)
+    assert "CONFLICTING with the base branch" not in plain_comment
+    assert (
+        format_watchdog_comment(
+            replace(ev_plain, mergeable_conflicting=False), sample_config, OLD_TS
+        )
+        == plain_comment
+    )
+
+
+def test_watchdog_scan_surfaces_merge_conflict_in_hitl_and_tracker_mirror(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    """REC-88: a conflicting stuck candidate surfaces the merge conflict in
+    the HITL notification message and the mirrored tracker comment reason."""
+    config = _linear_config(sample_config)
+    tracker = FakeIssueTrackerClient()
+    tracker.issues["REC-10"] = make_tracker_issue("REC-10", labels=("ai-pr",))
+
+    pr_data = {
+        **_stuck_pr(10),
+        "head": {"ref": "agent/issue-REC-10", "sha": "sha-10"},
+        "mergeable": False,
+        "mergeable_state": "dirty",
+    }
+    fake_client.open_prs = [pr_data]
+    fake_client.prs[10] = pr_data
+    fake_client.reviews[10] = _cr_reviews(OLD_TS)
+
+    notifications: list[tuple[int, str]] = []
+    report = run_watchdog_scan(
+        fake_client,
+        "org/repo",
+        config,
+        dry_run=False,
+        now=NOW,
+        notify_callback=lambda pr_num, msg: notifications.append((pr_num, msg)),
+        tracker_client=tracker,
+    )
+
+    assert report.flagged_prs == (10,)
+    assert report.candidates[0].mergeable_conflicting is True
+    assert len(notifications) == 1
+    assert "conflicts with the base branch" in notifications[0][1]
+    assert len(tracker.posted_comments) == 1
+    assert "conflicts with the base branch" in tracker.posted_comments[0][1]
 
 
 def test_watchdog_blocks_on_recent_check_runs_w5_proxy_and_label_events(

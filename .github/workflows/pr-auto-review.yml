@@ -1,8 +1,19 @@
 name: PR Auto Review (W2)
 
 on:
-  pull_request:
+  # zizmor: ignore[dangerous-triggers] -- W2 intentionally uses pull_request_target so the `labeled` trigger still fires while a PR is CONFLICTING (pull_request events die on the missing refs/pull/<N>/merge ref); protected by same-repo fork gate (head.repo.full_name == github.repository + rf-ci preflight-pr) and trusted default-branch control-plane checkout.
+  pull_request_target:
     types: [labeled]
+  # REC-88: deterministic manual re-trigger — a human re-runs W2 for a PR
+  # without depending on the label-toggle webhook. The event-aware job gate +
+  # the ctx step below re-derive the PR identity fail-closed (numeric input,
+  # same-repo fork gate, open-PR check) so both event types share one body.
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: 'PR number to run automated review (W2) for'
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -30,10 +41,19 @@ jobs:
     # strands the PR with ai-review-pending applied and no verdict.
     timeout-minutes: 240
     # Same-repo fork-PR gate: never execute secret-bearing agent runs on fork PRs.
+    # REC-88: event-aware — under `labeled` the gate reads the event payload;
+    # under `workflow_dispatch` the PR identity is untrusted input, so the ctx
+    # step below re-derives it from the API and re-applies the same-repo +
+    # open-PR gates (preflight-pr --require-ai-pr then enforces `ai-pr`,
+    # terminal labels, and `workflow-changes` server-side; manual dispatch
+    # intentionally does not require `ai-review-requested` to be present).
     if: >-
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      github.event.label.name == 'ai-review-requested' &&
-      contains(github.event.pull_request.labels.*.name, 'ai-pr')
+      github.event_name == 'workflow_dispatch' ||
+      (
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.event.label.name == 'ai-review-requested' &&
+        contains(github.event.pull_request.labels.*.name, 'ai-pr')
+      )
     permissions:
       contents: read
       pull-requests: write
@@ -41,7 +61,7 @@ jobs:
       checks: read
       statuses: read
     concurrency:
-      group: pr-auto-review-${{ github.event.pull_request.number }}
+      group: pr-auto-review-${{ github.event.pull_request.number || inputs.pr_number || github.run_id }}
       cancel-in-progress: true
     steps:
       # Trusted control-plane checkout from default branch: never execute actions,
@@ -53,12 +73,52 @@ jobs:
           path: _control_plane
           persist-credentials: false
 
-      - name: Checkout PR head into isolated worktree
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          path: _pr_worktree
-          persist-credentials: false
+      # REC-88: event-agnostic PR context. Under `labeled` this re-derives the
+      # same facts the event already carries; under `workflow_dispatch` the
+      # `pr_number` input is untrusted, so everything downstream is sourced
+      # from the API instead of the event. Fail-closed on a non-canonical
+      # number, a fork PR (same-repo gate re-applied here), or a non-open PR.
+      - name: Resolve PR context (event-agnostic)
+        id: ctx
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+        run: |
+          set -euo pipefail
+          # Canonical numeric gate in bash (single-line check before anything
+          # else runs): the dispatch input never reaches an API call raw.
+          if ! [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::pr_number must be a positive integer (got '${PR_NUMBER}')" >&2
+            exit 1
+          fi
+          PR_FILE="$(mktemp "${RUNNER_TEMP:-/tmp}/pr-ctx-XXXXXXXX.json")"
+          trap 'rm -f "$PR_FILE"' EXIT
+          gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}" > "$PR_FILE"
+          python3 - "$PR_FILE" "$GH_REPO" "$PR_NUMBER" "$GITHUB_OUTPUT" <<'PY'
+          import json, sys
+
+          with open(sys.argv[1], encoding="utf-8") as fh:
+              pr = json.load(fh)
+          gh_repo, pr_number, output_path = sys.argv[2], sys.argv[3], sys.argv[4]
+          head = pr.get("head") or {}
+          head_repo = str((head.get("repo") or {}).get("full_name") or "")
+          pr_state = str(pr.get("state") or "")
+          if head_repo != gh_repo:
+              print(
+                  f"::error::PR #{pr_number} is a fork PR (head repo: {head_repo or 'unknown'}); W2 never runs on fork PRs.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          if pr_state != "open":
+              print(
+                  f"::error::PR #{pr_number} is not open (state: {pr_state or 'unknown'}).",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          with open(output_path, "a", encoding="utf-8") as fh:
+              fh.write(f"pr_number={pr_number}\n")
+              fh.write(f"pr_url={pr.get('html_url', '')}\n")
+          PY
 
       - name: Set up Python 3.11 and rf-ci from trusted control plane
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
@@ -87,26 +147,117 @@ jobs:
           LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
           JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
           JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_NUMBER: ${{ steps.ctx.outputs.pr_number }}
         run: |
           set -euo pipefail
           rf-ci --config "$RF_CI_CONFIG" --github-output "$GITHUB_OUTPUT" \
             preflight-pr --repo "$GH_REPO" --pr "$PR_NUMBER" --require-ai-pr
 
+      # REC-88: CONFLICTING guard. `pull_request` events used to die on the
+      # missing merge ref for unmergeable PRs, silently stranding the loop;
+      # pull_request_target now fires, so the conflict is detected HERE —
+      # before the 35-minute CI wait (10 seconds of escalation beats 180
+      # minutes of silence). GitHub computes mergeability asynchronously after
+      # pushes (`mergeable: null` / `mergeable_state: unknown`), so poll
+      # bounded and fail CLOSED: if it never resolves, skip the guard (never
+      # escalate on unknown data) — the W6 watchdog owns the stranding signal.
+      - name: Detect merge conflict with base branch
+        id: mergeable
+        if: steps.preflight.outputs.proceed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ steps.ctx.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          CONFLICTING="false"
+          UNRESOLVED="false"
+          MERGEABLE=""
+          MERGEABLE_STATE=""
+          for attempt in 1 2 3 4 5; do
+            if PR_JSON="$(gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}" 2>/dev/null)" && [ -n "$PR_JSON" ]; then
+              # Shell-safe single-line parses: None/True/False plus the REST
+              # mergeable_state vocabulary (lowercase).
+              MERGEABLE="$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read()).get("mergeable"))' <<<"$PR_JSON")"
+              MERGEABLE_STATE="$(python3 -c 'import json,sys; print(str(json.loads(sys.stdin.read()).get("mergeable_state") or "").lower())' <<<"$PR_JSON")"
+            fi
+            # Resolved once GitHub reports a concrete mergeability verdict
+            # (any non-null `mergeable` with a non-empty, non-unknown state).
+            # A failed fetch stays unresolved and keeps polling.
+            if [ "$MERGEABLE" != "None" ] && [ "$MERGEABLE" != "" ] && [ "$MERGEABLE_STATE" != "unknown" ] && [ -n "$MERGEABLE_STATE" ]; then
+              break
+            fi
+            if [ "$attempt" -lt 5 ]; then
+              sleep 10
+            fi
+          done
+          if [ "$MERGEABLE" = "False" ] && [ "$MERGEABLE_STATE" = "dirty" ]; then
+            CONFLICTING="true"
+          elif [ "$MERGEABLE" = "None" ] || [ "$MERGEABLE" = "" ] || [ "$MERGEABLE_STATE" = "unknown" ] || [ -z "$MERGEABLE_STATE" ]; then
+            UNRESOLVED="true"
+            echo "::warning::PR #${PR_NUMBER} mergeable state did not resolve after 5 attempts (mergeable=${MERGEABLE:-empty}, state=${MERGEABLE_STATE:-empty}); skipping conflict guard (W6 owns stranding escalation)."
+          fi
+          {
+            echo "conflicting=${CONFLICTING}"
+            echo "unresolved=${UNRESOLVED}"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Consume trigger label
         if: steps.preflight.outputs.proceed == 'true' || steps.preflight.outputs.escalate == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_NUMBER: ${{ steps.ctx.outputs.pr_number }}
         run: |
           set -euo pipefail
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_requested }}" --method DELETE 2>/dev/null || true
+
+      # REC-88 Option A (fail-closed escalation): an unmergeable PR can never
+      # be reviewed. Consume the trigger label, escalate to needs-human
+      # immediately, and document the exact human re-arm path. Terminal on
+      # purpose — a self-healing rebase pass is future work (see REC-88).
+      - name: Escalate when PR conflicts with base branch
+        if: >-
+          steps.preflight.outputs.proceed == 'true' &&
+          steps.mergeable.outputs.conflicting == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ steps.ctx.outputs.pr_number }}
+          # REC-41 outcome mirroring + HITL: same credential set as the
+          # workflow-changes escalation below (the CLI no-ops on an empty
+          # linked issue or the github backend, so the mirror call is
+          # unconditional here).
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+          LINKED_ISSUE_ID: ${{ steps.preflight.outputs.linked_issue_id }}
+          RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          HITL_WEBHOOK_URL: ${{ secrets.HITL_WEBHOOK_URL }}
+          PR_URL: ${{ steps.ctx.outputs.pr_url }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_pending }}" --method DELETE 2>/dev/null || true
+          gh pr comment "$PR_NUMBER" \
+            --body "W2 cannot review this PR: it conflicts with the base branch, so the automated review would run against an unmergeable head. Marked \`${{ steps.cfg.outputs.label_needs_human }}\`.
+
+          To re-arm: merge or rebase the base branch into this PR branch, remove \`${{ steps.cfg.outputs.label_needs_human }}\`, then re-add \`${{ steps.cfg.outputs.label_review_requested }}\` (or trigger W2 via \`workflow_dispatch\`)."
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_needs_human }}"
+          rf-ci --config "$RF_CI_CONFIG" tracker-mirror-outcome \
+            --issue "$LINKED_ISSUE_ID" --outcome needs-human \
+            --pr "$PR_NUMBER" --pr-url "$PR_URL" \
+            --reason "W2: PR conflicts with the base branch" >/dev/null || true
+          rf-ci --config "$RF_CI_CONFIG" hitl-notify \
+            "W2: PR #${PR_NUMBER} conflicts with the base branch. Human conflict resolution required." \
+            --repo "$GH_REPO" --issue "$PR_NUMBER" || true
+          exit 1
 
       - name: Escalate when preflight detected workflow-changes
         if: steps.preflight.outputs.escalate == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_NUMBER: ${{ steps.ctx.outputs.pr_number }}
           REASON: ${{ steps.preflight.outputs.reason }}
           # REC-41 outcome mirroring: needs-human escalations are mirrored to
           # the linked tracker issue. The CLI no-ops on an empty linked issue
@@ -121,7 +272,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           HITL_WEBHOOK_URL: ${{ secrets.HITL_WEBHOOK_URL }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_URL: ${{ steps.ctx.outputs.pr_url }}
         run: |
           set -euo pipefail
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_pending }}" --method DELETE 2>/dev/null || true
@@ -152,7 +303,7 @@ jobs:
         if: failure() && (steps.wait-ci.outcome == 'failure' || steps.wait-ci.outcome == 'cancelled')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_NUMBER: ${{ steps.ctx.outputs.pr_number }}
         run: |
           set -euo pipefail
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_pending }}" --method DELETE 2>/dev/null || true
@@ -166,11 +317,19 @@ jobs:
           # signature flags the PR for a human after the grace window instead
           # of looping.
 
+      - name: Checkout PR head into isolated worktree
+        if: steps.preflight.outputs.proceed == 'true' && steps.wait-ci.outcome == 'success'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.preflight.outputs.head_sha }}
+          path: _pr_worktree
+          persist-credentials: false
+
       - name: Mark review in progress
         if: steps.preflight.outputs.proceed == 'true' && steps.wait-ci.outcome == 'success'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_NUMBER: ${{ steps.ctx.outputs.pr_number }}
         run: |
           set -euo pipefail
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_review_pending }}"
@@ -212,7 +371,7 @@ jobs:
           langfuse-environment: ${{ vars.LANGFUSE_ENVIRONMENT || 'w2-pr-auto-review' }}
           otel-exporter-otlp-endpoint: ${{ vars.OTEL_EXPORTER_OTLP_ENDPOINT || '' }}
         env:
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_NUMBER: ${{ steps.ctx.outputs.pr_number }}
           HEAD_SHA: ${{ steps.preflight.outputs.head_sha }}
           REPO: ${{ github.repository }}
           REVIEWER_LOGIN: ${{ steps.cfg.outputs.reviewer_login }}
@@ -268,7 +427,7 @@ jobs:
           steps.wait-ci.outcome == 'success'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_NUMBER: ${{ steps.ctx.outputs.pr_number }}
           HEAD_SHA: ${{ steps.preflight.outputs.head_sha }}
           PRIMARY_OUTCOME: ${{ steps.reviewer.outcome }}
         run: |
@@ -324,7 +483,7 @@ jobs:
           langfuse-environment: ${{ vars.LANGFUSE_ENVIRONMENT || 'w2-pr-auto-review' }}
           otel-exporter-otlp-endpoint: ${{ vars.OTEL_EXPORTER_OTLP_ENDPOINT || '' }}
         env:
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_NUMBER: ${{ steps.ctx.outputs.pr_number }}
           HEAD_SHA: ${{ steps.preflight.outputs.head_sha }}
           REPO: ${{ github.repository }}
           REVIEWER_LOGIN: ${{ steps.cfg.outputs.reviewer_login }}
@@ -391,7 +550,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RETRY_TOKEN: ${{ steps.retry-token.outputs.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_NUMBER: ${{ steps.ctx.outputs.pr_number }}
           HEAD_SHA: ${{ steps.preflight.outputs.head_sha }}
           PRIMARY_OUTCOME: ${{ steps.reviewer.outcome }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -406,7 +565,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           HITL_WEBHOOK_URL: ${{ secrets.HITL_WEBHOOK_URL }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_URL: ${{ steps.ctx.outputs.pr_url }}
         run: |
           set -euo pipefail
           EXIT_CODE=1
@@ -479,10 +638,10 @@ jobs:
           esac
 
       - name: Clear pending label on external cancellation
-        if: cancelled()
+        if: cancelled() && steps.ctx.outputs.pr_number != '' && steps.cfg.outputs.label_review_pending != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_NUMBER: ${{ steps.ctx.outputs.pr_number }}
         run: |
           set -euo pipefail
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_pending }}" --method DELETE 2>/dev/null || true
