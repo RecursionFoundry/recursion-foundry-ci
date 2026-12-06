@@ -45,6 +45,12 @@ rf-ci = "recursion_foundry_ci.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+# REC-89: ship the default prompt templates inside the wheel so adopting
+# repositories never copy .github/prompts/ (caller overrides in the trusted
+# control plane still win; see recursion_foundry_ci.prompts.resolve_prompt_template).
+[tool.setuptools.package-data]
+recursion_foundry_ci = ["prompt_templates/*.md"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]

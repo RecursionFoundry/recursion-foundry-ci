@@ -27,7 +27,12 @@ from recursion_foundry_ci.preflight import (
     check_pr_preflight,
     extract_label_names,
 )
-from recursion_foundry_ci.prompts import PromptRenderError, render_prompt
+from recursion_foundry_ci.prompts import (
+    PromptRenderError,
+    PromptResolutionError,
+    render_prompt,
+    resolve_prompt_template,
+)
 from recursion_foundry_ci.protected_paths import (
     scan_compare_protected_paths,
     scan_pr_protected_paths,
@@ -474,7 +479,20 @@ def _build_parser() -> argparse.ArgumentParser:
         "render-prompt",
         help="Render a prompt template using strict allowlisted `${VAR}` substitution.",
     )
-    p_prompt.add_argument("--template", required=True, help="Path to prompt template file.")
+    p_prompt.add_argument(
+        "--template",
+        required=True,
+        help="Path to prompt template file, or bundled default name (e.g. w2-review.md).",
+    )
+    p_prompt.add_argument(
+        "--control-plane-dir",
+        default=None,
+        help=(
+            "Trusted control-plane directory to resolve prompt-file overrides "
+            "against before falling back to the bundled default template "
+            "(REC-89). Defaults to $RF_CI_CONTROL_PLANE_DIR when set."
+        ),
+    )
     p_prompt.add_argument(
         "--allow",
         action="append",
@@ -831,9 +849,14 @@ def run_cli(
 
     try:
         if args.command == "render-prompt":
-            template_path = Path(args.template)
-            if not template_path.is_file():
-                raise PromptRenderError(f"Template file not found: {template_path}")
+            if args.control_plane_dir is not None:
+                control_plane_dir: str | None = args.control_plane_dir
+            else:
+                control_plane_dir = os.environ.get("RF_CI_CONTROL_PLANE_DIR", "").strip() or None
+            try:
+                template_path = resolve_prompt_template(args.template, control_plane_dir)
+            except PromptResolutionError as exc:
+                raise PromptRenderError(str(exc)) from exc
             template_text = template_path.read_text(encoding="utf-8")
             allowed = _split_csv_list(args.allow)
             required = _split_csv_list(args.require)
