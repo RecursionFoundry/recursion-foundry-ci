@@ -1114,12 +1114,19 @@ def test_reusable_workflow_contract_and_thin_caller_wiring() -> None:
         assert caller_job.get("secrets") != "inherit"
         caller_secrets = caller_job.get("secrets")
         assert isinstance(caller_secrets, dict), f"{caller_name} must forward secrets explicitly"
-        # The caller keeps both the triggers and the run-shaping knobs.
+        # The caller keeps both the triggers and the run-shaping knobs; the
+        # reusable must not own `concurrency:` at workflow OR job level (a
+        # duplicate group with cancel-in-progress would self-cancel).
         assert "permissions" in caller_job
-        assert "concurrency" in caller
+        assert "concurrency" in caller or "concurrency" in caller_job
         assert "concurrency" not in reusable, (
-            f"{reusable_name} must not own concurrency: (the caller does)"
+            f"{reusable_name} must not own workflow-level concurrency: (the caller does)"
         )
+        for rjob_id, rjob in (reusable.get("jobs") or {}).items():
+            if isinstance(rjob, dict):
+                assert "concurrency" not in rjob, (
+                    f"{reusable_name} job {rjob_id!r} must not own concurrency: (the caller does)"
+                )
         caller_text = caller_path.read_text(encoding="utf-8")
         assert "pip install" not in caller_text, f"{caller_name} must stay free of installs"
         assert ".agentic-ci.toml" not in caller_text, (
@@ -1139,13 +1146,19 @@ def test_reusable_workflow_contract_and_thin_caller_wiring() -> None:
         assert wc["inputs"]["control-plane-repository"]["default"] == (
             "RecursionFoundry/recursion-foundry-ci"
         ), f"{reusable_name}: unexpected control-plane-repository default"
-        # Every secret the reusable declares is forwarded by the caller, by name
-        # (a dropped secret silently disables its notification/mirror path).
+        # Every secret the reusable declares is forwarded by the caller with a
+        # matching `${{ secrets.<NAME> }}` binding (catches dropped secrets and
+        # copy-paste swaps).
         declared_secrets = set((wc.get("secrets") or {}).keys())
         assert set(caller_secrets.keys()) == declared_secrets, (
             f"{caller_name} secret forwarding must match {reusable_name} declarations: "
             f"{sorted(set(caller_secrets.keys()) ^ declared_secrets)}"
         )
+        for secret_name in sorted(declared_secrets):
+            assert caller_secrets[secret_name] == f"${{{{ secrets.{secret_name} }}}}", (
+                f"{caller_name} must forward {secret_name} from secrets.{secret_name}, "
+                f"got {caller_secrets[secret_name]!r}"
+            )
 
         # 4. Trusted control-plane + pinned rf-ci checkouts, both
         #    persist-credentials: false. The rf-ci checkout falls back to
@@ -1171,7 +1184,9 @@ def test_reusable_workflow_contract_and_thin_caller_wiring() -> None:
         assert rf_ci_with["token"] == "${{ secrets.CONTROL_PLANE_TOKEN || github.token }}"
 
         # 5. `setup-rf-ci` is the only rf-ci install path: no inline pip
-        #    install, and exactly one setup-rf-ci step sourced from _rf_ci.
+        #    install, and every setup-rf-ci step sources from _rf_ci (allows
+        #    multi-install workflows such as W5's post-agent tamper-sweep
+        #    reinstall with force-reinstall: true).
         reusable_text = reusable_path.read_text(encoding="utf-8")
         assert "pip install" not in reusable_text, (
             f"{reusable_name} must install rf-ci only via setup-rf-ci"
@@ -1179,8 +1194,11 @@ def test_reusable_workflow_contract_and_thin_caller_wiring() -> None:
         setup_steps = [
             s for s in steps if str(s.get("uses") or "") == "./_rf_ci/.github/actions/setup-rf-ci"
         ]
-        assert len(setup_steps) == 1, "setup-rf-ci must be the sole rf-ci install path"
-        assert setup_steps[0]["with"]["source-dir"] == "_rf_ci"
+        assert setup_steps, f"{reusable_name} must install rf-ci via setup-rf-ci"
+        for setup_step in setup_steps:
+            assert (setup_step.get("with") or {}).get("source-dir") == "_rf_ci", (
+                f"{reusable_name}: every setup-rf-ci step must set source-dir: _rf_ci"
+            )
 
         # 6. Job-level env: workflow-level env does not cross the caller/callee
         #    boundary, so the trusted config switch and repo are declared on the

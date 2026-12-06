@@ -92,8 +92,9 @@ jobs:
       # shipped default. Resolved inside the trusted _control_plane checkout.
       # rf-ci also honors $RF_CI_CONFIG natively when --config is omitted.
       RF_CI_CONFIG: ${{ format('_control_plane/{0}', vars.RF_CI_CONFIG_PATH || '.agentic-ci.toml') }}
-      # A called workflow's `github.event_name` is the CALLER's event, so the
-      # dry_run gate lives here: schedule -> live, manual dispatch -> per input.
+      # Normalize the typed boolean input to 'true'/'false' for shell/if checks
+      # below (the caller decides when to pass dry_run: e.g. schedule -> false,
+      # manual workflow_dispatch -> inputs.dry_run).
       DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
     timeout-minutes: 20
     permissions:
