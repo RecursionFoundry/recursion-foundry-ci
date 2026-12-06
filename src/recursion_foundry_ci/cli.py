@@ -846,7 +846,9 @@ def run_cli(
     try:
         if args.command == "render-prompt":
             control_plane_dir = (
-                args.control_plane_dir or os.environ.get("RF_CI_CONTROL_PLANE_DIR") or None
+                (args.control_plane_dir or "").strip()
+                or os.environ.get("RF_CI_CONTROL_PLANE_DIR", "").strip()
+                or None
             )
             try:
                 template_path = resolve_prompt_template(args.template, control_plane_dir)

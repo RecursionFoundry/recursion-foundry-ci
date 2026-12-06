@@ -309,14 +309,30 @@ def test_all_config_references_route_through_rf_ci_config_path() -> None:
 
     for wf_path in sorted(WORKFLOWS_DIR.glob("*.yml")):
         if wf_path.name in non_rf_ci_workflows:
-            # Config-free rf-ci subcommands (e.g. `render-prompt`, which never
-            # reads .agentic-ci.toml) are allowed in non-rf-ci workflows; any
-            # other invocation must route through the RF_CI_CONFIG_PATH switch.
+            # Config-free rf-ci subcommands (e.g. `render-prompt`, `--help`)
+            # are allowed in non-rf-ci workflows; any config-consuming
+            # subcommand or config-file reference must route through the
+            # RF_CI_CONFIG_PATH switch.
             raw = wf_path.read_text(encoding="utf-8")
-            assert re.search(r"rf-ci\s+render-prompt", raw) or "rf-ci" not in raw, (
-                f"{wf_path.name}: exempted as non-rf-ci but invokes rf-ci with a "
-                "config-consuming subcommand — route it through the switch"
+            assert ".agentic-ci.toml" not in raw, (
+                f"{wf_path.name}: exempted as non-rf-ci but references .agentic-ci.toml"
             )
+            parsed = _load_yaml_if_available(wf_path)
+            config_free_subcommands = {"render-prompt", "--help", "-h"}
+            for step in _iter_steps_from_parsed(parsed):
+                run_cmd = str(step.get("run") or "")
+                for line in run_cmd.splitlines():
+                    stripped_line = line.strip()
+                    if not stripped_line or stripped_line.startswith("#"):
+                        continue
+                    match = re.match(r"(?:\S+/)?rf-ci\s+(\S+)", stripped_line)
+                    if match:
+                        subcmd = match.group(1)
+                        assert subcmd in config_free_subcommands, (
+                            f"{wf_path.name} step {step.get('name')!r}: exempted as "
+                            f"non-rf-ci but invokes config-consuming subcommand "
+                            f"`rf-ci {subcmd}` — route it through the switch"
+                        )
             continue
         text = wf_path.read_text(encoding="utf-8")
         parsed = _load_yaml_if_available(wf_path)

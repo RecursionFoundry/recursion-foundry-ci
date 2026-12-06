@@ -77,10 +77,12 @@ def resolve_prompt_template(
     default is the fallback so adopting repos never copy prompt files):
 
     1. Absolute reference: must exist on disk (no implicit override).
-    2. Caller override: `<control_plane_dir>/<prompt_file>` when a control
-       plane dir is supplied and the file exists there.
-    3. Working-directory reference: `<prompt_file>` relative to the current
-       directory, when it exists.
+    2. Caller override (when `control_plane_dir` is supplied):
+       `<control_plane_dir>/<prompt_file>` only — never falls through to CWD,
+       preserving the trusted control-plane boundary against untrusted PR
+       worktrees. Empty/whitespace string values fail closed.
+    3. Working-directory reference (only when `control_plane_dir` is `None`):
+       `<prompt_file>` relative to the current directory, when it exists.
     4. Bundled default: the packaged template with the same basename, when
        `basename` is one of the bundled defaults.
     5. Otherwise raise PromptResolutionError listing every attempted path.
@@ -100,24 +102,30 @@ def resolve_prompt_template(
         raise PromptResolutionError(f"Prompt reference must not traverse upward with '..': {ref}")
 
     if control_plane_dir is not None:
-        override = Path(control_plane_dir) / ref
+        if isinstance(control_plane_dir, str):
+            stripped_cp = control_plane_dir.strip()
+            if not stripped_cp:
+                raise PromptResolutionError("control_plane_dir must not be empty")
+            cp_path = Path(stripped_cp)
+        else:
+            cp_path = control_plane_dir
+        override = cp_path / ref
         attempted.append(str(override))
         if override.is_file():
             return override
-
-    attempted.append(str(ref))
-    if ref.is_file():
-        return ref
+    else:
+        attempted.append(str(ref))
+        if ref.is_file():
+            return ref
 
     fallback_name = ref.name
     if fallback_name in _BUNDLED_PROMPTS:
         bundled = resources.files(PROMPT_TEMPLATES_PACKAGE).joinpath(fallback_name)
+        attempted.append(f"<bundled:{PROMPT_TEMPLATES_PACKAGE}/{fallback_name}>")
         # materialize a real path only when the resource exists; imported
         # wheels always carry package data, source trees carry it in-tree.
         if bundled.is_file():
-            path = Path(str(bundled))
-            attempted.append(f"<bundled:{PROMPT_TEMPLATES_PACKAGE}/{fallback_name}>")
-            return path
+            return Path(str(bundled))
 
     raise PromptResolutionError("Prompt template not found; tried: " + ", ".join(attempted))
 

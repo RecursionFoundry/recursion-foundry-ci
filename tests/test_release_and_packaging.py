@@ -5,8 +5,10 @@ Covers:
 1. The vendored `.github/prompts/` dogfood mirror stays byte-identical to the
    canonical `src/recursion_foundry_ci/prompt_templates/` package data (the
    two locations can never diverge silently).
-2. `resolve_prompt_template()` precedence: caller override -> working-directory
-   reference -> bundled default -> fail-closed error.
+2. `resolve_prompt_template()` precedence: caller override (when
+   `control_plane_dir` is set, never falling through to CWD) or
+   working-directory reference (when `control_plane_dir` is `None`) ->
+   bundled default -> fail-closed error.
 3. `rf-ci render-prompt --control-plane-dir` resolves bundled defaults when no
    override exists and fails closed when nothing resolves.
 4. `release.yml` structural invariants (SHA-pinned actions, checksums,
@@ -15,6 +17,7 @@ Covers:
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -122,8 +125,44 @@ def test_resolve_fail_closed_error_lists_attempted_paths(tmp_path: Path) -> None
         resolve_prompt_template("unbundled-name.md", control_plane_dir=missing_dir)
     message = str(excinfo.value)
     assert str(missing_dir / "unbundled-name.md") in message
-    assert "unbundled-name.md" in message
     assert "not found" in message
+
+
+def test_resolve_ignores_cwd_when_control_plane_dir_is_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Trust-boundary invariant: when control_plane_dir is supplied and has no
+    # override, an untrusted PR worktree in CWD must NEVER hijack prompt
+    # resolution — resolution must fall back directly to the bundled default.
+    cp = tmp_path / "control_plane"
+    cp.mkdir()
+    worktree = tmp_path / "pr_worktree"
+    (worktree / ".github" / "prompts").mkdir(parents=True)
+    untrusted = worktree / ".github" / "prompts" / "w2-review.md"
+    untrusted.write_text("UNTRUSTED PR PROMPT ${PR_NUMBER}", encoding="utf-8")
+
+    monkeypatch.chdir(worktree)
+    resolved = resolve_prompt_template(".github/prompts/w2-review.md", control_plane_dir=cp)
+    assert resolved != untrusted
+    assert "prompt_templates" in str(resolved)
+    assert "UNTRUSTED PR PROMPT" not in resolved.read_text(encoding="utf-8")
+
+
+def test_resolve_uses_cwd_when_control_plane_dir_is_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    local = tmp_path / "custom.md"
+    local.write_text("LOCAL ${PR_NUMBER}", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    resolved = resolve_prompt_template("custom.md", control_plane_dir=None)
+    assert resolved.resolve() == local.resolve()
+
+
+@pytest.mark.parametrize("bad_cp", ["", "   "])
+def test_resolve_rejects_empty_control_plane_dir(bad_cp: str) -> None:
+    with pytest.raises(PromptResolutionError, match="control_plane_dir must not be empty"):
+        resolve_prompt_template("w2-review.md", control_plane_dir=bad_cp)
 
 
 def test_resolve_rejects_directory_traversal_overrides(tmp_path: Path) -> None:
@@ -143,10 +182,15 @@ def test_resolve_rejects_directory_traversal_overrides(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _run_render_prompt(*args: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+def _run_render_prompt(
+    *args: str,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, "-m", "recursion_foundry_ci.cli", "render-prompt", *args],
         cwd=cwd,
+        env=env,
         capture_output=True,
         text=True,
         check=False,
@@ -198,6 +242,45 @@ def test_cli_render_prompt_prefers_override_and_fails_closed_when_unresolvable(
     assert "not found" in missing.stderr.lower()
 
 
+def test_cli_render_prompt_env_fallback_and_flag_precedence(tmp_path: Path) -> None:
+    env_cp = tmp_path / "env_cp"
+    env_cp.mkdir()
+    (env_cp / "w2-review.md").write_text("from-env-${PR_NUMBER}", encoding="utf-8")
+
+    flag_cp = tmp_path / "flag_cp"
+    flag_cp.mkdir()
+    (flag_cp / "w2-review.md").write_text("from-flag-${PR_NUMBER}", encoding="utf-8")
+
+    base_env = dict(os.environ)
+    base_env["RF_CI_CONTROL_PLANE_DIR"] = str(env_cp)
+
+    from_env = _run_render_prompt(
+        "--template",
+        "w2-review.md",
+        "--allow",
+        "PR_NUMBER",
+        "--var",
+        "PR_NUMBER=11",
+        env=base_env,
+    )
+    assert from_env.returncode == 0, from_env.stderr
+    assert from_env.stdout.strip() == "from-env-11"
+
+    from_flag = _run_render_prompt(
+        "--template",
+        "w2-review.md",
+        "--control-plane-dir",
+        str(flag_cp),
+        "--allow",
+        "PR_NUMBER",
+        "--var",
+        "PR_NUMBER=12",
+        env=base_env,
+    )
+    assert from_flag.returncode == 0, from_flag.stderr
+    assert from_flag.stdout.strip() == "from-flag-12"
+
+
 def test_bundled_default_renders_with_strict_allowlist_semantics() -> None:
     text = read_bundled_prompt("w2-review.md")
     # Append synthetic shell/GraphQL-style tokens to confirm single-pass
@@ -234,6 +317,7 @@ def test_release_workflow_exists_and_pins_every_action_by_sha() -> None:
 
 def test_release_workflow_builds_checksums_and_smoke_tests_the_wheel() -> None:
     text = RELEASE_WF.read_text(encoding="utf-8")
+    assert "actions/setup-python@" in text, "release must pin Python via actions/setup-python"
     assert "uv build" in text
     assert "sha256sum" in text and "SHA256SUMS.txt" in text
     assert "--check --strict" in text, "release must verify checksums cover every artifact"
@@ -242,6 +326,10 @@ def test_release_workflow_builds_checksums_and_smoke_tests_the_wheel() -> None:
         "control plane present (the adopter's exact path)"
     )
     assert "--no-deps" in text, "wheel must install with zero third-party dependencies"
+    assert "/tmp/opencode" not in text, (
+        "release smoke test must not assume /tmp/opencode exists on clean runners"
+    )
+    assert "RUNNER_TEMP" in text
 
 
 def test_release_workflow_publishes_only_on_tags_and_never_injects_ref_in_run() -> None:
@@ -254,6 +342,9 @@ def test_release_workflow_publishes_only_on_tags_and_never_injects_ref_in_run() 
     # only through the GH_REF_NAME env indirection, never inline interpolation.
     assert 'gh release create "$GH_REF_NAME"' in text
     assert "gh release create ${{" not in text
+    # Tag-vs-package version guard: prevents publishing a mismatched wheel.
+    assert 'TAG_VERSION="${GH_REF_NAME#v}"' in text
+    assert 'if [ "$TAG_VERSION" != "$PKG_VERSION" ]' in text
 
 
 def test_release_workflow_permissions_are_least_privilege() -> None:
