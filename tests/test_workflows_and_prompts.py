@@ -30,6 +30,65 @@ EXPECTED_WORKFLOWS = (
     "tracker-intake-poll.yml",
 )
 
+# Workflows converted to the reusable-workflow pattern (REC-92 / 81c). The
+# public caller keeps its filename, triggers, job `permissions:`, and
+# `concurrency:`; the job body lives in the matching `reusable-*.yml`, which is
+# also directly callable by other repositories (REC-80). Caller -> reusable.
+CONVERTED_WORKFLOWS: dict[str, str] = {
+    "ai-review-watchdog.yml": "reusable-ai-review-watchdog.yml",
+}
+
+REUSABLE_WORKFLOW_GLOB = "reusable-*.yml"
+
+
+def _job_delegates_to_reusable(job: Any) -> bool:
+    """True when a job delegates to a local reusable workflow (thin caller)."""
+    if not isinstance(job, dict):
+        return False
+    uses = str(job.get("uses") or "")
+    return uses.startswith("./.github/workflows/") and "reusable-" in uses
+
+
+def _is_thin_caller(doc: Any) -> bool:
+    """True when EVERY job of a workflow delegates to a local reusable workflow."""
+    jobs = (doc or {}).get("jobs") or {}
+    if not jobs:
+        return False
+    return all(_job_delegates_to_reusable(job) for job in jobs.values())
+
+
+def _rf_ci_job(reusable: Any) -> dict[str, Any]:
+    """The reusable-workflow job that installs rf-ci via `setup-rf-ci`.
+
+    That job is the one whose job-level `env:` carries the config switch, so
+    contract tests locate it structurally instead of assuming the first job.
+    """
+    for job in (reusable or {}).get("jobs", {}).values():
+        if not isinstance(job, dict):
+            continue
+        for step in job.get("steps") or []:
+            if isinstance(step, dict) and str(step.get("uses") or "").endswith("/setup-rf-ci"):
+                return job
+    raise AssertionError("reusable workflow has no setup-rf-ci job")
+
+
+def _resolve_workflow_logic(path: Path) -> Path:
+    """Resolve a thin caller to the reusable workflow that owns its logic.
+
+    A thin caller has every job delegating via `uses: ./.github/workflows/...`
+    and no inline `steps`; anything else is its own logic target. Shared helper
+    so a converted caller's invariants stay pinned against the reusable file
+    (REC-92 / 81c).
+    """
+    doc = _load_yaml_if_available(path)
+    if not _is_thin_caller(doc):
+        return path
+    (first_job,) = [
+        job for job in (doc or {}).get("jobs", {}).values() if _job_delegates_to_reusable(job)
+    ][:1]
+    return WORKFLOWS_DIR / Path(str(first_job["uses"])).name
+
+
 EXPECTED_PROMPTS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "w1-implement.md": (
         ("ISSUE_ID", "BRANCH", "REPO", "ISSUE_CONTENT", "TRACKER_BACKEND"),
@@ -147,6 +206,13 @@ def _extract_checkout_blocks_fallback(text: str) -> list[tuple[int, str]]:
 def test_expected_workflows_and_support_files_exist() -> None:
     for name in EXPECTED_WORKFLOWS:
         assert (WORKFLOWS_DIR / name).is_file(), f"Missing workflow: {name}"
+
+    # REC-92 / 81c: every converted caller also ships its reusable logic file.
+    for caller_name, reusable_name in CONVERTED_WORKFLOWS.items():
+        assert (WORKFLOWS_DIR / caller_name).is_file(), f"Missing caller workflow: {caller_name}"
+        assert (WORKFLOWS_DIR / reusable_name).is_file(), (
+            f"Missing reusable workflow {reusable_name} for {caller_name}"
+        )
 
     assert (ACTIONS_DIR / "run-agent" / "action.yml").is_file()
     assert (ACTIONS_DIR / "setup-rf-ci" / "action.yml").is_file()
@@ -343,6 +409,15 @@ def test_all_config_references_route_through_rf_ci_config_path() -> None:
         # Delete every ${{ ... }} expression span; any leftover that names
         # the config file is a hardcoded reference the switch misses.
         stripped = re.sub(r"\$\{\{.*?\}\}", "", text, flags=re.DOTALL)
+
+        # REC-92 / 81c: a thin caller delegates all logic — including the
+        # RF_CI_CONFIG_PATH switch — to its reusable-*.yml, so it must stay
+        # free of config references itself.
+        if _is_thin_caller(parsed):
+            assert ".agentic-ci.toml" not in stripped, (
+                f"{wf_path.name}: thin caller must not hardcode a config reference"
+            )
+            continue
 
         if wf_path.name in switch_exempt:
             assert ".agentic-ci.toml" in stripped, (
@@ -967,8 +1042,10 @@ def test_watchdog_workflow_linear_sync_and_orphan_sweep_invariants() -> None:
     """PR 3c (REC-41) + REC-58: W6's scan step carries the tracker
     credentials (LINEAR_API_KEY plus the Jira JIRA_EMAIL/JIRA_API_TOKEN
     pair), and its step summary surfaces mirror targets/paths plus the
-    orphan sweep report."""
-    doc = _load_yaml_if_available(WORKFLOWS_DIR / "ai-review-watchdog.yml")
+    orphan sweep report. REC-92 / 81c: W6 is a thin caller, so the invariants
+    resolve through the reusable logic workflow."""
+    logic = _resolve_workflow_logic(WORKFLOWS_DIR / "ai-review-watchdog.yml")
+    doc = _load_yaml_if_available(logic)
     scan = next(
         s for s in _iter_steps_from_parsed(doc) if "watchdog-scan" in str(s.get("run") or "")
     )
@@ -976,6 +1053,19 @@ def test_watchdog_workflow_linear_sync_and_orphan_sweep_invariants() -> None:
     assert env.get("LINEAR_API_KEY") == "${{ secrets.LINEAR_API_KEY }}"
     assert env.get("JIRA_EMAIL") == "${{ secrets.JIRA_EMAIL }}"
     assert env.get("JIRA_API_TOKEN") == "${{ secrets.JIRA_API_TOKEN }}"
+    # REC-92 / 81c: the scan step carries the full HITL notification set too —
+    # a dropped secret silently disables mirroring/notification on that backend.
+    for secret in (
+        "SLACK_BOT_TOKEN",
+        "SLACK_CHANNEL_ID",
+        "TELEGRAM_BOT_TOKEN",
+        "TELEGRAM_CHAT_ID",
+        "HITL_WEBHOOK_URL",
+    ):
+        assert env.get(secret) == f"${{{{ secrets.{secret} }}}}", (
+            f"watchdog scan step must wire {secret}"
+        )
+    assert "RF_CI_HITL_BACKEND" in env
     assert not str(scan.get("uses") or ""), "The scan must stay a trusted run: step"
 
     summary = str(scan["run"])
@@ -991,6 +1081,222 @@ def test_watchdog_workflow_linear_sync_and_orphan_sweep_invariants() -> None:
     # tracker mutations are covered by unit tests; the summary only labels
     # actions as "Would ...".
     assert "Would" in summary
+
+
+def test_reusable_workflow_contract_and_thin_caller_wiring() -> None:
+    """REC-92 / 81c: each converted workflow is a thin caller whose sole job
+    delegates to its reusable-*.yml, and that reusable workflow honors the
+    cross-repo contract — trusted `_control_plane` + pinned `_rf_ci`
+    checkouts, `setup-rf-ci` as the only install path, and caller-owned
+    `concurrency:`."""
+    for caller_name, reusable_name in CONVERTED_WORKFLOWS.items():
+        caller_path = WORKFLOWS_DIR / caller_name
+        reusable_path = WORKFLOWS_DIR / reusable_name
+        caller = _load_yaml_if_available(caller_path)
+        reusable = _load_yaml_if_available(reusable_path)
+
+        # 1. Thin caller: exactly one job, delegating, with no inline steps.
+        caller_jobs = caller["jobs"]
+        assert len(caller_jobs) == 1, f"{caller_name} must have a single delegating job"
+        (caller_job,) = caller_jobs.values()
+        assert caller_job.get("uses") == f"./.github/workflows/{reusable_name}", (
+            f"{caller_name} must call {reusable_name}"
+        )
+        assert "steps" not in caller_job, f"{caller_name} must stay thin (no inline steps)"
+
+        # The caller pins the upstream revision it delegates to; the exact ref
+        # value is per-workflow (`github.sha` for W6, the default branch for the
+        # PR workflows) and asserted beside that workflow.
+        caller_with = caller_job.get("with") or {}
+        assert caller_with.get("control-plane-ref"), f"{caller_name} must pass control-plane-ref"
+
+        # Explicit least-privilege secret forwarding — never `secrets: inherit`.
+        assert caller_job.get("secrets") != "inherit"
+        caller_secrets = caller_job.get("secrets")
+        assert isinstance(caller_secrets, dict), f"{caller_name} must forward secrets explicitly"
+        # The caller keeps both the triggers and the run-shaping knobs.
+        assert "permissions" in caller_job
+        assert "concurrency" in caller
+        assert "concurrency" not in reusable, (
+            f"{reusable_name} must not own concurrency: (the caller does)"
+        )
+        caller_text = caller_path.read_text(encoding="utf-8")
+        assert "pip install" not in caller_text, f"{caller_name} must stay free of installs"
+        assert ".agentic-ci.toml" not in caller_text, (
+            f"{caller_name} must stay free of config references"
+        )
+
+        # 2. The caller resolves to its reusable logic target.
+        assert _resolve_workflow_logic(caller_path) == reusable_path
+
+        # 3. Reusable workflow declares workflow_call with a REQUIRED pinned ref
+        #    and the documented repository default.
+        on = reusable[True] if True in reusable else reusable["on"]
+        wc = on["workflow_call"]
+        assert wc["inputs"]["control-plane-ref"]["required"] is True, (
+            f"{reusable_name}: control-plane-ref must be required (fail-closed pin)"
+        )
+        assert wc["inputs"]["control-plane-repository"]["default"] == (
+            "RecursionFoundry/recursion-foundry-ci"
+        ), f"{reusable_name}: unexpected control-plane-repository default"
+        # Every secret the reusable declares is forwarded by the caller, by name
+        # (a dropped secret silently disables its notification/mirror path).
+        declared_secrets = set((wc.get("secrets") or {}).keys())
+        assert set(caller_secrets.keys()) == declared_secrets, (
+            f"{caller_name} secret forwarding must match {reusable_name} declarations: "
+            f"{sorted(set(caller_secrets.keys()) ^ declared_secrets)}"
+        )
+
+        # 4. Trusted control-plane + pinned rf-ci checkouts, both
+        #    persist-credentials: false. The rf-ci checkout falls back to
+        #    github.token only when the caller supplies no CONTROL_PLANE_TOKEN.
+        steps = _iter_steps_from_parsed(reusable)
+        checkouts = {
+            str((s.get("with") or {}).get("path")): s
+            for s in steps
+            if str(s.get("uses") or "").startswith("actions/checkout@")
+        }
+        assert "_control_plane" in checkouts, f"{reusable_name} must check out _control_plane"
+        assert "_rf_ci" in checkouts, f"{reusable_name} must check out _rf_ci"
+        control_plane_with = checkouts["_control_plane"]["with"]
+        # Trusted default-branch pin; the exact expression is per-workflow (a
+        # `schedule`-only caller needs a `|| github.ref_name` fallback) and is
+        # asserted beside that workflow.
+        assert "github.event.repository.default_branch" in str(control_plane_with["ref"])
+        assert control_plane_with["persist-credentials"] is False
+        rf_ci_with = checkouts["_rf_ci"]["with"]
+        assert rf_ci_with["repository"] == "${{ inputs.control-plane-repository }}"
+        assert rf_ci_with["ref"] == "${{ inputs.control-plane-ref }}"
+        assert rf_ci_with["persist-credentials"] is False
+        assert rf_ci_with["token"] == "${{ secrets.CONTROL_PLANE_TOKEN || github.token }}"
+
+        # 5. `setup-rf-ci` is the only rf-ci install path: no inline pip
+        #    install, and exactly one setup-rf-ci step sourced from _rf_ci.
+        reusable_text = reusable_path.read_text(encoding="utf-8")
+        assert "pip install" not in reusable_text, (
+            f"{reusable_name} must install rf-ci only via setup-rf-ci"
+        )
+        setup_steps = [
+            s for s in steps if str(s.get("uses") or "") == "./_rf_ci/.github/actions/setup-rf-ci"
+        ]
+        assert len(setup_steps) == 1, "setup-rf-ci must be the sole rf-ci install path"
+        assert setup_steps[0]["with"]["source-dir"] == "_rf_ci"
+
+        # 6. Job-level env: workflow-level env does not cross the caller/callee
+        #    boundary, so the trusted config switch and repo are declared on the
+        #    reusable job (per-workflow extras like W6's DRY_RUN are asserted
+        #    beside the workflow that needs them).
+        job_env = _rf_ci_job(reusable).get("env") or {}
+        assert job_env.get("RF_CI_CONFIG") == (
+            "${{ format('_control_plane/{0}', vars.RF_CI_CONFIG_PATH || '.agentic-ci.toml') }}"
+        ), f"{reusable_name}: RF_CI_CONFIG must route through the switch under _control_plane"
+        assert job_env.get("GH_REPO") == "${{ github.repository }}"
+
+
+def test_w6_watchdog_conversion_invariants() -> None:
+    """REC-92 / 81c-1: W6-specific caller→reusable expectations — the exact
+    trigger set, the pinned `control-plane-ref`/`dry_run` mapping, W6's original
+    five-scope permissions on both sides, the job-level dry-run gate, the
+    reusable `dry_run` default, and the dry-run-never-pages guarantee (including
+    the notify step's paging credentials)."""
+    caller_path = WORKFLOWS_DIR / "ai-review-watchdog.yml"
+    reusable_path = WORKFLOWS_DIR / CONVERTED_WORKFLOWS["ai-review-watchdog.yml"]
+    caller = _load_yaml_if_available(caller_path)
+    reusable = _load_yaml_if_available(reusable_path)
+    (caller_job,) = caller["jobs"].values()
+    reusable_job = _rf_ci_job(reusable)
+    steps = _iter_steps_from_parsed(reusable)
+    # W6 is schedule-triggered, so its `_control_plane` ref needs the explicit
+    # `|| github.ref_name` fallback (a `schedule` payload has no event.repository).
+    control_plane_ref = next(
+        str((s.get("with") or {}).get("ref"))
+        for s in steps
+        if (s.get("with") or {}).get("path") == "_control_plane"
+    )
+    assert control_plane_ref == "${{ github.event.repository.default_branch || github.ref_name }}"
+
+    # Triggers + manual defaults are unchanged by the conversion.
+    caller_on = caller[True] if True in caller else caller["on"]
+    assert set(caller_on) == {"schedule", "workflow_dispatch"}, sorted(caller_on)
+    assert any(str(entry.get("cron")) == "*/30 * * * *" for entry in caller_on["schedule"])
+    dry_run_input = caller_on["workflow_dispatch"]["inputs"]["dry_run"]
+    assert str(dry_run_input["type"]) == "boolean"
+    assert dry_run_input["default"] is True
+
+    # The caller→reusable `with:` mapping is the safety-critical boundary: a
+    # missing dry_run would make a manual dispatch run LIVE.
+    caller_with = caller_job.get("with") or {}
+    assert caller_with.get("control-plane-ref") == "${{ github.sha }}"
+    assert caller_with.get("dry_run") == (
+        "${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}"
+    )
+
+    # W6's original five-scope permissions, pinned on BOTH sides: the reusable
+    # must not gain scopes (privilege creep) and the caller cap must grant each.
+    expected_perms = {
+        "contents": "read",
+        "issues": "write",
+        "pull-requests": "read",
+        "actions": "read",
+        "checks": "read",
+    }
+    assert reusable_job.get("permissions") == expected_perms
+    assert caller_job.get("permissions") == expected_perms
+
+    # schedule -> live; manual dispatch -> the typed dry_run input; a third-party
+    # caller that omits dry_run runs live (default false).
+    assert (reusable_job.get("env") or {}).get("DRY_RUN") == (
+        "${{ inputs.dry_run && 'true' || 'false' }}"
+    )
+    wc = (reusable[True] if True in reusable else reusable["on"])["workflow_call"]
+    assert wc["inputs"]["dry_run"]["default"] is False
+
+    # A dry-run scan must never page: the failure notification stays gated on a
+    # non-dry-run run and carries the full HITL backend set (the paging path).
+    notify = next((s for s in steps if "hitl-notify" in str(s.get("run") or "")), None)
+    assert notify is not None, "W6 must notify on scan failure"
+    notify_if = str(notify.get("if") or "")
+    assert "failure()" in notify_if and "env.DRY_RUN != 'true'" in notify_if, (
+        "dry-run scans must never send HITL notifications"
+    )
+    notify_env = notify.get("env") or {}
+    for secret in (
+        "SLACK_BOT_TOKEN",
+        "SLACK_CHANNEL_ID",
+        "TELEGRAM_BOT_TOKEN",
+        "TELEGRAM_CHAT_ID",
+        "HITL_WEBHOOK_URL",
+    ):
+        assert notify_env.get(secret) == f"${{{{ secrets.{secret} }}}}", (
+            f"watchdog notify step must wire {secret} (the HITL paging path)"
+        )
+    assert "RF_CI_HITL_BACKEND" in notify_env
+
+
+def test_reusable_workflows_are_workflow_call_and_referenced() -> None:
+    """REC-92 / 81c regression guard: every `reusable-*.yml` is reachable — it
+    declares `on: workflow_call` and is actually invoked by a workflow, so no
+    converted caller can silently orphan its logic file."""
+    reusable_files = sorted(WORKFLOWS_DIR.glob(REUSABLE_WORKFLOW_GLOB))
+    assert reusable_files, "expected at least one reusable-*.yml workflow"
+
+    referenced: set[str] = set()
+    for wf_path in sorted(WORKFLOWS_DIR.glob("*.yml")):
+        doc = _load_yaml_if_available(wf_path)
+        for job in ((doc or {}).get("jobs") or {}).values():
+            if not isinstance(job, dict):
+                continue
+            uses = str(job.get("uses") or "")
+            if uses.startswith("./.github/workflows/"):
+                referenced.add(Path(uses).name)
+
+    for reusable_path in reusable_files:
+        doc = _load_yaml_if_available(reusable_path)
+        on = doc[True] if True in doc else doc["on"]
+        assert "workflow_call" in on, f"{reusable_path.name} must declare on: workflow_call"
+        assert reusable_path.name in referenced, (
+            f"{reusable_path.name} is not called by any workflow"
+        )
 
 
 def test_w1_claims_issue_before_worker() -> None:
