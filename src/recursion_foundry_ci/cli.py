@@ -479,7 +479,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "render-prompt",
         help="Render a prompt template using strict allowlisted `${VAR}` substitution.",
     )
-    p_prompt.add_argument("--template", required=True, help="Path to prompt template file.")
+    p_prompt.add_argument(
+        "--template",
+        required=True,
+        help="Path to prompt template file, or bundled default name (e.g. w2-review.md).",
+    )
     p_prompt.add_argument(
         "--control-plane-dir",
         default=None,
@@ -845,11 +849,10 @@ def run_cli(
 
     try:
         if args.command == "render-prompt":
-            control_plane_dir = (
-                (args.control_plane_dir or "").strip()
-                or os.environ.get("RF_CI_CONTROL_PLANE_DIR", "").strip()
-                or None
-            )
+            if args.control_plane_dir is not None:
+                control_plane_dir: str | None = args.control_plane_dir
+            else:
+                control_plane_dir = os.environ.get("RF_CI_CONTROL_PLANE_DIR", "").strip() or None
             try:
                 template_path = resolve_prompt_template(args.template, control_plane_dir)
             except PromptResolutionError as exc:

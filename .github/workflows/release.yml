@@ -72,6 +72,7 @@ jobs:
           .smoke-venv/bin/rf-ci render-prompt \
             --template w2-review.md \
             --allow "PR_NUMBER,HEAD_SHA,REPO,REVIEWER_LOGIN,WORKER_LOGIN" \
+            --require "PR_NUMBER,HEAD_SHA,REPO,REVIEWER_LOGIN,WORKER_LOGIN" \
             --var "PR_NUMBER=42" \
             --var "HEAD_SHA=deadbeefdeadbeefdeadbeefdeadbeefdeadbeef" \
             --var "REPO=example/consumer" \
@@ -95,7 +96,7 @@ jobs:
           sha256sum --check --strict ../SHA256SUMS.txt
 
       - name: Create GitHub Release
-        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REF_NAME: ${{ github.ref_name }}
@@ -114,7 +115,7 @@ jobs:
             dist/*.whl dist/*.tar.gz SHA256SUMS.txt
 
       - name: Upload build artifacts (workflow_dispatch dry run)
-        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        if: ${{ !(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: rf-ci-dist

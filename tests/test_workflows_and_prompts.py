@@ -325,7 +325,9 @@ def test_all_config_references_route_through_rf_ci_config_path() -> None:
                     stripped_line = line.strip()
                     if not stripped_line or stripped_line.startswith("#"):
                         continue
-                    match = re.match(r"(?:\S+/)?rf-ci\s+(\S+)", stripped_line)
+                    match = re.search(
+                        r"(?:^|[;&|`(]|\$\()\s*(?:\"?\S+/)?rf-ci\"?\s+(\S+)", stripped_line
+                    )
                     if match:
                         subcmd = match.group(1)
                         assert subcmd in config_free_subcommands, (

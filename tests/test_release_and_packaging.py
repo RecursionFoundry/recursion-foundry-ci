@@ -165,6 +165,23 @@ def test_resolve_rejects_empty_control_plane_dir(bad_cp: str) -> None:
         resolve_prompt_template("w2-review.md", control_plane_dir=bad_cp)
 
 
+@pytest.mark.parametrize("dot_cp", [".", Path(".")])
+def test_resolve_accepts_dot_control_plane_dir(
+    dot_cp: str | Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # run-agent's control-plane-dir input defaults to '.'; both "." and Path(".")
+    # must remain valid control-plane directories (override when present,
+    # bundled fallback otherwise).
+    monkeypatch.chdir(tmp_path)
+    fallback = resolve_prompt_template("w2-review.md", control_plane_dir=dot_cp)
+    assert "prompt_templates" in str(fallback)
+
+    override = tmp_path / "w2-review.md"
+    override.write_text("DOT_OVERRIDE ${PR_NUMBER}", encoding="utf-8")
+    resolved = resolve_prompt_template("w2-review.md", control_plane_dir=dot_cp)
+    assert resolved.resolve() == override.resolve()
+
+
 def test_resolve_rejects_directory_traversal_overrides(tmp_path: Path) -> None:
     # A control-plane-relative reference pointing outside the control plane
     # (e.g. "../secret.md") must not be honored as an override; it fails closed
@@ -281,6 +298,28 @@ def test_cli_render_prompt_env_fallback_and_flag_precedence(tmp_path: Path) -> N
     assert from_flag.stdout.strip() == "from-flag-12"
 
 
+def test_cli_render_prompt_rejects_empty_control_plane_dir_flag(tmp_path: Path) -> None:
+    # An explicit empty --control-plane-dir must fail closed rather than
+    # silently falling back to CWD (which may be an untrusted PR worktree).
+    untrusted = tmp_path / "w2-review.md"
+    untrusted.write_text("UNTRUSTED ${PR_NUMBER}", encoding="utf-8")
+
+    result = _run_render_prompt(
+        "--template",
+        "w2-review.md",
+        "--control-plane-dir",
+        "",
+        "--allow",
+        "PR_NUMBER",
+        "--var",
+        "PR_NUMBER=13",
+        cwd=tmp_path,
+    )
+    assert result.returncode != 0
+    assert "control_plane_dir must not be empty" in result.stderr
+    assert "UNTRUSTED" not in result.stdout
+
+
 def test_bundled_default_renders_with_strict_allowlist_semantics() -> None:
     text = read_bundled_prompt("w2-review.md")
     # Append synthetic shell/GraphQL-style tokens to confirm single-pass
@@ -335,9 +374,14 @@ def test_release_workflow_builds_checksums_and_smoke_tests_the_wheel() -> None:
 def test_release_workflow_publishes_only_on_tags_and_never_injects_ref_in_run() -> None:
     text = RELEASE_WF.read_text(encoding="utf-8")
     assert '"v*"' in text and "workflow_dispatch" in text
-    # The release step is conditional on a tag ref.
-    release_step = [line for line in text.splitlines() if "refs/tags/v" in line]
-    assert release_step, "release creation must be gated on refs/tags/v"
+    # The release step is conditional on a push of a tag ref (so a manual
+    # workflow_dispatch against a tag ref stays a build-only dry run).
+    release_step = [
+        line
+        for line in text.splitlines()
+        if "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')" in line
+    ]
+    assert release_step, "release creation must be gated on push to refs/tags/v"
     # Template-injection hygiene: github.ref_name reaches `gh release create`
     # only through the GH_REF_NAME env indirection, never inline interpolation.
     assert 'gh release create "$GH_REF_NAME"' in text

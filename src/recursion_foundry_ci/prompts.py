@@ -61,7 +61,7 @@ def read_bundled_prompt(filename: str) -> str:
         return (
             resources.files(PROMPT_TEMPLATES_PACKAGE).joinpath(filename).read_text(encoding="utf-8")
         )
-    except FileNotFoundError as exc:  # pragma: no cover - broken install
+    except (FileNotFoundError, ModuleNotFoundError) as exc:  # pragma: no cover - broken install
         raise PromptResolutionError(
             f"Bundled prompt data missing from installed package: {filename!r}"
         ) from exc
@@ -77,15 +77,16 @@ def resolve_prompt_template(
     default is the fallback so adopting repos never copy prompt files):
 
     1. Absolute reference: must exist on disk (no implicit override).
-    2. Caller override (when `control_plane_dir` is supplied):
+    2. Upward-traversal guard: relative references containing `..` fail closed.
+    3. Caller override (when `control_plane_dir` is supplied):
        `<control_plane_dir>/<prompt_file>` only — never falls through to CWD,
        preserving the trusted control-plane boundary against untrusted PR
        worktrees. Empty/whitespace string values fail closed.
-    3. Working-directory reference (only when `control_plane_dir` is `None`):
+    4. Working-directory reference (only when `control_plane_dir` is `None`):
        `<prompt_file>` relative to the current directory, when it exists.
-    4. Bundled default: the packaged template with the same basename, when
+    5. Bundled default: the packaged template with the same basename, when
        `basename` is one of the bundled defaults.
-    5. Otherwise raise PromptResolutionError listing every attempted path.
+    6. Otherwise raise PromptResolutionError listing every attempted path.
     """
     ref = Path(prompt_file)
     attempted: list[str] = []
@@ -120,11 +121,14 @@ def resolve_prompt_template(
 
     fallback_name = ref.name
     if fallback_name in _BUNDLED_PROMPTS:
-        bundled = resources.files(PROMPT_TEMPLATES_PACKAGE).joinpath(fallback_name)
         attempted.append(f"<bundled:{PROMPT_TEMPLATES_PACKAGE}/{fallback_name}>")
+        try:
+            bundled = resources.files(PROMPT_TEMPLATES_PACKAGE).joinpath(fallback_name)
+        except ModuleNotFoundError:  # pragma: no cover - broken install
+            bundled = None
         # materialize a real path only when the resource exists; imported
         # wheels always carry package data, source trees carry it in-tree.
-        if bundled.is_file():
+        if bundled is not None and bundled.is_file():
             return Path(str(bundled))
 
     raise PromptResolutionError("Prompt template not found; tried: " + ", ".join(attempted))
