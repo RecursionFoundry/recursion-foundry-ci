@@ -14,8 +14,10 @@ inputs:
     required: true
   prompt-file:
     description: >-
-      Path to the prompt template file (resolved relative to control-plane-dir
-      if not absolute).
+      Prompt template reference passed to rf-ci render-prompt with
+      --control-plane-dir (caller override under control-plane-dir wins; falls
+      back to the bundled default shipped in rf-ci; fails closed if neither
+      resolves without ever falling back to untrusted CWD).
     required: true
   prompt-allow-vars:
     description: >-
@@ -57,6 +59,12 @@ inputs:
   model:
     description: >-
       Optional model identifier passed to the selected runtime adapter.
+    default: ''
+  opencode-version:
+    description: >-
+      Optional pinned OpenCode CLI version override for runtime=opencode. When
+      empty, resolved from <control-plane-dir>/.github/opencode-version and
+      then from the version file shipped alongside this action.
     default: ''
   timeout-minutes:
     description: Timeout in minutes enforced via process-group timeout -k 30s.
@@ -200,7 +208,6 @@ runs:
         INPUT_CONTROL_PLANE_DIR: ${{ inputs.control-plane-dir }}
         INPUT_WORKING_DIR: ${{ inputs.working-directory }}
         INPUT_CONFIG_PATH: ${{ inputs.config-path }}
-        INPUT_PROMPT_FILE: ${{ inputs.prompt-file }}
         INPUT_COMMIT_NAME: ${{ inputs.commit-author-name }}
         INPUT_COMMIT_EMAIL: ${{ inputs.commit-author-email }}
       run: |
@@ -219,14 +226,9 @@ runs:
         CP_DIR="$(cd "$(resolve_path "$GITHUB_WORKSPACE" "$INPUT_CONTROL_PLANE_DIR")" && pwd)"
         WORK_DIR="$(cd "$(resolve_path "$GITHUB_WORKSPACE" "$INPUT_WORKING_DIR")" && pwd)"
         CFG_PATH="$(resolve_path "$CP_DIR" "$INPUT_CONFIG_PATH")"
-        PROMPT_PATH="$(resolve_path "$CP_DIR" "$INPUT_PROMPT_FILE")"
 
         if [ ! -f "$CFG_PATH" ]; then
           echo "::error::Config file not found: $CFG_PATH" >&2
-          exit 1
-        fi
-        if [ ! -f "$PROMPT_PATH" ]; then
-          echo "::error::Prompt template not found: $PROMPT_PATH" >&2
           exit 1
         fi
 
@@ -242,7 +244,6 @@ runs:
           echo "control_plane_dir=${CP_DIR}"
           echo "working_directory=${WORK_DIR}"
           echo "config_path=${CFG_PATH}"
-          echo "prompt_path=${PROMPT_PATH}"
           echo "commit_author_name=${AUTHOR_NAME}"
           echo "commit_author_email=${AUTHOR_EMAIL}"
         } >> "$GITHUB_OUTPUT"
@@ -258,6 +259,7 @@ runs:
     # This must run before the setup hook so admin-invoked tooling inside the
     # worktree also cannot trip over untrusted runtime config.
     - name: Sanitize untrusted agent runtime config from worktree
+      id: sanitize
       if: ${{ inputs.runtime == 'opencode' }}
       shell: bash
       env:
@@ -265,23 +267,67 @@ runs:
         WORK_DIR: ${{ steps.paths.outputs.working_directory }}
       run: |
         set -euo pipefail
-        if [ "$WORK_DIR" = "$CP_DIR" ]; then
-          echo "Working directory is the control plane; nothing to sanitize."
-          exit 0
-        fi
-        rm -rf "$WORK_DIR/.opencode" "$WORK_DIR/opencode.json" "$WORK_DIR/opencode.jsonc" \
-          "$WORK_DIR/.opencode.json" "$WORK_DIR/.opencode.jsonc"
-        # npm resolves project config (.npmrc) from the CWD upward, and project
-        # config OUTRANKS user-level config pointers — a PR-supplied .npmrc with
-        # registry=/script-shell= is a pre-agent code-execution channel for the
-        # npx fallback. Remove it; npm config env-var VALUES (set at invocation)
-        # outrank any project config as a second layer.
-        rm -f "$WORK_DIR/.npmrc"
-        if [ -d "$CP_DIR/.opencode" ]; then
-          cp -a "$CP_DIR/.opencode" "$WORK_DIR/.opencode"
-          echo "Copied trusted control-plane .opencode into the worktree."
+        INJECTED_OPENCODE=false
+
+        if [ "$WORK_DIR" != "$CP_DIR" ]; then
+          rm -rf "$WORK_DIR/.opencode" "$WORK_DIR/opencode.json" "$WORK_DIR/opencode.jsonc" \
+            "$WORK_DIR/.opencode.json" "$WORK_DIR/.opencode.jsonc"
+          # npm resolves project config (.npmrc) from the CWD upward, and project
+          # config OUTRANKS user-level config pointers — a PR-supplied .npmrc with
+          # registry=/script-shell= is a pre-agent code-execution channel for the
+          # npx fallback. Remove it; npm config env-var VALUES (set at invocation)
+          # outrank any project config as a second layer.
+          rm -f "$WORK_DIR/.npmrc"
         else
-          echo "::warning::Control plane has no .opencode directory; agent will run with OpenCode defaults in the worktree." >&2
+          echo "Working directory is the control plane; skipping untrusted config deletion."
+        fi
+
+        ACTION_OPENCODE_DIR="${GITHUB_ACTION_PATH:+${GITHUB_ACTION_PATH}/../../../.opencode}"
+        COPIED_FROM=""
+        if [ -d "$CP_DIR/.opencode" ]; then
+          if [ "$WORK_DIR" != "$CP_DIR" ]; then
+            cp -a "$CP_DIR/.opencode" "$WORK_DIR/.opencode"
+            COPIED_FROM="control-plane"
+            echo "Copied trusted control-plane .opencode into the worktree."
+          fi
+        elif [ -n "$ACTION_OPENCODE_DIR" ] && [ -d "$ACTION_OPENCODE_DIR" ]; then
+          cp -a "$ACTION_OPENCODE_DIR" "$WORK_DIR/.opencode"
+          COPIED_FROM="action-fallback"
+          echo "Copied pinned upstream .opencode from action into the worktree."
+        else
+          echo "::warning::No .opencode directory found in control plane or action; agent will run with OpenCode defaults in the worktree." >&2
+        fi
+
+        # When .opencode/ was injected into a worktree that does not track
+        # .opencode/ in git (e.g., an adopting repo using the upstream action
+        # fallback), exclude it via git's local info/exclude so worker commits
+        # (`git add -A` / `git add .`) never accidentally commit it, and mark
+        # it for post-agent cleanup.
+        if [ "$COPIED_FROM" = "action-fallback" ]; then
+          IS_TRACKED=false
+          if git -C "$WORK_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+            if [ -n "$(git -C "$WORK_DIR" ls-files -- .opencode)" ]; then
+              IS_TRACKED=true
+            else
+              EXCLUDE_REL="$(git -C "$WORK_DIR" rev-parse --git-path info/exclude)"
+              if [[ "$EXCLUDE_REL" = /* ]]; then
+                EXCLUDE_FILE="$EXCLUDE_REL"
+              else
+                EXCLUDE_FILE="${WORK_DIR}/${EXCLUDE_REL}"
+              fi
+              mkdir -p "$(dirname "$EXCLUDE_FILE")"
+              if ! grep -qxF '.opencode/' "$EXCLUDE_FILE" 2>/dev/null; then
+                printf '\n.opencode/\n' >> "$EXCLUDE_FILE"
+              fi
+            fi
+          fi
+          if [ "$IS_TRACKED" = "false" ]; then
+            INJECTED_OPENCODE=true
+          fi
+        fi
+
+        if [ -n "${GITHUB_OUTPUT:-}" ]; then
+          echo "injected_opencode=${INJECTED_OPENCODE}" >> "$GITHUB_OUTPUT"
         fi
 
     # 4. Optional caller-supplied setup hook (replaces hardcoded language/DB bootstrap)
@@ -322,7 +368,8 @@ runs:
       id: prompt
       shell: bash
       env:
-        PROMPT_PATH: ${{ steps.paths.outputs.prompt_path }}
+        CP_DIR: ${{ steps.paths.outputs.control_plane_dir }}
+        PROMPT_FILE: ${{ inputs.prompt-file }}
         ALLOW_VARS: ${{ inputs.prompt-allow-vars }}
         REQUIRE_VARS: ${{ inputs.prompt-require-vars }}
       run: |
@@ -330,7 +377,7 @@ runs:
         mkdir -p /tmp/opencode
         PROMPT_DIR="$(mktemp -d /tmp/opencode/prompt-XXXXXXXX)"
         OUT_FILE="${PROMPT_DIR}/rendered.md"
-        CMD=(rf-ci render-prompt --template "$PROMPT_PATH" --allow "$ALLOW_VARS" --output "$OUT_FILE")
+        CMD=(rf-ci render-prompt --template "$PROMPT_FILE" --control-plane-dir "$CP_DIR" --allow "$ALLOW_VARS" --output "$OUT_FILE")
         if [ -n "$REQUIRE_VARS" ]; then
           CMD+=(--require "$REQUIRE_VARS")
         fi
@@ -345,18 +392,34 @@ runs:
       env:
         CP_DIR: ${{ steps.paths.outputs.control_plane_dir }}
         AGENT_NAME: ${{ inputs.agent }}
+        INPUT_OPENCODE_VERSION: ${{ inputs.opencode-version }}
       run: |
         set -euo pipefail
-        VERSION_FILE="${CP_DIR}/.github/opencode-version"
-        if [ ! -f "$VERSION_FILE" ]; then
-          echo "::error::Missing pinned OpenCode version file: $VERSION_FILE" >&2
+        VERSION="$(printf '%s' "$INPUT_OPENCODE_VERSION" | tr -d '[:space:]')"
+        if [ -z "$VERSION" ]; then
+          CP_VERSION_FILE="${CP_DIR}/.github/opencode-version"
+          ACTION_VERSION_FILE="${GITHUB_ACTION_PATH:+${GITHUB_ACTION_PATH}/../../opencode-version}"
+          if [ -f "$CP_VERSION_FILE" ]; then
+            VERSION="$(tr -d '[:space:]' < "$CP_VERSION_FILE")"
+          elif [ -n "$ACTION_VERSION_FILE" ] && [ -f "$ACTION_VERSION_FILE" ]; then
+            VERSION="$(tr -d '[:space:]' < "$ACTION_VERSION_FILE")"
+          fi
+        fi
+        if [ -z "$VERSION" ]; then
+          echo "::error::Missing pinned OpenCode version (checked opencode-version input, ${CP_DIR}/.github/opencode-version, and action default)" >&2
           exit 1
         fi
-        VERSION="$(tr -d '[:space:]' < "$VERSION_FILE")"
         echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
-        TEMPLATE_FILE="${CP_DIR}/.opencode/opencode.ci.template.json"
-        if [ -f "$TEMPLATE_FILE" ]; then
+        TEMPLATE_FILE=""
+        CP_TEMPLATE_FILE="${CP_DIR}/.opencode/opencode.ci.template.json"
+        ACTION_TEMPLATE_FILE="${GITHUB_ACTION_PATH:+${GITHUB_ACTION_PATH}/../../../.opencode/opencode.ci.template.json}"
+        if [ -f "$CP_TEMPLATE_FILE" ]; then
+          TEMPLATE_FILE="$CP_TEMPLATE_FILE"
+        elif [ -n "$ACTION_TEMPLATE_FILE" ] && [ -f "$ACTION_TEMPLATE_FILE" ]; then
+          TEMPLATE_FILE="$ACTION_TEMPLATE_FILE"
+        fi
+        if [ -n "$TEMPLATE_FILE" ]; then
           RENDERED_CFG="$(rf-ci render-prompt \
             --template "$TEMPLATE_FILE" \
             --allow DEFAULT_AGENT \
@@ -552,3 +615,14 @@ runs:
           git -C "$WORK_DIR" config --local --unset-all \
             'http.https://github.com/.extraheader' 2>/dev/null || true
         fi
+
+    # 12. Remove upstream .opencode/ injected from the action fallback when the
+    #     worktree does not track .opencode/, leaving no stray files behind.
+    - name: Clean up injected upstream .opencode directory
+      if: ${{ always() && steps.sanitize.outputs.injected_opencode == 'true' }}
+      shell: bash
+      env:
+        WORK_DIR: ${{ steps.paths.outputs.working_directory }}
+      run: |
+        set -euo pipefail
+        rm -rf "$WORK_DIR/.opencode"

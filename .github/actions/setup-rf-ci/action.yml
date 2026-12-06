@@ -1,0 +1,153 @@
+name: Set up rf-ci
+description: >-
+  Install the zero-dependency rf-ci control-plane CLI from either a local
+  checkout (source-dir) or a SHA-256-verified HTTPS release wheel
+  (wheel-url + wheel-sha256), with optional Python setup and
+  --force-reinstall support for post-agent tamper-sweep reinstalls.
+
+inputs:
+  source-dir:
+    description: >-
+      Local checkout directory containing pyproject.toml for rf-ci (e.g.,
+      './_control_plane' or '.'). Mutually exclusive with wheel-url /
+      wheel-sha256.
+    required: false
+    default: ''
+  wheel-url:
+    description: >-
+      Pinned HTTPS URL to a release .whl asset. Mutually exclusive with
+      source-dir; requires wheel-sha256.
+    required: false
+    default: ''
+  wheel-sha256:
+    description: >-
+      Expected 64-character hex SHA-256 checksum for wheel-url. Required when
+      wheel-url is set; forbidden when source-dir is set.
+    required: false
+    default: ''
+  force-reinstall:
+    description: >-
+      Pass --force-reinstall to pip install ('true' or 'false'). Used for
+      post-agent tamper-sweep reinstalls.
+    required: false
+    default: 'false'
+  python-version:
+    description: >-
+      Optional Python version to install via SHA-pinned actions/setup-python.
+      Empty skips Python setup.
+    required: false
+    default: ''
+  python-bin:
+    description: >-
+      Python executable used to invoke pip (<python-bin> -m pip install ...).
+    required: false
+    default: 'python3'
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python
+      if: ${{ inputs.python-version != '' }}
+      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install rf-ci
+      shell: bash
+      env:
+        SOURCE_DIR: ${{ inputs.source-dir }}
+        WHEEL_URL: ${{ inputs.wheel-url }}
+        WHEEL_SHA256: ${{ inputs.wheel-sha256 }}
+        FORCE_REINSTALL: ${{ inputs.force-reinstall }}
+        PYTHON_BIN: ${{ inputs.python-bin }}
+      run: |
+        set -euo pipefail
+
+        if [ -z "$PYTHON_BIN" ]; then
+          echo "::error::python-bin must not be empty" >&2
+          exit 1
+        fi
+
+        case "$FORCE_REINSTALL" in
+          true|false) ;;
+          *)
+            echo "::error::force-reinstall must be 'true' or 'false', got: $FORCE_REINSTALL" >&2
+            exit 1
+            ;;
+        esac
+
+        HAS_SOURCE=0
+        HAS_WHEEL_URL=0
+        HAS_WHEEL_SHA=0
+        if [ -n "$SOURCE_DIR" ]; then HAS_SOURCE=1; fi
+        if [ -n "$WHEEL_URL" ]; then HAS_WHEEL_URL=1; fi
+        if [ -n "$WHEEL_SHA256" ]; then HAS_WHEEL_SHA=1; fi
+
+        if [ "$HAS_SOURCE" -eq 1 ] && { [ "$HAS_WHEEL_URL" -eq 1 ] || [ "$HAS_WHEEL_SHA" -eq 1 ]; }; then
+          echo "::error::source-dir and wheel-url/wheel-sha256 are mutually exclusive" >&2
+          exit 1
+        fi
+
+        if [ "$HAS_SOURCE" -eq 0 ] && [ "$HAS_WHEEL_URL" -eq 0 ]; then
+          echo "::error::Must specify either source-dir or wheel-url + wheel-sha256" >&2
+          exit 1
+        fi
+
+        PIP_ARGS=(-m pip install --no-cache-dir --no-deps)
+        if [ "$FORCE_REINSTALL" = "true" ]; then
+          PIP_ARGS+=(--force-reinstall)
+        fi
+
+        if [ "$HAS_SOURCE" -eq 1 ]; then
+          if [ ! -d "$SOURCE_DIR" ]; then
+            echo "::error::source-dir does not exist or is not a directory: $SOURCE_DIR" >&2
+            exit 1
+          fi
+          ABS_SOURCE_DIR="$(cd -- "$SOURCE_DIR" && pwd)"
+          if [ ! -f "${ABS_SOURCE_DIR}/pyproject.toml" ]; then
+            echo "::error::source-dir does not contain pyproject.toml: $ABS_SOURCE_DIR" >&2
+            exit 1
+          fi
+          "$PYTHON_BIN" "${PIP_ARGS[@]}" "$ABS_SOURCE_DIR"
+          exit 0
+        fi
+
+        # Release-wheel mode: fail closed on missing/malformed hash or non-HTTPS URL.
+        if [ "$HAS_WHEEL_SHA" -eq 0 ]; then
+          echo "::error::wheel-sha256 is required when wheel-url is set" >&2
+          exit 1
+        fi
+
+        if ! [[ "$WHEEL_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]; then
+          echo "::error::wheel-sha256 must be a 64-character hex SHA-256 digest" >&2
+          exit 1
+        fi
+
+        if [[ "$WHEEL_URL" != https://* ]] || [[ "$WHEEL_URL" =~ [[:space:]] ]]; then
+          echo "::error::wheel-url must be an HTTPS URL with no whitespace" >&2
+          exit 1
+        fi
+
+        URL_NO_QUERY="${WHEEL_URL%%[?#]*}"
+        WHEEL_NAME="$(basename "$URL_NO_QUERY")"
+        if ! [[ "$WHEEL_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*\.whl$ ]]; then
+          echo "::error::wheel-url must point to a valid .whl filename, got: $WHEEL_NAME" >&2
+          exit 1
+        fi
+
+        TMP_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/setup-rf-ci-XXXXXXXX")"
+        trap 'rm -rf "$TMP_DIR"' EXIT
+
+        WHEEL_PATH="${TMP_DIR}/${WHEEL_NAME}"
+        curl --fail --silent --show-error --location \
+          --proto '=https' --tlsv1.2 \
+          --connect-timeout 15 --max-time 120 \
+          --retry 3 --retry-delay 2 \
+          --output "$WHEEL_PATH" \
+          "$WHEEL_URL"
+
+        NORMALIZED_SHA="$(printf '%s' "$WHEEL_SHA256" | tr '[:upper:]' '[:lower:]')"
+        printf '%s  %s\n' "$NORMALIZED_SHA" "$WHEEL_NAME" > "${TMP_DIR}/SHA256SUMS.txt"
+        (cd "$TMP_DIR" && sha256sum --check --strict SHA256SUMS.txt)
+
+        "$PYTHON_BIN" "${PIP_ARGS[@]}" "$WHEEL_PATH"
