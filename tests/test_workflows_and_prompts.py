@@ -149,6 +149,7 @@ def test_expected_workflows_and_support_files_exist() -> None:
         assert (WORKFLOWS_DIR / name).is_file(), f"Missing workflow: {name}"
 
     assert (ACTIONS_DIR / "run-agent" / "action.yml").is_file()
+    assert (ACTIONS_DIR / "setup-rf-ci" / "action.yml").is_file()
     assert (GITHUB_DIR / "opencode-version").is_file()
     assert (GITHUB_DIR / "opencode-version").read_text(encoding="utf-8").strip() == "2.0.26"
     assert (GITHUB_DIR / "actionlint.yaml").is_file()
