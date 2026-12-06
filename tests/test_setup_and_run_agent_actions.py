@@ -273,6 +273,9 @@ def test_setup_rf_ci_structural_invariants() -> None:
     assert "--force-reinstall" in run_body
     assert "sha256sum --check --strict" in run_body
     assert "--proto '=https'" in run_body
+    assert "--connect-timeout 15" in run_body
+    assert "--max-time 120" in run_body
+    assert 'cd -- "$SOURCE_DIR"' in run_body
 
     # Checksum verification must occur strictly before wheel pip install.
     sha_idx = run_body.index("sha256sum --check --strict")
@@ -309,9 +312,20 @@ def test_run_agent_cross_repo_fallback_structural_invariants() -> None:
     assert prompt_env["CP_DIR"] == "${{ steps.paths.outputs.control_plane_dir }}"
     assert '--template "$PROMPT_FILE" --control-plane-dir "$CP_DIR"' in str(prompt_step["run"])
 
-    # Step 3 and Step 7 include $GITHUB_ACTION_PATH fallbacks.
+    # Step 3 and Step 7 include $GITHUB_ACTION_PATH fallbacks, and Step 12
+    # cleans up injected upstream .opencode/ when untracked.
     sanitize_step = _get_step(doc, "Sanitize untrusted agent runtime config from worktree")
-    assert "${GITHUB_ACTION_PATH}/../../../.opencode" in str(sanitize_step["run"])
+    assert sanitize_step["id"] == "sanitize"
+    sanitize_run = str(sanitize_step["run"])
+    assert "${GITHUB_ACTION_PATH}/../../../.opencode" in sanitize_run
+    assert "info/exclude" in sanitize_run
+
+    cleanup_step = _get_step(doc, "Clean up injected upstream .opencode directory")
+    assert (
+        cleanup_step["if"]
+        == "${{ always() && steps.sanitize.outputs.injected_opencode == 'true' }}"
+    )
+    assert 'rm -rf "$WORK_DIR/.opencode"' in str(cleanup_step["run"])
 
     opencode_step = _get_step(doc, "Prepare OpenCode runtime config")
     opencode_env = opencode_step["env"]
@@ -476,6 +490,13 @@ def test_setup_rf_ci_fails_closed_on_checksum_mismatch_before_install(tmp_path: 
             "wheel-sha256 is required",
         ),
         (
+            "wheel-sha256-without-url-or-source",
+            {
+                "WHEEL_SHA256": "a" * 64,
+            },
+            "Must specify either source-dir or wheel-url + wheel-sha256",
+        ),
+        (
             "malformed-sha256-short",
             {
                 "WHEEL_URL": "https://example.com/recursion_foundry_ci-0.1.0-py3-none-any.whl",
@@ -541,6 +562,17 @@ def test_setup_rf_ci_fails_closed_on_invalid_inputs(
     res = _run_setup_rf_ci_script(env_overrides=overrides, cwd=tmp_path)
     assert res.returncode != 0, f"Case {label} unexpectedly succeeded"
     assert expected_err in res.stderr, f"Case {label}: {res.stderr!r}"
+
+
+def test_setup_rf_ci_fails_closed_when_source_dir_missing_pyproject(tmp_path: Path) -> None:
+    empty_dir = tmp_path / "not-a-python-pkg"
+    empty_dir.mkdir()
+    res = _run_setup_rf_ci_script(
+        env_overrides={"SOURCE_DIR": str(empty_dir)},
+        cwd=tmp_path,
+    )
+    assert res.returncode != 0
+    assert "does not contain pyproject.toml" in res.stderr
 
 
 # ---------------------------------------------------------------------------
@@ -698,6 +730,125 @@ def test_run_agent_sanitize_step_opencode_override_and_action_fallback(tmp_path:
     assert (work_dir / ".opencode" / "agents" / "worker.md").read_text(encoding="utf-8") == (
         "CALLER_AGENT"
     )
+
+
+def _init_git_repo(repo_dir: Path) -> None:
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo_dir, check=True)
+    (repo_dir / "README.md").write_text("# adopter\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo_dir, check=True)
+
+
+def test_run_agent_injected_opencode_is_git_excluded_and_cleaned_up(tmp_path: Path) -> None:
+    # 1. Adopting repo without .opencode/ (WORK_DIR != CP_DIR):
+    #    injected .opencode/ is excluded via .git/info/exclude so git status
+    #    stays clean and `git add -A` cannot stage it; cleanup removes it.
+    cp_dir = tmp_path / "cp"
+    cp_dir.mkdir()
+    work_dir = tmp_path / "adopter_worktree"
+    _init_git_repo(work_dir)
+    gh_out = tmp_path / "sanitize_out.txt"
+    gh_out.write_text("", encoding="utf-8")
+
+    res = _run_action_step(
+        "Sanitize untrusted agent runtime config from worktree",
+        env_overrides={
+            "CP_DIR": str(cp_dir),
+            "WORK_DIR": str(work_dir),
+            "GITHUB_ACTION_PATH": str(ACTIONS_DIR / "run-agent"),
+            "GITHUB_OUTPUT": str(gh_out),
+        },
+        cwd=tmp_path,
+    )
+    assert res.returncode == 0, res.stderr
+    assert (work_dir / ".opencode" / "agents" / "worker.md").is_file()
+    assert gh_out.read_text(encoding="utf-8").strip() == "injected_opencode=true"
+
+    status = subprocess.run(
+        ["git", "status", "--porcelain"],
+        cwd=work_dir,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert status.stdout.strip() == "", f"Injected .opencode dirtied git status: {status.stdout!r}"
+
+    subprocess.run(["git", "add", "-A"], cwd=work_dir, check=True)
+    staged = subprocess.run(
+        ["git", "diff", "--cached", "--name-only"],
+        cwd=work_dir,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert ".opencode" not in staged.stdout
+
+    # Post-agent cleanup step removes the injected .opencode/ directory.
+    res_cleanup = _run_action_step(
+        "Clean up injected upstream .opencode directory",
+        env_overrides={"WORK_DIR": str(work_dir)},
+        cwd=tmp_path,
+    )
+    assert res_cleanup.returncode == 0, res_cleanup.stderr
+    assert not (work_dir / ".opencode").exists()
+
+    # 2. Standalone caller with default WORK_DIR == CP_DIR and no .opencode/:
+    #    still falls back to $GITHUB_ACTION_PATH/../../../.opencode symmetrically.
+    standalone_dir = tmp_path / "standalone_repo"
+    _init_git_repo(standalone_dir)
+    gh_out_2 = tmp_path / "sanitize_out_2.txt"
+    gh_out_2.write_text("", encoding="utf-8")
+
+    res_standalone = _run_action_step(
+        "Sanitize untrusted agent runtime config from worktree",
+        env_overrides={
+            "CP_DIR": str(standalone_dir),
+            "WORK_DIR": str(standalone_dir),
+            "GITHUB_ACTION_PATH": str(ACTIONS_DIR / "run-agent"),
+            "GITHUB_OUTPUT": str(gh_out_2),
+        },
+        cwd=tmp_path,
+    )
+    assert res_standalone.returncode == 0, res_standalone.stderr
+    assert (standalone_dir / ".opencode" / "agents" / "worker.md").is_file()
+    assert gh_out_2.read_text(encoding="utf-8").strip() == "injected_opencode=true"
+    status_2 = subprocess.run(
+        ["git", "status", "--porcelain"],
+        cwd=standalone_dir,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert status_2.stdout.strip() == ""
+
+    # 3. Repo that already tracks .opencode/ in git: info/exclude is NOT
+    #    touched and injected_opencode stays false.
+    tracked_dir = tmp_path / "tracked_repo"
+    _init_git_repo(tracked_dir)
+    (tracked_dir / ".opencode" / "agents").mkdir(parents=True)
+    (tracked_dir / ".opencode" / "agents" / "worker.md").write_text("TRACKED", encoding="utf-8")
+    subprocess.run(["git", "add", ".opencode"], cwd=tracked_dir, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "track opencode"], cwd=tracked_dir, check=True)
+    gh_out_3 = tmp_path / "sanitize_out_3.txt"
+    gh_out_3.write_text("", encoding="utf-8")
+
+    res_tracked = _run_action_step(
+        "Sanitize untrusted agent runtime config from worktree",
+        env_overrides={
+            "CP_DIR": str(cp_dir),
+            "WORK_DIR": str(tracked_dir),
+            "GITHUB_ACTION_PATH": str(ACTIONS_DIR / "run-agent"),
+            "GITHUB_OUTPUT": str(gh_out_3),
+        },
+        cwd=tmp_path,
+    )
+    assert res_tracked.returncode == 0, res_tracked.stderr
+    assert gh_out_3.read_text(encoding="utf-8").strip() == "injected_opencode=false"
+    exclude_text = (tracked_dir / ".git" / "info" / "exclude").read_text(encoding="utf-8")
+    assert ".opencode/" not in exclude_text
 
 
 def test_run_agent_prepare_opencode_config_precedence_and_fail_closed(tmp_path: Path) -> None:

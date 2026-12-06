@@ -259,6 +259,7 @@ runs:
     # This must run before the setup hook so admin-invoked tooling inside the
     # worktree also cannot trip over untrusted runtime config.
     - name: Sanitize untrusted agent runtime config from worktree
+      id: sanitize
       if: ${{ inputs.runtime == 'opencode' }}
       shell: bash
       env:
@@ -266,27 +267,67 @@ runs:
         WORK_DIR: ${{ steps.paths.outputs.working_directory }}
       run: |
         set -euo pipefail
-        if [ "$WORK_DIR" = "$CP_DIR" ]; then
-          echo "Working directory is the control plane; nothing to sanitize."
-          exit 0
+        INJECTED_OPENCODE=false
+
+        if [ "$WORK_DIR" != "$CP_DIR" ]; then
+          rm -rf "$WORK_DIR/.opencode" "$WORK_DIR/opencode.json" "$WORK_DIR/opencode.jsonc" \
+            "$WORK_DIR/.opencode.json" "$WORK_DIR/.opencode.jsonc"
+          # npm resolves project config (.npmrc) from the CWD upward, and project
+          # config OUTRANKS user-level config pointers — a PR-supplied .npmrc with
+          # registry=/script-shell= is a pre-agent code-execution channel for the
+          # npx fallback. Remove it; npm config env-var VALUES (set at invocation)
+          # outrank any project config as a second layer.
+          rm -f "$WORK_DIR/.npmrc"
+        else
+          echo "Working directory is the control plane; skipping untrusted config deletion."
         fi
-        rm -rf "$WORK_DIR/.opencode" "$WORK_DIR/opencode.json" "$WORK_DIR/opencode.jsonc" \
-          "$WORK_DIR/.opencode.json" "$WORK_DIR/.opencode.jsonc"
-        # npm resolves project config (.npmrc) from the CWD upward, and project
-        # config OUTRANKS user-level config pointers — a PR-supplied .npmrc with
-        # registry=/script-shell= is a pre-agent code-execution channel for the
-        # npx fallback. Remove it; npm config env-var VALUES (set at invocation)
-        # outrank any project config as a second layer.
-        rm -f "$WORK_DIR/.npmrc"
+
         ACTION_OPENCODE_DIR="${GITHUB_ACTION_PATH:+${GITHUB_ACTION_PATH}/../../../.opencode}"
+        COPIED_FROM=""
         if [ -d "$CP_DIR/.opencode" ]; then
-          cp -a "$CP_DIR/.opencode" "$WORK_DIR/.opencode"
-          echo "Copied trusted control-plane .opencode into the worktree."
+          if [ "$WORK_DIR" != "$CP_DIR" ]; then
+            cp -a "$CP_DIR/.opencode" "$WORK_DIR/.opencode"
+            COPIED_FROM="control-plane"
+            echo "Copied trusted control-plane .opencode into the worktree."
+          fi
         elif [ -n "$ACTION_OPENCODE_DIR" ] && [ -d "$ACTION_OPENCODE_DIR" ]; then
           cp -a "$ACTION_OPENCODE_DIR" "$WORK_DIR/.opencode"
+          COPIED_FROM="action-fallback"
           echo "Copied pinned upstream .opencode from action into the worktree."
         else
           echo "::warning::No .opencode directory found in control plane or action; agent will run with OpenCode defaults in the worktree." >&2
+        fi
+
+        # When .opencode/ was injected into a worktree that does not track
+        # .opencode/ in git (e.g., an adopting repo using the upstream action
+        # fallback), exclude it via git's local info/exclude so worker commits
+        # (`git add -A` / `git add .`) never accidentally commit it, and mark
+        # it for post-agent cleanup.
+        if [ "$COPIED_FROM" = "action-fallback" ]; then
+          IS_TRACKED=false
+          if git -C "$WORK_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+            if [ -n "$(git -C "$WORK_DIR" ls-files -- .opencode)" ]; then
+              IS_TRACKED=true
+            else
+              EXCLUDE_REL="$(git -C "$WORK_DIR" rev-parse --git-path info/exclude)"
+              if [[ "$EXCLUDE_REL" = /* ]]; then
+                EXCLUDE_FILE="$EXCLUDE_REL"
+              else
+                EXCLUDE_FILE="${WORK_DIR}/${EXCLUDE_REL}"
+              fi
+              mkdir -p "$(dirname "$EXCLUDE_FILE")"
+              if ! grep -qxF '.opencode/' "$EXCLUDE_FILE" 2>/dev/null; then
+                printf '\n.opencode/\n' >> "$EXCLUDE_FILE"
+              fi
+            fi
+          fi
+          if [ "$IS_TRACKED" = "false" ]; then
+            INJECTED_OPENCODE=true
+          fi
+        fi
+
+        if [ -n "${GITHUB_OUTPUT:-}" ]; then
+          echo "injected_opencode=${INJECTED_OPENCODE}" >> "$GITHUB_OUTPUT"
         fi
 
     # 4. Optional caller-supplied setup hook (replaces hardcoded language/DB bootstrap)
@@ -574,3 +615,14 @@ runs:
           git -C "$WORK_DIR" config --local --unset-all \
             'http.https://github.com/.extraheader' 2>/dev/null || true
         fi
+
+    # 12. Remove upstream .opencode/ injected from the action fallback when the
+    #     worktree does not track .opencode/, leaving no stray files behind.
+    - name: Clean up injected upstream .opencode directory
+      if: ${{ always() && steps.sanitize.outputs.injected_opencode == 'true' }}
+      shell: bash
+      env:
+        WORK_DIR: ${{ steps.paths.outputs.working_directory }}
+      run: |
+        set -euo pipefail
+        rm -rf "$WORK_DIR/.opencode"

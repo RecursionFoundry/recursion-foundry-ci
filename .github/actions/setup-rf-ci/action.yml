@@ -103,7 +103,7 @@ runs:
             echo "::error::source-dir does not exist or is not a directory: $SOURCE_DIR" >&2
             exit 1
           fi
-          ABS_SOURCE_DIR="$(cd "$SOURCE_DIR" && pwd)"
+          ABS_SOURCE_DIR="$(cd -- "$SOURCE_DIR" && pwd)"
           if [ ! -f "${ABS_SOURCE_DIR}/pyproject.toml" ]; then
             echo "::error::source-dir does not contain pyproject.toml: $ABS_SOURCE_DIR" >&2
             exit 1
@@ -141,6 +141,7 @@ runs:
         WHEEL_PATH="${TMP_DIR}/${WHEEL_NAME}"
         curl --fail --silent --show-error --location \
           --proto '=https' --tlsv1.2 \
+          --connect-timeout 15 --max-time 120 \
           --retry 3 --retry-delay 2 \
           --output "$WHEEL_PATH" \
           "$WHEEL_URL"
