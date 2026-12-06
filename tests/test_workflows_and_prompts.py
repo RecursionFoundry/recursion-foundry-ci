@@ -302,8 +302,22 @@ def test_all_config_references_route_through_rf_ci_config_path() -> None:
     # ci.yml is the deliberate exemption: the repo's own CI must always
     # validate the shipped default config, regardless of the QA switch.
     switch_exempt = {"ci.yml"}
+    # Non-rf-ci utility workflows (REC-89): release.yml builds and publishes
+    # the wheel — it never executes the state machine, so it carries no
+    # config reference and no RF_CI_CONFIG_PATH switch by design.
+    non_rf_ci_workflows = {"release.yml"}
 
     for wf_path in sorted(WORKFLOWS_DIR.glob("*.yml")):
+        if wf_path.name in non_rf_ci_workflows:
+            # Config-free rf-ci subcommands (e.g. `render-prompt`, which never
+            # reads .agentic-ci.toml) are allowed in non-rf-ci workflows; any
+            # other invocation must route through the RF_CI_CONFIG_PATH switch.
+            raw = wf_path.read_text(encoding="utf-8")
+            assert re.search(r"rf-ci\s+render-prompt", raw) or "rf-ci" not in raw, (
+                f"{wf_path.name}: exempted as non-rf-ci but invokes rf-ci with a "
+                "config-consuming subcommand — route it through the switch"
+            )
+            continue
         text = wf_path.read_text(encoding="utf-8")
         parsed = _load_yaml_if_available(wf_path)
 

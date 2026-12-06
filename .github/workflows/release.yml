@@ -1,0 +1,112 @@
+# REC-89: Publish the zero-dependency `rf-ci` wheel + SHA256SUMS to GitHub Releases.
+#
+# Tag-triggered (`v*`) build-and-release; `workflow_dispatch` runs a build-only
+# dry run (artifacts are uploaded for inspection, no release is created).
+# PyPI publishing via Trusted Publishing is deliberately deferred (tracked
+# follow-up): GitHub Release wheel + hash verification first, per grooming
+# decision 2026-12-06.
+name: Release rf-ci
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build wheel & publish release
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    permissions:
+      # Release creation only; the workflow never mutates repository content.
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          # No cache on release builds: cache poisoning on the publishing path
+          # is unacceptable (zizmor cache-poisoning audit), and the build is
+          # seconds-long for a zero-dependency wheel.
+          enable-cache: false
+
+      - name: Build wheel and sdist
+        run: |
+          set -euo pipefail
+          uv build
+          ls -la dist/
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -- *.whl *.tar.gz > ../SHA256SUMS.txt
+          cat ../SHA256SUMS.txt
+
+      # Release-gate smoke test: the published wheel must install standalone
+      # (zero third-party deps) and resolve a bundled default prompt with NO
+      # control-plane override present — the exact path adopters rely on.
+      - name: Smoke-test wheel (bundled prompt resolution)
+        run: |
+          set -euo pipefail
+          python3 -m venv .smoke-venv
+          .smoke-venv/bin/pip install --no-deps --quiet ./dist/*.whl
+          .smoke-venv/bin/rf-ci --help >/dev/null
+          OUT="$(mktemp /tmp/opencode/smoke-prompt-XXXXXXXX.md)"
+          .smoke-venv/bin/rf-ci render-prompt \
+            --template w2-review.md \
+            --allow "PR_NUMBER,HEAD_SHA,REPO,REVIEWER_LOGIN,WORKER_LOGIN" \
+            --var "PR_NUMBER=42" \
+            --var "HEAD_SHA=deadbeefdeadbeefdeadbeefdeadbeefdeadbeef" \
+            --var "REPO=example/consumer" \
+            --var "REVIEWER_LOGIN=reviewer[bot]" \
+            --var "WORKER_LOGIN=worker[bot]" \
+            --control-plane-dir /nonexistent-control-plane \
+            --output "$OUT" >/dev/null
+          grep -q "Review pull request #42 in \`example/consumer\`" "$OUT"
+          # The template token is intentionally single-quoted (literal '${').
+          # shellcheck disable=SC2016
+          if grep -q '\${' "$OUT"; then
+            echo "::error::Rendered smoke prompt still contains unsubstituted template tokens" >&2
+            exit 1
+          fi
+          echo "Wheel installs standalone and resolves bundled prompt templates."
+
+      - name: Verify SHA256SUMS covers every artifact
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum --check --strict ../SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release create "$GH_REF_NAME" \
+            --verify-tag \
+            --title "rf-ci $GH_REF_NAME" \
+            --generate-notes \
+            dist/*.whl dist/*.tar.gz SHA256SUMS.txt
+
+      - name: Upload build artifacts (workflow_dispatch dry run)
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rf-ci-dist
+          path: |
+            dist/
+            SHA256SUMS.txt

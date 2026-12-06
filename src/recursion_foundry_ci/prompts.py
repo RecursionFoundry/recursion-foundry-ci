@@ -9,8 +9,117 @@ from __future__ import annotations
 
 import re
 from collections.abc import Collection, Mapping
+from importlib import resources
+from pathlib import Path
 
 _VAR_TOKEN_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+# REC-89: default prompt templates shipped inside the installed rf-ci package
+# (canonical source: src/recursion_foundry_ci/prompt_templates/). The repo's
+# .github/prompts/ copies are a vendored dogfood mirror kept byte-identical by
+# tests/test_release_and_packaging.py; adopters who never copy prompts still
+# resolve every worker prompt from the wheel.
+PROMPT_TEMPLATES_PACKAGE = "recursion_foundry_ci.prompt_templates"
+
+_BUNDLED_PROMPTS: frozenset[str] = frozenset(
+    {
+        "w1-implement.md",
+        "w2-review.md",
+        "w3-address-feedback.md",
+        "w5-ci-fix.md",
+    }
+)
+
+
+class PromptResolutionError(ValueError):
+    """Raised when a prompt template resolves to neither a caller override nor a bundled default."""
+
+
+def bundled_prompt_names() -> frozenset[str]:
+    """Names of the prompt templates bundled inside the installed rf-ci package."""
+    return frozenset(_BUNDLED_PROMPTS)
+
+
+def read_bundled_prompt(filename: str) -> str:
+    """Read a bundled default prompt template from the installed package.
+
+    Fail-closed: raises PromptResolutionError when `filename` is not a bundled
+    default or the installed package does not carry prompt data (e.g. a
+    hand-copied source tree without the package-data files).
+    """
+    if filename not in _BUNDLED_PROMPTS:
+        raise PromptResolutionError(
+            f"Not a bundled default prompt: {filename!r} "
+            f"(bundled: {', '.join(sorted(_BUNDLED_PROMPTS))})"
+        )
+    if not filename.isascii() or "/" in filename or "\\" in filename or ".." in filename:
+        # Belt-and-braces: the membership check above already rejects path
+        # separators, but keep the guard explicit so this helper can never be
+        # tricked into reading arbitrary package files.
+        raise PromptResolutionError(f"Invalid bundled prompt name: {filename!r}")
+    try:
+        return (
+            resources.files(PROMPT_TEMPLATES_PACKAGE).joinpath(filename).read_text(encoding="utf-8")
+        )
+    except FileNotFoundError as exc:  # pragma: no cover - broken install
+        raise PromptResolutionError(
+            f"Bundled prompt data missing from installed package: {filename!r}"
+        ) from exc
+
+
+def resolve_prompt_template(
+    prompt_file: str | Path,
+    control_plane_dir: str | Path | None = None,
+) -> Path:
+    """Resolve a prompt reference to an on-disk template path, fail-closed.
+
+    Resolution order (REC-81 design decision: caller override wins, bundled
+    default is the fallback so adopting repos never copy prompt files):
+
+    1. Absolute reference: must exist on disk (no implicit override).
+    2. Caller override: `<control_plane_dir>/<prompt_file>` when a control
+       plane dir is supplied and the file exists there.
+    3. Working-directory reference: `<prompt_file>` relative to the current
+       directory, when it exists.
+    4. Bundled default: the packaged template with the same basename, when
+       `basename` is one of the bundled defaults.
+    5. Otherwise raise PromptResolutionError listing every attempted path.
+    """
+    ref = Path(prompt_file)
+    attempted: list[str] = []
+
+    if ref.is_absolute():
+        attempted.append(str(ref))
+        if ref.is_file():
+            return ref
+        raise PromptResolutionError(f"Prompt template not found: {ref}")
+
+    if ".." in ref.parts:
+        # Fail closed: a relative reference containing `..` could escape the
+        # control-plane directory (or the working directory) entirely.
+        raise PromptResolutionError(f"Prompt reference must not traverse upward with '..': {ref}")
+
+    if control_plane_dir is not None:
+        override = Path(control_plane_dir) / ref
+        attempted.append(str(override))
+        if override.is_file():
+            return override
+
+    attempted.append(str(ref))
+    if ref.is_file():
+        return ref
+
+    fallback_name = ref.name
+    if fallback_name in _BUNDLED_PROMPTS:
+        bundled = resources.files(PROMPT_TEMPLATES_PACKAGE).joinpath(fallback_name)
+        # materialize a real path only when the resource exists; imported
+        # wheels always carry package data, source trees carry it in-tree.
+        if bundled.is_file():
+            path = Path(str(bundled))
+            attempted.append(f"<bundled:{PROMPT_TEMPLATES_PACKAGE}/{fallback_name}>")
+            return path
+
+    raise PromptResolutionError("Prompt template not found; tried: " + ", ".join(attempted))
 
 
 class PromptRenderError(ValueError):
