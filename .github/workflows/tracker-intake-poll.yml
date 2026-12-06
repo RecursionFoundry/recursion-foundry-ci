@@ -58,6 +58,9 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+      # Required on private repos for the GraphQL open/merged-PR idempotency query
+      # in the candidate-selection step (public repos allow implicit metadata read).
+      pull-requests: read
     steps:
       - name: Checkout default branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
