@@ -36,6 +36,8 @@ EXPECTED_WORKFLOWS = (
 # also directly callable by other repositories (REC-80). Caller -> reusable.
 CONVERTED_WORKFLOWS: dict[str, str] = {
     "pr-auto-review.yml": "reusable-pr-auto-review.yml",
+    "address-feedback.yml": "reusable-address-feedback.yml",
+    "pr-approved.yml": "reusable-pr-approved.yml",
     "ci-review-gate.yml": "reusable-ci-review-gate.yml",
     "ai-review-watchdog.yml": "reusable-ai-review-watchdog.yml",
 }
@@ -1545,6 +1547,191 @@ def test_w5_ci_review_gate_conversion_invariants() -> None:
     )
 
 
+def test_w3_address_feedback_conversion_invariants() -> None:
+    """REC-92 / 81c-3: W3-specific caller→reusable expectations —
+    `pull_request_review: [submitted]` trigger + `cancel-in-progress: false`
+    concurrency on caller, 5-scope permissions parity, default-branch
+    `control-plane-ref`, job-level `PYTHONNOUSERSITE: "1"`, required
+    `WORKER_APP_PRIVATE_KEY` + optional HITL/tracker/Tailscale/LLM/Langfuse
+    secrets, worker `run-agent` with `_pr_worktree` + HITL forwarding, and 1
+    post-agent tamper sweep (before `safety-net`) that scrubs and re-checks out
+    both `_control_plane` and `_rf_ci` and reinstalls via `setup-rf-ci` with
+    `force-reinstall: 'true'`."""
+    caller_path = WORKFLOWS_DIR / "address-feedback.yml"
+    reusable_path = WORKFLOWS_DIR / CONVERTED_WORKFLOWS["address-feedback.yml"]
+    caller = _load_yaml_if_available(caller_path)
+    reusable = _load_yaml_if_available(reusable_path)
+    (caller_job,) = caller["jobs"].values()
+    reusable_job = _rf_ci_job(reusable)
+    steps = _iter_steps_from_parsed(reusable)
+
+    # Trigger + concurrency (`cancel-in-progress: false`) stay on the thin caller.
+    caller_on = caller[True] if True in caller else caller["on"]
+    assert set(caller_on) == {"pull_request_review"}, sorted(caller_on)
+    assert caller_on["pull_request_review"] == {"types": ["submitted"]}
+    assert caller_job["concurrency"] == {
+        "group": "address-feedback-${{ github.event.pull_request.number }}",
+        "cancel-in-progress": False,
+    }
+
+    # Caller pins control-plane-ref to default branch.
+    caller_with = caller_job.get("with") or {}
+    assert caller_with.get("control-plane-ref") == "${{ github.event.repository.default_branch }}"
+
+    # 5-scope permissions parity on both sides.
+    expected_perms = {
+        "contents": "read",
+        "pull-requests": "write",
+        "issues": "write",
+        "checks": "read",
+        "statuses": "read",
+    }
+    assert reusable_job.get("permissions") == expected_perms
+    assert caller_job.get("permissions") == expected_perms
+
+    # Job-level PYTHONNOUSERSITE protects post-agent steps from user-site shadowing.
+    assert (reusable_job.get("env") or {}).get("PYTHONNOUSERSITE") == "1"
+
+    # Secret requirements: WORKER_APP_PRIVATE_KEY required; all others optional.
+    wc = (reusable[True] if True in reusable else reusable["on"])["workflow_call"]
+    wc_secrets = wc.get("secrets") or {}
+    assert wc_secrets["WORKER_APP_PRIVATE_KEY"]["required"] is True
+    for name, spec in wc_secrets.items():
+        if name != "WORKER_APP_PRIVATE_KEY":
+            assert spec["required"] is False, f"W3 secret {name} must be optional"
+
+    # Reviewer-identity gate stays in the reusable workflow.
+    reviewer_gate = next(
+        (s for s in steps if s.get("id") == "reviewer-gate"),
+        None,
+    )
+    assert reviewer_gate is not None, "W3 must keep reviewer-identity gate"
+
+    # Worker run-agent invocation keeps _pr_worktree + HITL forwarding.
+    run_agent_steps = [
+        s for s in steps if str(s.get("uses") or "") == "./_rf_ci/.github/actions/run-agent"
+    ]
+    assert len(run_agent_steps) == 1, "W3 must have 1 worker run-agent step"
+    worker_with = run_agent_steps[0].get("with") or {}
+    assert worker_with.get("control-plane-dir") == "_control_plane"
+    assert worker_with.get("working-directory") == "_pr_worktree"
+    assert worker_with.get("hitl-backend") == "${{ vars.HITL_BACKEND || '' }}"
+    assert worker_with.get("slack-bot-token") == "${{ secrets.SLACK_BOT_TOKEN }}"
+    assert worker_with.get("slack-channel-id") == "${{ secrets.SLACK_CHANNEL_ID }}"
+    assert worker_with.get("telegram-bot-token") == "${{ secrets.TELEGRAM_BOT_TOKEN }}"
+    assert worker_with.get("telegram-chat-id") == "${{ secrets.TELEGRAM_CHAT_ID }}"
+    assert worker_with.get("hitl-webhook-url") == "${{ secrets.HITL_WEBHOOK_URL }}"
+
+    # Tamper-sweep structure: W3 x1 (after worker, before safety-net).
+    sweep_resets = [s for s in steps if "rm -rf _control_plane _rf_ci" in str(s.get("run") or "")]
+    assert len(sweep_resets) == 1, "W3 must run 1 tamper sweep scrubbing _control_plane and _rf_ci"
+    reset_run = str(sweep_resets[0]["run"])
+    assert 'rm -f "$HOME/.gitconfig"' in reset_run
+    assert 'rm -rf "$HOME/.config/git"' in reset_run
+
+    cp_checkouts = [
+        s
+        for s in steps
+        if str(s.get("uses") or "").startswith("actions/checkout@")
+        and (s.get("with") or {}).get("path") == "_control_plane"
+    ]
+    rf_checkouts = [
+        s
+        for s in steps
+        if str(s.get("uses") or "").startswith("actions/checkout@")
+        and (s.get("with") or {}).get("path") == "_rf_ci"
+    ]
+    assert len(cp_checkouts) == 2, "W3 must have 1 initial + 1 sweep _control_plane checkout"
+    assert len(rf_checkouts) == 2, "W3 must have 1 initial + 1 sweep _rf_ci checkout"
+
+    setup_steps = [
+        s for s in steps if str(s.get("uses") or "") == "./_rf_ci/.github/actions/setup-rf-ci"
+    ]
+    assert len(setup_steps) == 2, "W3 must have 1 initial + 1 sweep setup-rf-ci step"
+    assert (setup_steps[0].get("with") or {}).get("python-version") == "3.11"
+    reinstall = setup_steps[1]
+    reinstall_with = reinstall.get("with") or {}
+    assert reinstall_with.get("source-dir") == "_rf_ci"
+    assert reinstall_with.get("force-reinstall") == "true"
+    assert "python-version" not in reinstall_with, (
+        "W3 tamper-sweep reinstall must omit python-version"
+    )
+    worker_idx = steps.index(run_agent_steps[0])
+    reinstall_idx = steps.index(reinstall)
+    safety_net_idx = next(i for i, s in enumerate(steps) if s.get("id") == "safety-net")
+    assert worker_idx < reinstall_idx < safety_net_idx, (
+        "W3 tamper-sweep reinstall must run after worker and before safety-net"
+    )
+
+
+def test_w4_pr_approved_conversion_invariants() -> None:
+    """REC-92 / 81c-3: W4-specific caller→reusable expectations —
+    `pull_request_review: [submitted]` trigger + `cancel-in-progress: true`
+    concurrency on caller, 4-scope permissions parity (no `statuses: read`),
+    default-branch `control-plane-ref`, both `REVIEWER_APP_PRIVATE_KEY` and
+    `WORKER_APP_PRIVATE_KEY` required (REC-87 `label-token`), no HITL/Tailscale/
+    LLM/Langfuse secrets, no `run-agent`, and no `_pr_worktree`."""
+    caller_path = WORKFLOWS_DIR / "pr-approved.yml"
+    reusable_path = WORKFLOWS_DIR / CONVERTED_WORKFLOWS["pr-approved.yml"]
+    caller = _load_yaml_if_available(caller_path)
+    reusable = _load_yaml_if_available(reusable_path)
+    (caller_job,) = caller["jobs"].values()
+    reusable_job = _rf_ci_job(reusable)
+    steps = _iter_steps_from_parsed(reusable)
+
+    # Trigger + concurrency (`cancel-in-progress: true`) stay on the thin caller.
+    caller_on = caller[True] if True in caller else caller["on"]
+    assert set(caller_on) == {"pull_request_review"}, sorted(caller_on)
+    assert caller_on["pull_request_review"] == {"types": ["submitted"]}
+    assert caller_job["concurrency"] == {
+        "group": "pr-approved-${{ github.event.pull_request.number }}",
+        "cancel-in-progress": True,
+    }
+
+    # Caller pins control-plane-ref to default branch.
+    caller_with = caller_job.get("with") or {}
+    assert caller_with.get("control-plane-ref") == "${{ github.event.repository.default_branch }}"
+
+    # 4-scope permissions parity on both sides (no `statuses: read`).
+    expected_perms = {
+        "contents": "read",
+        "pull-requests": "write",
+        "issues": "write",
+        "checks": "read",
+    }
+    assert reusable_job.get("permissions") == expected_perms
+    assert caller_job.get("permissions") == expected_perms
+
+    # Secret requirements: both App keys required; tracker + CONTROL_PLANE_TOKEN
+    # optional; no HITL/Tailscale/LLM/Langfuse secrets.
+    wc = (reusable[True] if True in reusable else reusable["on"])["workflow_call"]
+    wc_secrets = wc.get("secrets") or {}
+    expected_secrets = {
+        "REVIEWER_APP_PRIVATE_KEY": True,
+        "WORKER_APP_PRIVATE_KEY": True,
+        "LINEAR_API_KEY": False,
+        "JIRA_EMAIL": False,
+        "JIRA_API_TOKEN": False,
+        "CONTROL_PLANE_TOKEN": False,
+    }
+    assert {name: spec["required"] for name, spec in wc_secrets.items()} == expected_secrets
+
+    # No run-agent, no _pr_worktree checkout, exactly 1 setup-rf-ci step.
+    assert not any(str(s.get("uses") or "").endswith("run-agent") for s in steps), (
+        "W4 must not invoke run-agent"
+    )
+    assert not any(
+        (s.get("with") or {}).get("path") == "_pr_worktree"
+        for s in steps
+        if str(s.get("uses") or "").startswith("actions/checkout@")
+    ), "W4 must not check out _pr_worktree"
+    setup_steps = [
+        s for s in steps if str(s.get("uses") or "") == "./_rf_ci/.github/actions/setup-rf-ci"
+    ]
+    assert len(setup_steps) == 1, "W4 must have exactly 1 setup-rf-ci step"
+    assert (setup_steps[0].get("with") or {}).get("python-version") == "3.11"
+
+
 def test_reusable_workflows_are_workflow_call_and_referenced() -> None:
     """REC-92 / 81c regression guard: every `reusable-*.yml` is reachable — it
     declares `on: workflow_call` and is actually invoked by a workflow, so no
@@ -1837,7 +2024,7 @@ def test_workflow_hardening_invariants() -> None:
     assert "steps.preflight.outputs.escalate == 'true'" in w2_text
 
     # W4 must dismiss stale approvals using REVIEWER_TOKEN before/alongside label cleanup.
-    w4_text = (WORKFLOWS_DIR / "pr-approved.yml").read_text(encoding="utf-8")
+    w4_text = _resolve_workflow_logic(WORKFLOWS_DIR / "pr-approved.yml").read_text(encoding="utf-8")
     assert "Stale bot approval auto-dismissed" in w4_text
     assert 'GH_TOKEN="$REVIEWER_TOKEN" gh api' in w4_text
 
@@ -1892,15 +2079,21 @@ def test_slack_hitl_credentials_wired_in_composite_action_and_workflows() -> Non
         assert "secrets.SLACK_CHANNEL_ID" in text, (
             f"{wf_path.name} wires Telegram HITL secrets but not SLACK_CHANNEL_ID"
         )
-        # Any run-agent invocation must forward the Slack inputs alongside the
-        # Telegram ones (they are empty-string defaults when unused).
-        if "uses:" in text and "run-agent/" in text:
-            assert "slack-bot-token:" in text, (
-                f"{wf_path.name} invokes run-agent without slack-bot-token input"
-            )
-            assert "slack-channel-id:" in text, (
-                f"{wf_path.name} invokes run-agent without slack-channel-id input"
-            )
+        # Any run-agent invocation that forwards Telegram HITL inputs must also
+        # forward the Slack inputs alongside them (empty-string defaults when
+        # unused).
+        parsed = _load_yaml_if_available(wf_path)
+        for step in _iter_steps_from_parsed(parsed):
+            if str(step.get("uses") or "").endswith("run-agent"):
+                step_with = step.get("with") or {}
+                if "telegram-bot-token" not in step_with:
+                    continue
+                assert step_with.get("slack-bot-token") == "${{ secrets.SLACK_BOT_TOKEN }}", (
+                    f"{wf_path.name} invokes run-agent with telegram-bot-token without slack-bot-token input"
+                )
+                assert step_with.get("slack-channel-id") == "${{ secrets.SLACK_CHANNEL_ID }}", (
+                    f"{wf_path.name} invokes run-agent with telegram-bot-token without slack-channel-id input"
+                )
 
 
 def test_tailscale_join_is_optional_sha_pinned_and_secret_isolated() -> None:
@@ -2059,7 +2252,7 @@ def test_w4_ai_approved_uses_worker_app_label_token() -> None:
     `pull_request: [labeled]` actually fire (GitHub suppresses `GITHUB_TOKEN`
     events and rejects issues-only App tokens with HTTP 403 on PRs). Label
     removals and comments stay on `GITHUB_TOKEN` (non-triggering by design)."""
-    w4 = _load_yaml_if_available(WORKFLOWS_DIR / "pr-approved.yml")
+    w4 = _load_yaml_if_available(_resolve_workflow_logic(WORKFLOWS_DIR / "pr-approved.yml"))
     steps = list(_iter_steps_from_parsed(w4))
 
     label_token = next(s for s in steps if s.get("id") == "label-token")
