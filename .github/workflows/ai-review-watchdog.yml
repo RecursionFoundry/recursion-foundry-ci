@@ -1,9 +1,15 @@
 name: AI Review Watchdog (W6)
 
 # Scheduled flag-only backstop for silently dead-ended review loops.
-# Uses GITHUB_TOKEN deliberately so adding `needs-human` never triggers other
-# workflows. Delegates all candidate evaluation, grace-window checks,
-# idempotency markers, and optional HITL notifications to `rf-ci watchdog-scan`.
+#
+# Thin dogfood caller (REC-92 / 81c-1): the job body lives in
+# `reusable-ai-review-watchdog.yml`, which any repository may also call for
+# standalone verification (REC-80). This caller keeps the public filename, the
+# event triggers, and the job `permissions:`/`concurrency:`; the reusable
+# workflow owns the run steps.
+#
+# `concurrency:` is owned here: the reusable workflow must not duplicate it with
+# `cancel-in-progress: true`, or a run would cancel itself.
 
 on:
   schedule:
@@ -22,127 +28,32 @@ concurrency:
   group: ai-review-watchdog
   cancel-in-progress: true
 
-env:
-  GH_REPO: ${{ github.repository }}
-  DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.dry_run == 'true' }}
-
 jobs:
   watchdog:
     name: Scan for dead-ended review loops (W6)
-    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
-    env:
-      # REC-73: switchable config file for every trusted rf-ci step in this
-      # job (repo variable RF_CI_CONFIG_PATH, admin-set only); unset -> the
-      # shipped default at the repo root. rf-ci also honors $RF_CI_CONFIG
-      # natively when --config is omitted.
-      RF_CI_CONFIG: ${{ vars.RF_CI_CONFIG_PATH || '.agentic-ci.toml' }}
-    timeout-minutes: 20
+    uses: ./.github/workflows/reusable-ai-review-watchdog.yml
+    with:
+      # Dogfood the revision that supplied this caller: on `schedule`,
+      # github.sha is the default-branch HEAD; on a manual dispatch from a
+      # branch it matches the branch that supplied the reusable workflow.
+      control-plane-ref: ${{ github.sha }}
+      # schedule -> live; manual dispatch -> the dry_run input (default true).
+      dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+    # Cap the reusable workflow's GITHUB_TOKEN (downgrade-only): at least what
+    # the scan needs, and never more than the reusable declares.
     permissions:
       contents: read
       issues: write
       pull-requests: read
       actions: read
       checks: read
-    steps:
-      - name: Checkout default branch
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Set up Python 3.11 and rf-ci
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          python-version: '3.11'
-
-      - name: Install rf-ci CLI
-        run: |
-          set -euo pipefail
-          python3 -m pip install --no-cache-dir --no-deps .
-
-      - name: Run flag-only watchdog scan
-        id: scan
-        timeout-minutes: 15
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # REC-41: on a Linear/Jira-backed repo the scan mirrors stuck-PR
-          # needs-human outcomes to the linked tracker issue and runs the
-          # orphan sweep. Trusted rf-ci step only — never passed to run-agent.
-          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
-          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
-          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
-          RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
-          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
-          SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          HITL_WEBHOOK_URL: ${{ secrets.HITL_WEBHOOK_URL }}
-        run: |
-          set -euo pipefail
-          CMD=(rf-ci --config "$RF_CI_CONFIG" --github-output "$GITHUB_OUTPUT" watchdog-scan --repo "$GH_REPO")
-          if [ "$DRY_RUN" = "true" ]; then
-            CMD+=(--dry-run)
-          fi
-          REPORT_JSON="$("${CMD[@]}")"
-          python3 - "$REPORT_JSON" >> "$GITHUB_STEP_SUMMARY" <<'PY'
-          import json, sys
-
-          report = json.loads(sys.argv[1])
-          flagged = report.get("flagged_prs", [])
-          print("## AI Review Watchdog (W6)")
-          print("")
-          print(f"- Dry run: `{report.get('dry_run')}`")
-          print(f"- Grace cutoff: `{report.get('cutoff')}` (`{report.get('grace_minutes')}` min)")
-          print(f"- Open AI PRs scanned: {report.get('scanned')}")
-          print(f"- Candidate fetch errors: {report.get('fetch_errors')}")
-          if flagged:
-              prs = ", ".join(f"#{n}" for n in flagged)
-              verb = "Would flag" if report.get("dry_run") else "Flagged"
-              print(f"- {verb}: {prs}")
-          else:
-              print("- No PR matched the stuck signature.")
-          mirror_targets = [
-              c.get("linked_issue_id")
-              for c in report.get("candidates") or []
-              if c.get("stuck") and c.get("linked_issue_id")
-          ]
-          if mirror_targets:
-              verb = "Would mirror needs-human to tracker issues" if report.get("dry_run") else "Mirrored needs-human to tracker issues"
-              print(f"- {verb}: {', '.join(f'`{i}`' for i in mirror_targets)}")
-          mirror_errors = [
-              c for c in report.get("candidates") or [] if c.get("tracker_mirror_error")
-          ]
-          for c in mirror_errors:
-              print(f"- :warning: Tracker mirror failed for PR #{c.get('pr_number')} (`{c.get('linked_issue_id')}`): {c.get('tracker_mirror_error')}")
-          sweep = report.get("orphan_sweep")
-          if sweep:
-              print("")
-              print("### Orphan sweep (REC-41)")
-              print("")
-              if sweep.get("skipped_reason"):
-                  print(f"- Skipped: `{sweep.get('skipped_reason')}`")
-              else:
-                  print(f"- Claimed tracker issues scanned: {sweep.get('scanned')}")
-                  for c in sweep.get("candidates") or []:
-                      action = c.get("action") or "none"
-                      detail = f" (open_prs={c.get('open_prs')}, merged_prs={c.get('merged_prs')}, closed_prs={c.get('closed_prs')})" if action in ("skip_open_pr", "skip_merged_pr", "skip_closed_pr") else ""
-                      error = f" — :warning: {c.get('error')}" if c.get("error") else ""
-                      verb = "Would " + action.replace("_", " ") if report.get("dry_run") else action.replace("_", " ")
-                      print(f"- `{c.get('issue_id')}` ({c.get('branch')}): {verb}{detail}{error}")
-          PY
-
-      - name: Notify on watchdog scan failure
-        if: failure() && env.DRY_RUN != 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
-          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
-          SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          HITL_WEBHOOK_URL: ${{ secrets.HITL_WEBHOOK_URL }}
-        run: |
-          set -euo pipefail
-          rf-ci --config "$RF_CI_CONFIG" hitl-notify \
-            "Review-loop watchdog (W6) scan failed — review loop backstop requires attention. Run: ${RUN_URL}" \
-            --repo "$GH_REPO" || true
+    secrets:
+      LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+      JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+      JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+      SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+      SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      HITL_WEBHOOK_URL: ${{ secrets.HITL_WEBHOOK_URL }}
+      CONTROL_PLANE_TOKEN: ${{ secrets.CONTROL_PLANE_TOKEN }}
