@@ -169,7 +169,7 @@ Each node in the diagram maps to a concrete, self-contained GitHub Actions workf
 | **W5** | [`ci-review-gate.yml`](.github/workflows/ci-review-gate.yml) | `workflow_run` (CI completed) | Worker App | Auto-fix red CI within budget; clear stale `ai-approved`; request review when green |
 | **W2** | [`pr-auto-review.yml`](.github/workflows/pr-auto-review.yml) | PR labeled `ai-review-requested` | Reviewer App | Wait for required checks, review diff; 1 free in-job retry, then marker-budgeted re-triggers |
 | **W3** | [`address-feedback.yml`](.github/workflows/address-feedback.yml) | Review submitted `CHANGES_REQUESTED` | Worker App | Push fix or reclaim bookkeeping-only no-op rounds |
-| **W4** | [`pr-approved.yml`](.github/workflows/pr-approved.yml) | Review submitted `APPROVED` | Reviewer App | Verify approval SHA against live head; apply `ai-approved` or dismiss |
+| **W4** | [`pr-approved.yml`](.github/workflows/pr-approved.yml) | Review submitted `APPROVED` | Reviewer App + Worker App | Verify approval SHA against live head; stamp `ai-approved` via Worker App token or dismiss |
 | **W6** | [`ai-review-watchdog.yml`](.github/workflows/ai-review-watchdog.yml) | Cron `*/30 * * * *` | `GITHUB_TOKEN` | Flag-only stall detection; escalate dead-ended loops to `needs-human` |
 
 ---
@@ -196,7 +196,7 @@ Every guard below is implemented in `src/recursion_foundry_ci/`, verified offlin
 
 | # | Production Edge Case | How `recursion-foundry-ci` Solves It |
 | --- | --- | --- |
-| **1** | **Dual-App vs. `GITHUB_TOKEN` non-recursion** | Worker App and Reviewer App perform cross-workflow transitions (`ai-review-requested`, reviews, pushes); `GITHUB_TOKEN` performs non-recursive housekeeping (`ai-review-pending`, `needs-human`, W6 flags) so workflows can never self-trigger. |
+| **1** | **Dual-App vs. `GITHUB_TOKEN` non-recursion** | Worker App and Reviewer App perform cross-workflow transitions (`ai-review-requested`, `ai-approved`, reviews, pushes); `GITHUB_TOKEN` performs non-recursive housekeeping (`ai-review-pending`, `needs-human`, label removals, W6 flags) so workflows can never self-trigger. Because GitHub suppresses `labeled` events emitted by `GITHUB_TOKEN`, W4 stamps `ai-approved` with a Worker App token (`issues: write` + `pull-requests: write`) so downstream merge policies listening on `pull_request: [labeled]` fire reliably (note: re-POSTing an already-present label is idempotent and emits no new `labeled` event). |
 | **2** | **Two-tier stream-drop no-verdict recovery (W2)** | `rf-ci decide-no-verdict` runs one free in-job retry when the reviewer exits `0` without submitting a verdict (Tier 1), then falls back to marker-budgeted whole-run label re-triggers without burning budget if no retry token is available (Tier 2). |
 | **3** | **Bookkeeping-only no-op bot round recovery (W3)** | When the worker resolves bot review threads without pushing a new commit (`live_head_sha == before_sha`), `rf-ci decide-noop-round` reclaims the loop if required checks are green or escalates to `needs-human` if checks are not green. |
 | **4** | **W4 stale-approval auto-dismiss** | `rf-ci review-state --review-commit-id` validates exact SHA equality against the **live** PR head (`live_head_sha == review_commit_id`). Stale approvals from an older commit are dismissed instead of applying `ai-approved`. |

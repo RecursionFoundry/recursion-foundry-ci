@@ -541,6 +541,7 @@ jobs:
           private-key: ${{ secrets.WORKER_APP_PRIVATE_KEY }}
           repositories: ${{ github.event.repository.name }}
           permission-issues: write
+          permission-pull-requests: write
 
       - name: Verify final verdict and execute Tier 2 recovery
         if: >-

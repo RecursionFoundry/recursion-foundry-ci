@@ -404,6 +404,7 @@ jobs:
           private-key: ${{ secrets.WORKER_APP_PRIVATE_KEY }}
           repositories: ${{ github.event.repository.name }}
           permission-issues: write
+          permission-pull-requests: write
 
       - name: Re-request review for bookkeeping-only bot round
         if: steps.noop.outputs.reclaim == 'true'

@@ -772,9 +772,17 @@ def test_poller_scheduled_intake_invariants() -> None:
     assert dispatch.get("env", {}).get("WORKFLOW_FILE") == "issue-to-pr.yml"
     assert "issue_id=" in str(dispatch.get("run") or "")
 
-    # 8. The job's own token stays read-scoped: no `actions: write` at the
-    #    job level (only the minted App token dispatches).
-    assert "actions: write" not in str(job.get("permissions") or {})
+    # 8. The job's own token stays read-scoped: `contents: read` plus
+    #    `pull-requests: read` (required on private repos for the GraphQL
+    #    open/merged-PR idempotency query — REC-87), and never `actions: write`
+    #    at the job level (only the minted App token dispatches).
+    job_perms = job.get("permissions") or {}
+    assert job_perms.get("contents") == "read"
+    assert job_perms.get("pull-requests") == "read", (
+        "Poller job requires pull-requests: read so the GraphQL PR-idempotency "
+        "query succeeds on private repos (REC-87)"
+    )
+    assert "actions: write" not in str(job_perms)
 
     # 9. Trusted-by-construction checkout (REC-34 decision): the scheduled
     #    poller is not a PR workflow (no fork gate applies) and always runs on
@@ -1411,6 +1419,130 @@ def test_zero_dep_smoke_install_covers_tracker_modules() -> None:
         "import recursion_foundry_ci.tracker, recursion_foundry_ci.linear, "
         "recursion_foundry_ci.jira" in run
     ), "The --no-deps smoke step must import-probe all three tracker modules"
+
+
+def test_w4_ai_approved_uses_worker_app_label_token() -> None:
+    """REC-87 (Findings 1 & 2): W4 must stamp `ai-approved` with a Worker App
+    token scoped with both `permission-issues: write` and
+    `permission-pull-requests: write` so downstream merge policies listening on
+    `pull_request: [labeled]` actually fire (GitHub suppresses `GITHUB_TOKEN`
+    events and rejects issues-only App tokens with HTTP 403 on PRs). Label
+    removals and comments stay on `GITHUB_TOKEN` (non-triggering by design)."""
+    w4 = _load_yaml_if_available(WORKFLOWS_DIR / "pr-approved.yml")
+    steps = list(_iter_steps_from_parsed(w4))
+
+    label_token = next(s for s in steps if s.get("id") == "label-token")
+    assert "create-github-app-token" in str(label_token.get("uses") or "")
+    mint_with = label_token.get("with") or {}
+    assert mint_with.get("client-id") == "${{ vars.WORKER_APP_CLIENT_ID }}"
+    assert mint_with.get("private-key") == "${{ secrets.WORKER_APP_PRIVATE_KEY }}"
+    assert mint_with.get("permission-issues") == "write"
+    assert mint_with.get("permission-pull-requests") == "write", (
+        "App-token PR label writes require permission-pull-requests: write in addition to issues: write"
+    )
+    # Must mint for both the stale-approval path AND the fresh CI-green
+    # ai-approved path (while staying gated on bot reviewer + preflight).
+    mint_if = str(label_token.get("if") or "")
+    assert "steps.cfg.outputs.is_bot_reviewer == 'true'" in mint_if
+    assert "steps.preflight.outputs.proceed == 'true'" in mint_if
+    assert (
+        "approval_fresh != 'true'" not in mint_if
+        or "steps.ci.outputs.all_green == 'true'" in mint_if
+    )
+
+    apply_step = next(s for s in steps if "Apply ai-approved label" in str(s.get("name") or ""))
+    apply_env = apply_step.get("env") or {}
+    assert apply_env.get("GH_TOKEN") == "${{ secrets.GITHUB_TOKEN }}"
+    assert apply_env.get("LABEL_TOKEN") == "${{ steps.label-token.outputs.token }}"
+
+    apply_run = str(apply_step.get("run") or "")
+    # POST of ai-approved MUST use LABEL_TOKEN; DELETE and comment stay on GITHUB_TOKEN.
+    post_lines = [
+        line.strip()
+        for line in apply_run.splitlines()
+        if "label_approved" in line and "--method POST" in line
+    ]
+    assert len(post_lines) == 1, f"Expected one ai-approved POST line, got: {post_lines}"
+    assert post_lines[0].startswith('GH_TOKEN="$LABEL_TOKEN" gh api '), post_lines[0]
+
+    # Across ALL of pr-approved.yml (both stale-approval cleanup and fresh
+    # apply), label removals (--method DELETE) must stay on GITHUB_TOKEN so
+    # they never emit triggering `unlabeled` events.
+    delete_count = 0
+    for step in steps:
+        raw_run = str(step.get("run") or "")
+        normalized = re.sub(r"\\\n\s*", " ", raw_run)
+        for line in normalized.splitlines():
+            if "/labels" in line and "--method DELETE" in line:
+                delete_count += 1
+                assert "LABEL_TOKEN" not in line, (
+                    f"Label removal in step {step.get('name')!r} must stay on GITHUB_TOKEN "
+                    f"(non-triggering): {line.strip()}"
+                )
+    assert delete_count >= 4, f"Expected at least 4 label DELETE calls in W4, found {delete_count}"
+
+
+def test_pr_labeling_app_tokens_request_pull_requests_write() -> None:
+    """REC-87 (Finding 2, repo-wide invariant): every GitHub App token minted
+    to POST labels onto a pull request must request BOTH
+    `permission-issues: write` and `permission-pull-requests: write`. GitHub
+    returns HTTP 403 'Resource not accessible by integration' for issues-only
+    App tokens when the target issue is a pull request."""
+    checked_sites: set[tuple[str, str]] = set()
+    for wf_path in sorted(WORKFLOWS_DIR.glob("*.yml")):
+        doc = _load_yaml_if_available(wf_path)
+        steps = list(_iter_steps_from_parsed(doc))
+        mint_by_id: dict[str, dict[str, Any]] = {}
+        for step in steps:
+            if "create-github-app-token" in str(step.get("uses") or "") and step.get("id"):
+                mint_by_id[str(step["id"])] = step
+
+        for step in steps:
+            raw_run = str(step.get("run") or "")
+            # Join shell line continuations so multi-line `GH_TOKEN="$X" gh api ... \ --method POST`
+            # commands are matched on a single logical line.
+            run_cmd = re.sub(r"\\\n\s*", " ", raw_run)
+            if "/labels" not in run_cmd or "--method POST" not in run_cmd:
+                continue
+            env = step.get("env") or {}
+            # Find any env var wired from a minted app token and used with the label POST.
+            for env_name, env_val in env.items():
+                val_str = str(env_val)
+                match = re.search(r"steps\.([A-Za-z0-9_-]+)\.outputs\.token", val_str)
+                if not match:
+                    continue
+                token_step_id = match.group(1)
+                if token_step_id not in mint_by_id:
+                    continue
+                token_override_re = re.compile(
+                    rf"""\bGH_TOKEN=["']?\$\{{?{re.escape(env_name)}\}}?["']?"""
+                )
+                # Either GH_TOKEN itself is the App token, or the label POST overrides GH_TOKEN="$ENV".
+                uses_token_for_post = env_name == "GH_TOKEN" or any(
+                    token_override_re.search(line) and "/labels" in line and "--method POST" in line
+                    for line in run_cmd.splitlines()
+                )
+                if not uses_token_for_post:
+                    continue
+                mint_with = mint_by_id[token_step_id].get("with") or {}
+                assert mint_with.get("permission-issues") == "write", (
+                    f"{wf_path.name} step {token_step_id!r} must request permission-issues: write"
+                )
+                assert mint_with.get("permission-pull-requests") == "write", (
+                    f"{wf_path.name} step {token_step_id!r} posts PR labels and must request "
+                    "permission-pull-requests: write (REC-87)"
+                )
+                checked_sites.add((wf_path.name, token_step_id))
+    expected_sites = {
+        ("address-feedback.yml", "recovery-token"),
+        ("ci-review-gate.yml", "orchestration-token"),
+        ("issue-to-pr.yml", "orchestration-token"),
+        ("pr-approved.yml", "label-token"),
+        ("pr-auto-review.yml", "retry-token"),
+    }
+    assert expected_sites.issubset(checked_sites), (
+        f"Missing expected PR-labeling App-token sites: {expected_sites - checked_sites}"
+    )
 
 
 def test_deploy_arc_yaml_manifests_parse_cleanly() -> None:

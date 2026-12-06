@@ -156,18 +156,21 @@ jobs:
             exit 1
           fi
 
-      - name: Mint scoped label token for stale-approval re-trigger
+      - name: Mint scoped label token for triggering label writes
         id: label-token
         if: >-
           steps.cfg.outputs.is_bot_reviewer == 'true' &&
           steps.preflight.outputs.proceed == 'true' &&
-          steps.review-state.outputs.approval_fresh != 'true'
+          (steps.review-state.outputs.approval_fresh != 'true' || steps.ci.outputs.all_green == 'true')
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         with:
           client-id: ${{ vars.WORKER_APP_CLIENT_ID }}
           private-key: ${{ secrets.WORKER_APP_PRIVATE_KEY }}
           repositories: ${{ github.event.repository.name }}
           permission-issues: write
+          # GitHub gates App-token label writes on PRs behind pull_requests: write
+          # in addition to issues: write (issues-only returns HTTP 403 on PRs).
+          permission-pull-requests: write
 
       - name: Handle stale approval (head moved since review)
         if: >-
@@ -193,9 +196,11 @@ jobs:
 
           gh pr comment "$PR_NUMBER" \
             --body "Automated reviewer approved an older commit. Dismissing stale approval, clearing stale review labels, and checking the latest head."
-          GH_TOKEN="$LABEL_TOKEN" gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_pending }}" --method DELETE 2>/dev/null || true
-          GH_TOKEN="$LABEL_TOKEN" gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_requested }}" --method DELETE 2>/dev/null || true
-          GH_TOKEN="$LABEL_TOKEN" gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_approved }}" --method DELETE 2>/dev/null || true
+          # Label removals stay on GITHUB_TOKEN (non-triggering by design); only
+          # the re-triggering POST of label_review_requested below uses LABEL_TOKEN.
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_pending }}" --method DELETE 2>/dev/null || true
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_requested }}" --method DELETE 2>/dev/null || true
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_approved }}" --method DELETE 2>/dev/null || true
 
           if [ "$ALL_GREEN" = "true" ]; then
             GH_TOKEN="$LABEL_TOKEN" gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" \
@@ -213,6 +218,7 @@ jobs:
           steps.ci.outputs.all_green == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LABEL_TOKEN: ${{ steps.label-token.outputs.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           REVIEW_COMMIT_ID: ${{ github.event.review.commit_id }}
           # REC-41 outcome mirroring: the ai-approved success path mirrors to
@@ -244,8 +250,12 @@ jobs:
             exit 1
           fi
 
+          # Label removal and comment stay on GITHUB_TOKEN (non-triggering by design).
+          # The ai-approved POST uses the Worker App token so downstream merge policies
+          # listening for pull_request: [labeled] actually fire (GITHUB_TOKEN suppresses
+          # workflow triggers).
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_pending }}" --method DELETE 2>/dev/null || true
-          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_approved }}"
+          GH_TOKEN="$LABEL_TOKEN" gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_approved }}"
           gh pr comment "$PR_NUMBER" --body "Automated reviewer approved and required checks are green. Ready for human review and merge."
           rf-ci --config "$RF_CI_CONFIG" tracker-mirror-outcome \
             --issue "$LINKED_ISSUE_ID" --outcome approved \
