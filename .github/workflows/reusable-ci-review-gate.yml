@@ -1,0 +1,619 @@
+name: CI Review Gate (W5, reusable)
+
+# Reusable form of the CI Review Gate (W5): observes CI completion, requests
+# automated review when checks are green, or runs bounded CI-fix remediation
+# with a post-agent tamper sweep and protected-path safety net. Called by the
+# thin dogfood caller `ci-review-gate.yml`; any repository may call it directly
+# for standalone verification (REC-80).
+#
+# Reusable-workflow contract (REC-92 / 81c). Inside a reusable workflow called
+# from another repository, `uses: ./...` resolves against the CALLER's
+# workspace and `uses:` cannot contain expressions, so this workflow checks out
+# the upstream repository itself:
+#   * `_control_plane` — the caller's default branch: trusted control-plane
+#     config plus optional prompt overrides.
+#   * `_rf_ci` — `control-plane-repository` at `control-plane-ref`: the
+#     composite actions and bundled `.opencode/` + `.github/opencode-version`
+#     defaults.
+#   * Install rf-ci with `./_rf_ci/.github/actions/setup-rf-ci` (`source-dir:
+#     _rf_ci`); never install it inline.
+#   * `concurrency:` is owned by the CALLER — duplicating it here with
+#     `cancel-in-progress: true` would let a run cancel itself.
+#   * Workflow-level `env:` does not propagate caller -> callee, so `GH_REPO`,
+#     `PYTHONNOUSERSITE`, and `RF_CI_CONFIG` are declared at job level below.
+#   * `vars.*` resolves against the CALLER's repository, so consumers define
+#     `RUNNER_LABEL`, `RF_CI_CONFIG_PATH`, `WORKER_APP_CLIENT_ID`, etc.
+#     themselves.
+
+on:
+  workflow_call:
+    inputs:
+      control-plane-repository:
+        description: >-
+          Repository hosting the rf-ci composite actions and bundled defaults.
+        type: string
+        required: false
+        default: RecursionFoundry/recursion-foundry-ci
+      control-plane-ref:
+        description: >-
+          Immutable ref (commit SHA preferred) of `control-plane-repository` to
+          check out. Required so callers pin an auditable revision rather than a
+          mutable branch.
+        type: string
+        required: true
+    secrets:
+      # Required: Worker GitHub App key for orchestration labeling and CI-fix
+      # worker agent runs.
+      WORKER_APP_PRIVATE_KEY:
+        required: true
+      # Tracker credentials for trusted rf-ci steps only — never passed to
+      # run-agent. Optional: the github backend no-ops without them.
+      LINEAR_API_KEY:
+        required: false
+      JIRA_EMAIL:
+        required: false
+      JIRA_API_TOKEN:
+        required: false
+      # Optional HITL notification backends.
+      SLACK_BOT_TOKEN:
+        required: false
+      SLACK_CHANNEL_ID:
+        required: false
+      TELEGRAM_BOT_TOKEN:
+        required: false
+      TELEGRAM_CHAT_ID:
+        required: false
+      HITL_WEBHOOK_URL:
+        required: false
+      # Optional Tailscale OAuth credentials for runner tailnet access.
+      TAILSCALE_OAUTH_CLIENT_ID:
+        required: false
+      TAILSCALE_OAUTH_SECRET:
+        required: false
+      # Optional LLM gateway and Langfuse observability secrets.
+      LLM_API_KEY:
+        required: false
+      LANGFUSE_SECRET_KEY:
+        required: false
+      # Optional read token for the `_rf_ci` checkout when
+      # `control-plane-repository` is not the caller's own repository. Unset ->
+      # `github.token`, which covers same-repo dogfooding.
+      CONTROL_PLANE_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: CI gate and test-fix loop (W5)
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
+    env:
+      GH_REPO: ${{ github.repository }}
+      # Ignore user-site Python packages: a prompt-injected agent could drop a
+      # shadowing module into ~/.local/lib/pythonX/site-packages, which takes
+      # precedence over the freshly reinstalled engine in every post-agent step.
+      PYTHONNOUSERSITE: "1"
+      # REC-73: switchable config file for every trusted rf-ci step in this
+      # job. The repo variable RF_CI_CONFIG_PATH (admin-set only) names the
+      # config inside the trusted _control_plane checkout; unset -> the
+      # shipped default. Consumed via `--config "$RF_CI_CONFIG"` (rf-ci also
+      # honors $RF_CI_CONFIG natively when --config is omitted).
+      RF_CI_CONFIG: ${{ format('_control_plane/{0}', vars.RF_CI_CONFIG_PATH || '.agentic-ci.toml') }}
+    timeout-minutes: 180
+    # Defense-in-depth same-repo fork-PR gate (mirrors the caller gate so
+    # external consumers that omit the caller `if:` still fail closed).
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      checks: read
+      statuses: read
+    steps:
+      # Trusted control-plane checkout from default branch: never execute actions,
+      # prompts, configs, or scripts from an untrusted PR head.
+      - name: Checkout trusted control plane (default branch)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: _control_plane
+          persist-credentials: false
+
+      - name: Checkout rf-ci (control-plane-ref)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.control-plane-repository }}
+          ref: ${{ inputs.control-plane-ref }}
+          path: _rf_ci
+          token: ${{ secrets.CONTROL_PLANE_TOKEN || github.token }}
+          persist-credentials: false
+
+      - name: Set up Python 3.11 and rf-ci
+        uses: ./_rf_ci/.github/actions/setup-rf-ci
+        with:
+          source-dir: _rf_ci
+          python-version: '3.11'
+
+      - name: Validate trusted config and emit label outputs
+        id: cfg
+        run: |
+          set -euo pipefail
+          rf-ci --config "$RF_CI_CONFIG" --github-output "$GITHUB_OUTPUT" validate-config >/dev/null
+
+      - name: Resolve PR context from workflow_run payload
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          PR_NUMBER="$(jq -r '.workflow_run.pull_requests[0].number // empty' "$GITHUB_EVENT_PATH")"
+          RUN_SHA="$(jq -r '.workflow_run.head_sha // empty' "$GITHUB_EVENT_PATH")"
+          RUN_URL="$(jq -r '.workflow_run.html_url // empty' "$GITHUB_EVENT_PATH")"
+
+          if [ -z "$PR_NUMBER" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          {
+            echo "skip=false"
+            echo "pr_number=${PR_NUMBER}"
+            echo "run_sha=${RUN_SHA}"
+            echo "run_url=${RUN_URL}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Live-API PR preflight guard (fork, ai-pr, terminal labels, workflow-changes)
+        id: preflight
+        if: steps.pr.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Needed when the tracker backend is 'linear' or 'jira': preflight-pr
+          # verifies the linked tracker issue (workflow-changes / needs-human
+          # guards) through the tracker client and fails closed without
+          # credentials.
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+          PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          rf-ci --config "$RF_CI_CONFIG" --github-output "$GITHUB_OUTPUT" \
+            preflight-pr --repo "$GH_REPO" --pr "$PR_NUMBER" --require-ai-pr
+
+      - name: Escalate when preflight detected workflow-changes
+        if: >-
+          steps.pr.outputs.skip != 'true' &&
+          steps.preflight.outputs.escalate == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
+          REASON: ${{ steps.preflight.outputs.reason }}
+          # REC-41 outcome mirroring: needs-human escalations are mirrored to
+          # the linked tracker issue. The CLI no-ops on an empty linked issue
+          # or the github backend, so the call is unconditional here.
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+          LINKED_ISSUE_ID: ${{ steps.preflight.outputs.linked_issue_id }}
+          RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          HITL_WEBHOOK_URL: ${{ secrets.HITL_WEBHOOK_URL }}
+          PR_URL: ${{ github.server_url }}/${{ github.repository }}/pull/${{ steps.pr.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_requested }}" --method DELETE 2>/dev/null || true
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_pending }}" --method DELETE 2>/dev/null || true
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_approved }}" --method DELETE 2>/dev/null || true
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_needs_human }}"
+          gh pr comment "$PR_NUMBER" \
+            --body "W5 blocked (${REASON}): this PR or its linked issue requires protected-path / workflow changes and must be completed manually. Marked \`needs-human\`."
+          rf-ci --config "$RF_CI_CONFIG" tracker-mirror-outcome \
+            --issue "$LINKED_ISSUE_ID" --outcome needs-human \
+            --pr "$PR_NUMBER" --pr-url "$PR_URL" --reason "W5 blocked (${REASON})" >/dev/null || true
+          rf-ci --config "$RF_CI_CONFIG" hitl-notify \
+            "W5 blocked on PR #${PR_NUMBER} (${REASON}). Human implementation required." \
+            --repo "$GH_REPO" --issue "$PR_NUMBER" || true
+          exit 1
+
+      - name: Inspect approval staleness and compute gate eligibility
+        id: gate-state
+        if: >-
+          steps.pr.outputs.skip != 'true' &&
+          steps.preflight.outputs.is_fork != 'true' &&
+          steps.preflight.outputs.escalate != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
+          RUN_SHA: ${{ steps.pr.outputs.run_sha }}
+          PREFLIGHT_PROCEED: ${{ steps.preflight.outputs.proceed }}
+          PREFLIGHT_REASON: ${{ steps.preflight.outputs.reason }}
+          PREFLIGHT_HEAD_SHA: ${{ steps.preflight.outputs.head_sha }}
+          PREFLIGHT_LABELS: ${{ steps.preflight.outputs.labels }}
+        run: |
+          set -euo pipefail
+          rf-ci --config "$RF_CI_CONFIG" --github-output "$GITHUB_OUTPUT" \
+            decide-ci-gate \
+            --repo "$GH_REPO" \
+            --pr "$PR_NUMBER" \
+            --run-sha "$RUN_SHA" \
+            --preflight-proceed "$PREFLIGHT_PROCEED" \
+            --preflight-reason "$PREFLIGHT_REASON" \
+            --preflight-head-sha "$PREFLIGHT_HEAD_SHA" \
+            --preflight-labels "$PREFLIGHT_LABELS" >/dev/null
+
+      - name: Mint scoped orchestration token
+        id: orchestration-token
+        if: steps.gate-state.outputs.process_ci == 'true'
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ vars.WORKER_APP_CLIENT_ID }}
+          private-key: ${{ secrets.WORKER_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-issues: write
+          permission-pull-requests: write
+
+      - name: Clear stale ai-approved label
+        if: >-
+          steps.gate-state.outputs.process_ci == 'true' &&
+          steps.gate-state.outputs.has_approved == 'true' &&
+          steps.gate-state.outputs.approved_stale == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_approved }}" --method DELETE 2>/dev/null || true
+
+      - name: Evaluate required CI checks at head SHA
+        id: ci
+        if: steps.gate-state.outputs.process_ci == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HEAD_SHA: ${{ steps.preflight.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          set +e
+          rf-ci --config "$RF_CI_CONFIG" --github-output "$GITHUB_OUTPUT" \
+            evaluate-checks --repo "$GH_REPO" --ref "$HEAD_SHA"
+          EVAL_EXIT=$?
+          set -e
+          if [ "$EVAL_EXIT" -ne 0 ] && [ "$EVAL_EXIT" -ne 1 ]; then
+            echo "::error::evaluate-checks failed unexpectedly (exit ${EVAL_EXIT})" >&2
+            exit 1
+          fi
+
+      - name: Request automated review when required checks are green
+        if: >-
+          steps.gate-state.outputs.process_ci == 'true' &&
+          steps.ci.outputs.all_green == 'true' &&
+          steps.gate-state.outputs.has_pending != 'true' &&
+          steps.gate-state.outputs.has_requested != 'true'
+        env:
+          GH_TOKEN: ${{ steps.orchestration-token.outputs.token }}
+          PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_review_requested }}"
+
+      - name: Decide CI remediation budget when checks are not green
+        id: budget
+        if: >-
+          steps.gate-state.outputs.process_ci == 'true' &&
+          steps.ci.outputs.all_green != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_requested }}" --method DELETE 2>/dev/null || true
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_pending }}" --method DELETE 2>/dev/null || true
+
+          rf-ci --config "$RF_CI_CONFIG" --github-output "$GITHUB_OUTPUT" \
+            decide-ci-budget --repo "$GH_REPO" --pr "$PR_NUMBER" >/dev/null
+
+      - name: Escalate when CI remediation budget is exhausted
+        if: >-
+          steps.gate-state.outputs.process_ci == 'true' &&
+          steps.ci.outputs.all_green != 'true' &&
+          steps.budget.outputs.escalate == 'true'
+        env:
+          # GITHUB_TOKEN: needs-human labeling + escalation comments are non-recursive
+          # housekeeping and must never come from an App identity that could trigger
+          # other workflows (and keeps marker authorship uniformly github-actions[bot]).
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
+          MAX_RETRIES: ${{ steps.budget.outputs.max_retries }}
+          ALREADY_ESCALATED: ${{ steps.budget.outputs.already_escalated }}
+          MARKER: ${{ steps.budget.outputs.marker }}
+          RUN_URL: ${{ steps.pr.outputs.run_url }}
+          CI_DETAILS: ${{ steps.ci.outputs.details }}
+          # REC-41 outcome mirroring (see the workflow-changes escalation).
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+          LINKED_ISSUE_ID: ${{ steps.preflight.outputs.linked_issue_id }}
+          RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          HITL_WEBHOOK_URL: ${{ secrets.HITL_WEBHOOK_URL }}
+          PR_URL: ${{ github.server_url }}/${{ github.repository }}/pull/${{ steps.pr.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_needs_human }}"
+          if [ "$ALREADY_ESCALATED" != "true" ]; then
+            gh pr comment "$PR_NUMBER" --body "${MARKER}
+          Automated CI remediation reached its limit (${MAX_RETRIES} attempts) and required checks are still not green.
+
+          Latest CI run: ${RUN_URL}
+
+          Current check state:
+          ${CI_DETAILS}"
+            rf-ci --config "$RF_CI_CONFIG" hitl-notify \
+              "PR #${PR_NUMBER}: automated CI remediation exhausted (${MAX_RETRIES} attempts). Human takeover required." \
+              --repo "$GH_REPO" --issue "$PR_NUMBER" || true
+          fi
+          rf-ci --config "$RF_CI_CONFIG" tracker-mirror-outcome \
+            --issue "$LINKED_ISSUE_ID" --outcome needs-human \
+            --pr "$PR_NUMBER" --pr-url "$PR_URL" \
+            --reason "Automated CI remediation exhausted (${MAX_RETRIES} attempts); required checks still not green" >/dev/null || true
+
+      - name: Post CI-fix attempt marker
+        if: >-
+          steps.gate-state.outputs.process_ci == 'true' &&
+          steps.ci.outputs.all_green != 'true' &&
+          steps.budget.outputs.run_fix == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
+          NEXT_ATTEMPT: ${{ steps.budget.outputs.next_attempt }}
+          MAX_RETRIES: ${{ steps.budget.outputs.max_retries }}
+          MARKER: ${{ steps.budget.outputs.marker }}
+          RUN_URL: ${{ steps.pr.outputs.run_url }}
+          CI_DETAILS: ${{ steps.ci.outputs.details }}
+        run: |
+          set -euo pipefail
+          gh pr comment "$PR_NUMBER" --body "${MARKER}
+          Starting automated CI remediation (attempt ${NEXT_ATTEMPT}/${MAX_RETRIES}).
+
+          Failing CI run: ${RUN_URL}
+
+          Current check state:
+          ${CI_DETAILS}"
+
+      - name: Checkout PR branch into isolated worktree for CI remediation
+        if: >-
+          steps.gate-state.outputs.process_ci == 'true' &&
+          steps.ci.outputs.all_green != 'true' &&
+          steps.budget.outputs.run_fix == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.preflight.outputs.head_ref }}
+          path: _pr_worktree
+          persist-credentials: false
+
+      - name: Run worker agent to fix failing CI
+        id: worker
+        if: >-
+          steps.gate-state.outputs.process_ci == 'true' &&
+          steps.ci.outputs.all_green != 'true' &&
+          steps.budget.outputs.run_fix == 'true'
+        continue-on-error: true
+        timeout-minutes: 150
+        uses: ./_rf_ci/.github/actions/run-agent
+        with:
+          agent: worker
+          workflow-id: w5
+          prompt-file: .github/prompts/w5-ci-fix.md
+          prompt-allow-vars: PR_NUMBER,BRANCH,HEAD_SHA,RUN_URL,CI_DETAILS,REPO
+          prompt-require-vars: PR_NUMBER,BRANCH,HEAD_SHA,RUN_URL,CI_DETAILS,REPO
+          control-plane-dir: _control_plane
+          working-directory: _pr_worktree
+          config-path: ${{ vars.RF_CI_CONFIG_PATH || '.agentic-ci.toml' }}
+          runtime: ${{ vars.AGENT_RUNTIME || 'opencode' }}
+          model: ${{ vars.AGENT_MODEL || '' }}
+          timeout-minutes: ${{ vars.WORKER_TIMEOUT_MINUTES || '120' }}
+          app-client-id: ${{ vars.WORKER_APP_CLIENT_ID }}
+          app-private-key: ${{ secrets.WORKER_APP_PRIVATE_KEY }}
+          token-repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+          permission-checks: read
+          permission-actions: read
+          setup-command: ${{ vars.WORKER_SETUP_COMMAND || '' }}
+          tailscale-oauth-client-id: ${{ secrets.TAILSCALE_OAUTH_CLIENT_ID }}
+          tailscale-oauth-secret: ${{ secrets.TAILSCALE_OAUTH_SECRET }}
+          tailscale-tags: ${{ vars.TAILSCALE_TAGS || '' }}
+          llm-base-url: ${{ vars.LLM_BASE_URL || '' }}
+          llm-api-key: ${{ secrets.LLM_API_KEY }}
+          langfuse-public-key: ${{ vars.LANGFUSE_PUBLIC_KEY || '' }}
+          langfuse-secret-key: ${{ secrets.LANGFUSE_SECRET_KEY }}
+          langfuse-base-url: ${{ vars.LANGFUSE_BASE_URL || '' }}
+          langfuse-environment: ${{ vars.LANGFUSE_ENVIRONMENT || 'w5-ci-review-gate' }}
+          otel-exporter-otlp-endpoint: ${{ vars.OTEL_EXPORTER_OTLP_ENDPOINT || '' }}
+          hitl-backend: ${{ vars.HITL_BACKEND || '' }}
+          slack-bot-token: ${{ secrets.SLACK_BOT_TOKEN }}
+          slack-channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          telegram-bot-token: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          telegram-chat-id: ${{ secrets.TELEGRAM_CHAT_ID }}
+          hitl-webhook-url: ${{ secrets.HITL_WEBHOOK_URL }}
+          pr-url: ${{ github.server_url }}/${{ github.repository }}/pull/${{ steps.pr.outputs.pr_number }}
+        env:
+          PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
+          BRANCH: ${{ steps.preflight.outputs.head_ref }}
+          HEAD_SHA: ${{ steps.preflight.outputs.head_sha }}
+          RUN_URL: ${{ steps.pr.outputs.run_url }}
+          CI_DETAILS: ${{ steps.ci.outputs.details }}
+          REPO: ${{ github.repository }}
+
+      - name: Reset control plane and rf-ci to origin state (post-agent tamper sweep)
+        if: >-
+          always() &&
+          steps.gate-state.outputs.process_ci == 'true' &&
+          steps.budget.outputs.run_fix == 'true'
+        run: |
+          set -euo pipefail
+          # The agent shares a UID with everything in the job, including
+          # _control_plane, _rf_ci, and the installed rf-ci modules, so any of
+          # them could have been tampered with during the agent run. Drop both
+          # live directories and re-checkout from the server below: a checkout
+          # that happens AFTER the agent exited cannot be influenced by it
+          # through the workspace (unlike a pre-agent snapshot, which the agent
+          # could also reach, or the live agent-writable _control_plane).
+          # $HOME-scoped residue is scrubbed too: a global gitconfig
+          # (core.hooksPath) would otherwise execute inside the re-checkout's
+          # git operations, and user-site Python packages would shadow the
+          # freshly reinstalled engine (PYTHONNOUSERSITE=1 is set at job level).
+          rm -rf _control_plane _rf_ci
+          rm -f "$HOME/.gitconfig"
+          rm -rf "$HOME/.config/git"
+
+      - name: Re-checkout trusted control plane (default branch)
+        if: >-
+          always() &&
+          steps.gate-state.outputs.process_ci == 'true' &&
+          steps.budget.outputs.run_fix == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: _control_plane
+          persist-credentials: false
+
+      - name: Re-checkout rf-ci (control-plane-ref)
+        if: >-
+          always() &&
+          steps.gate-state.outputs.process_ci == 'true' &&
+          steps.budget.outputs.run_fix == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.control-plane-repository }}
+          ref: ${{ inputs.control-plane-ref }}
+          path: _rf_ci
+          token: ${{ secrets.CONTROL_PLANE_TOKEN || github.token }}
+          persist-credentials: false
+
+      - name: Reinstall rf-ci from freshly verified checkout
+        if: >-
+          always() &&
+          steps.gate-state.outputs.process_ci == 'true' &&
+          steps.budget.outputs.run_fix == 'true'
+        uses: ./_rf_ci/.github/actions/setup-rf-ci
+        with:
+          source-dir: _rf_ci
+          force-reinstall: 'true'
+
+      - name: Safety net — scan live PR files for protected-path violations
+        id: safety-net
+        if: >-
+          !cancelled() &&
+          steps.gate-state.outputs.process_ci == 'true' &&
+          steps.ci.outputs.all_green != 'true' &&
+          steps.budget.outputs.run_fix == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
+          # REC-41 outcome mirroring (see the workflow-changes escalation).
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+          LINKED_ISSUE_ID: ${{ steps.preflight.outputs.linked_issue_id }}
+          RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          HITL_WEBHOOK_URL: ${{ secrets.HITL_WEBHOOK_URL }}
+          PR_URL: ${{ github.server_url }}/${{ github.repository }}/pull/${{ steps.pr.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          set +e
+          SCAN_OUT="$(rf-ci --config "$RF_CI_CONFIG" scan-protected-paths \
+            --repo "$GH_REPO" --pr "$PR_NUMBER")"
+          SCAN_EXIT=$?
+          set -e
+
+          if [ "$SCAN_EXIT" -eq 2 ]; then
+            VIOLATIONS="$(python3 -c 'import json,sys; print("\n".join(json.load(sys.stdin)["violations"]))' <<< "$SCAN_OUT")"
+            gh pr comment "$PR_NUMBER" --body-file - <<EOF
+          Protected-path changes were detected on PR #${PR_NUMBER} during CI remediation:
+          \`\`\`
+          ${VIOLATIONS}
+          \`\`\`
+          Marked \`needs-human\`.
+          EOF
+            gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_needs_human }}"
+            rf-ci --config "$RF_CI_CONFIG" tracker-mirror-outcome \
+              --issue "$LINKED_ISSUE_ID" --outcome needs-human \
+              --pr "$PR_NUMBER" --pr-url "$PR_URL" \
+              --reason "Protected-path changes detected during CI remediation" >/dev/null || true
+            rf-ci --config "$RF_CI_CONFIG" hitl-notify \
+              "W5 blocked on PR #${PR_NUMBER}: protected-path diff detected during CI remediation." \
+              --repo "$GH_REPO" --issue "$PR_NUMBER" || true
+            exit 1
+          elif [ "$SCAN_EXIT" -ne 0 ]; then
+            echo "::error::Protected-path scan failed unexpectedly (exit ${SCAN_EXIT}) — failing closed." >&2
+            exit 1
+          fi
+
+      - name: Escalate when CI remediation failed or pushed no commits
+        if: >-
+          always() && !cancelled() &&
+          steps.gate-state.outputs.process_ci == 'true' &&
+          steps.ci.outputs.all_green != 'true' &&
+          steps.budget.outputs.run_fix == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
+          BEFORE_SHA: ${{ steps.preflight.outputs.head_sha }}
+          WORKER_OUTCOME: ${{ steps.worker.outcome }}
+          RUN_URL: ${{ steps.pr.outputs.run_url }}
+          # REC-41 outcome mirroring (see the workflow-changes escalation).
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+          LINKED_ISSUE_ID: ${{ steps.preflight.outputs.linked_issue_id }}
+          RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          HITL_WEBHOOK_URL: ${{ secrets.HITL_WEBHOOK_URL }}
+          PR_URL: ${{ github.server_url }}/${{ github.repository }}/pull/${{ steps.pr.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          DECISION_JSON="$(rf-ci --config "$RF_CI_CONFIG" decide-ci-post-run \
+            --repo "$GH_REPO" \
+            --pr "$PR_NUMBER" \
+            --before-sha "$BEFORE_SHA" \
+            --worker-outcome "$WORKER_OUTCOME")"
+
+          ESCALATE="$(jq -r '.escalate' <<< "$DECISION_JSON")"
+          ALREADY_ESCALATED="$(jq -r '.already_escalated' <<< "$DECISION_JSON")"
+          MARKER="$(jq -r '.marker' <<< "$DECISION_JSON")"
+
+          if [ "$ESCALATE" != "true" ]; then
+            exit 0
+          fi
+
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_needs_human }}"
+          if [ "$ALREADY_ESCALATED" != "true" ]; then
+            gh pr comment "$PR_NUMBER" --body "${MARKER}
+          Automated CI remediation could not push a fix on this attempt. Please take over this PR manually.
+
+          Latest CI run: ${RUN_URL}"
+          fi
+          rf-ci --config "$RF_CI_CONFIG" tracker-mirror-outcome \
+            --issue "$LINKED_ISSUE_ID" --outcome needs-human \
+            --pr "$PR_NUMBER" --pr-url "$PR_URL" \
+            --reason "Automated CI remediation did not produce a pushed fix" >/dev/null || true
+          rf-ci --config "$RF_CI_CONFIG" hitl-notify \
+            "PR #${PR_NUMBER} needs human attention: automated CI remediation did not produce a pushed fix." \
+            --repo "$GH_REPO" --issue "$PR_NUMBER" || true
