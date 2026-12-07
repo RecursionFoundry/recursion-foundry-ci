@@ -46,6 +46,23 @@ CONVERTED_WORKFLOWS: dict[str, str] = {
 
 REUSABLE_WORKFLOW_GLOB = "reusable-*.yml"
 
+# Consumer caller templates shipped under examples/caller-workflows/ (REC-94 /
+# 81e). Each template is a cross-repo mirror of the matching thin dogfood
+# caller: same public filename, triggers, job gates, permissions, concurrency,
+# and explicit secret set — but `uses:`/`control-plane-ref` target the upstream
+# reusable workflow at ONE pinned upstream SHA instead of the same-repo `./`
+# path.
+EXAMPLES_CALLER_DIR = REPO_ROOT / "examples" / "caller-workflows"
+UPSTREAM_REPO_SLUG = "RecursionFoundry/recursion-foundry-ci"
+UPSTREAM_WORKFLOWS_BASE = f"{UPSTREAM_REPO_SLUG}/.github/workflows/"
+STANDALONE_REVIEW_WORKFLOWS = (
+    "pr-auto-review.yml",
+    "address-feedback.yml",
+    "pr-approved.yml",
+    "ci-review-gate.yml",
+    "ai-review-watchdog.yml",
+)
+
 
 def _job_delegates_to_reusable(job: Any) -> bool:
     """True when a job delegates to a local reusable workflow (thin caller)."""
@@ -1932,6 +1949,140 @@ def test_reusable_workflows_are_workflow_call_and_referenced() -> None:
         assert reusable_path.name in referenced, (
             f"{reusable_path.name} is not called by any workflow"
         )
+
+
+def _workflow_on(doc: Any) -> Any:
+    """The `on:` block of a parsed workflow (PyYAML resolves `on` as True)."""
+    return doc[True] if True in doc else doc["on"]
+
+
+def _example_template_doc(template_set: str, caller_name: str) -> Any:
+    path = EXAMPLES_CALLER_DIR / template_set / caller_name
+    assert path.is_file(), f"missing consumer caller template: {path}"
+    return _load_yaml_if_available(path)
+
+
+def _caller_contract(job: Any) -> dict[str, Any]:
+    """The caller-owned contract of a thin-caller job.
+
+    Everything except the cross-repo delegation itself: `uses:` is replaced by
+    the upstream reusable workflow, and the two control-plane `with:` inputs
+    carry the pinned upstream SHA — both are template-specific. Every other
+    `with:` input (e.g. `issue_id`, `pr_number`, `dry_run`) is part of the
+    public contract and must stay in lockstep with the dogfood caller.
+    """
+    contract = {key: value for key, value in job.items() if key not in ("uses", "with")}
+    with_inputs = {
+        key: value
+        for key, value in (job.get("with") or {}).items()
+        if key not in ("control-plane-repository", "control-plane-ref")
+    }
+    if with_inputs:
+        contract["with"] = with_inputs
+    return contract
+
+
+def test_consumer_caller_template_sets_exist_and_parse() -> None:
+    """REC-94 / 81e: `examples/caller-workflows/` ships exactly the full set
+    (all 7 converted workflows) and the standalone-review set (W2–W6), each a
+    parseable single-job caller template with no inline steps, plus a README."""
+    assert (EXAMPLES_CALLER_DIR / "README.md").is_file()
+    for template_set, names in (
+        ("full", tuple(CONVERTED_WORKFLOWS)),
+        ("standalone-review", STANDALONE_REVIEW_WORKFLOWS),
+    ):
+        template_dir = EXAMPLES_CALLER_DIR / template_set
+        assert {p.name for p in template_dir.glob("*.yml")} == set(names)
+        for name in names:
+            doc = _example_template_doc(template_set, name)
+            assert isinstance(doc, dict)
+            jobs = doc.get("jobs") or {}
+            assert len(jobs) == 1, f"{template_set}/{name} must be a single-job caller"
+            (job,) = jobs.values()
+            assert "steps" not in job, f"{template_set}/{name} must not inline steps"
+
+
+def test_consumer_caller_templates_pin_upstream_reusable_workflows() -> None:
+    """REC-94 / 81e: every template calls the UPSTREAM reusable workflow at a
+    40-hex commit SHA and pins `control-plane-ref` to the SAME SHA — never
+    `github.sha`/`github.event.repository.default_branch`, which resolve against
+    the consumer's repository, not the upstream foundry. Secrets are passed
+    explicitly (never `secrets: inherit`) and match the reusable workflow's
+    declared `workflow_call` secrets exactly, covering every required one. All
+    12 templates additionally pin the SAME upstream SHA: a template set is one
+    coherent release, and a per-file drift would silently mix revisions."""
+    sha_re = re.compile(r"^[0-9a-f]{40}$")
+    pinned_shas: dict[str, str] = {}
+    for template_set, names in (
+        ("full", tuple(CONVERTED_WORKFLOWS)),
+        ("standalone-review", STANDALONE_REVIEW_WORKFLOWS),
+    ):
+        for name in names:
+            doc = _example_template_doc(template_set, name)
+            reusable = _load_yaml_if_available(WORKFLOWS_DIR / CONVERTED_WORKFLOWS[name])
+            wc = _workflow_on(reusable)["workflow_call"]
+            wc_secrets = wc.get("secrets") or {}
+
+            (job,) = doc["jobs"].values()
+            uses = str(job["uses"])
+            prefix = UPSTREAM_WORKFLOWS_BASE + CONVERTED_WORKFLOWS[name] + "@"
+            assert uses.startswith(prefix), f"{template_set}/{name}: {uses}"
+            sha = uses[len(prefix) :]
+            assert sha_re.fullmatch(sha), (
+                f"{template_set}/{name}: `uses:` ref must be a pinned 40-hex SHA, got {sha}"
+            )
+            pinned_shas[f"{template_set}/{name}"] = sha
+
+            caller_with = job.get("with") or {}
+            assert caller_with.get("control-plane-repository") == UPSTREAM_REPO_SLUG
+            assert caller_with.get("control-plane-ref") == sha, (
+                f"{template_set}/{name}: control-plane-ref must equal the "
+                "`uses:` ref SHA (Dependabot bumps do not update it automatically)"
+            )
+
+            # Workflow-level downgrade cap + explicit secrets (no inherit).
+            assert (doc.get("permissions") or {}).get("contents") == "read"
+            job_secrets = job.get("secrets") or {}
+            assert "inherit" not in str(job_secrets)
+            assert set(job_secrets) == set(wc_secrets), f"{template_set}/{name}: secrets"
+            for secret_name, spec in wc_secrets.items():
+                assert job_secrets[secret_name] == f"${{{{ secrets.{secret_name} }}}}"
+                if spec["required"]:
+                    assert job_secrets[secret_name]  # required secrets are wired
+
+    assert len(set(pinned_shas.values())) == 1, (
+        f"all 12 templates must pin the same upstream SHA, got: {pinned_shas}"
+    )
+
+
+def test_consumer_caller_templates_mirror_dogfood_caller_contracts() -> None:
+    """REC-94 / 81e drift guard: every template keeps the dogfood caller's
+    public contract byte-for-byte — workflow `name`, `on:` triggers,
+    workflow-level `permissions:`/`concurrency:`, job key, and the whole
+    caller-owned job contract (`name`, `if:` gate, `permissions:`,
+    `concurrency:`, explicit secret set) — differing ONLY in `uses:`/`with:`
+    (cross-repo delegation instead of the same-repo `./` path)."""
+    for template_set, names in (
+        ("full", tuple(CONVERTED_WORKFLOWS)),
+        ("standalone-review", STANDALONE_REVIEW_WORKFLOWS),
+    ):
+        for name in names:
+            dogfood = _load_yaml_if_available(WORKFLOWS_DIR / name)
+            doc = _example_template_doc(template_set, name)
+
+            assert doc.get("name") == dogfood.get("name")
+            assert _workflow_on(doc) == _workflow_on(dogfood)
+            assert doc.get("permissions") == dogfood.get("permissions")
+            assert doc.get("concurrency") == dogfood.get("concurrency")
+
+            assert list(doc["jobs"]) == list(dogfood["jobs"]), f"{template_set}/{name}: job keys"
+            (e_job,) = doc["jobs"].values()
+            (d_job,) = dogfood["jobs"].values()
+            assert _caller_contract(e_job) == _caller_contract(d_job), (
+                f"{template_set}/{name}: caller-owned job contract drifted from "
+                f"the dogfood caller {name}"
+            )
+            assert e_job["uses"] != d_job["uses"]
 
 
 def test_w1_claims_issue_before_worker() -> None:

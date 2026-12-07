@@ -1,0 +1,62 @@
+name: Tracker Intake Poll (W1 scheduler)
+
+# Consumer caller template (REC-94 / 81e): scheduled tracker intake poller via
+# the SHA-pinned upstream reusable workflow. Copy this file into your
+# repository as `.github/workflows/tracker-intake-poll.yml`, then replace BOTH pinned-SHA occurrences below (the `uses:` ref and the
+# `control-plane-ref` input) with the upstream release SHA you pin to.
+#
+# Discovers ready Linear/Jira issues every 15 minutes and dispatches the W1
+# caller (`issue-to-pr.yml`) in YOUR repository for the top eligible
+# candidates. All five secrets are optional: with the `github` tracker backend
+# or unset credentials the poller runs its documented no-op contract.
+#
+# `control-plane-ref` is pinned to the same upstream commit SHA as the
+# `uses:` ref — deliberately NOT `${{ github.sha }}` like same-repo dogfood
+# callers: here `github.sha` would resolve to YOUR repository's commit, not
+# the upstream foundry revision. Dependabot bumps the `uses:` SHA
+# automatically but does NOT touch `control-plane-ref`; keep both in sync.
+#
+# `concurrency:` is owned here: the reusable workflow must not duplicate it
+# with `cancel-in-progress: true`, or a run would cancel itself.
+#
+# NOTE: hosted-runner `*/15` cron schedules are best-effort (GitHub documents
+# delays of 15+ minutes and occasional dropped ticks) — treat the cadence as
+# "at most every 15 minutes", not as a precise timer.
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One shared slot per tick: overlapping scheduled runs would double-count the
+# per-tick dispatch cap. `cancel-in-progress` keeps manual re-runs from
+# queueing behind stale ticks; W1 itself re-verifies eligibility in-job.
+concurrency:
+  group: tracker-intake-poll
+  cancel-in-progress: true
+
+jobs:
+  poll-and-dispatch:
+    name: Poll ready issues and dispatch W1
+    uses: RecursionFoundry/recursion-foundry-ci/.github/workflows/reusable-tracker-intake-poll.yml@cf9bffc264a9640f3810dcb253b7852d9230ba3a # re-pin to the latest release SHA
+    with:
+      control-plane-repository: RecursionFoundry/recursion-foundry-ci
+      control-plane-ref: cf9bffc264a9640f3810dcb253b7852d9230ba3a # keep in sync with the uses: SHA above
+    # Cap the reusable workflow's GITHUB_TOKEN (downgrade-only): `pull-requests:
+    # read` is required on private repos for the GraphQL open/merged-PR
+    # idempotency query (REC-87).
+    permissions:
+      contents: read
+      pull-requests: read
+    secrets:
+      WORKER_APP_PRIVATE_KEY: ${{ secrets.WORKER_APP_PRIVATE_KEY }}
+      LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+      JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+      JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+      # Optional read token for the upstream checkout; only needed when the
+      # upstream repository is a PRIVATE fork (the public upstream works with
+      # your repository's own GITHUB_TOKEN).
+      CONTROL_PLANE_TOKEN: ${{ secrets.CONTROL_PLANE_TOKEN }}

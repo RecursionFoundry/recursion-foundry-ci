@@ -1,0 +1,97 @@
+name: Issue to PR (W1)
+
+# Consumer caller template (REC-94 / 81e): W1 issue-to-pr via the SHA-pinned
+# upstream reusable workflow. Copy this file into your repository as
+# `.github/workflows/issue-to-pr.yml` (the filename matters: the scheduled
+# intake poller dispatches this workflow by name), then replace BOTH pinned-SHA occurrences below (the `uses:` ref and the
+# `control-plane-ref` input) with the upstream release SHA you pin to.
+#
+# This caller owns the public filename, the three intake triggers (`issues`,
+# `repository_dispatch`, `workflow_dispatch`), the trigger-aware job guard, and
+# the job `permissions:`/`concurrency:`. The upstream reusable workflow owns
+# the run steps (rf-ci install from the pinned revision, trusted control-plane
+# checkout of YOUR default branch, agent run, post-agent tamper sweep).
+#
+# `control-plane-ref` MUST equal the `uses:` ref SHA — never `github.sha` or
+# `github.event.repository.default_branch`, which resolve against YOUR
+# repository rather than the upstream foundry. Dependabot bumps the `uses:`
+# SHA automatically but does NOT touch `control-plane-ref`; keep both in sync
+# (see the README migration guide).
+#
+# `concurrency:` is owned here: the reusable workflow must not duplicate it
+# with `cancel-in-progress: true`, or a run would cancel itself.
+
+on:
+  issues:
+    types: [labeled]
+  # Tracker intake bridge: an authenticated bridge service validates the
+  # tracker webhook and dispatches with a payload carrying ONLY the opaque
+  # issue identifier; everything else is re-fetched live by `rf-ci` (fail-closed
+  # on bogus identifiers). Without a bridge, the scheduled poller template
+  # (`tracker-intake-poll.yml`) covers intake on its own.
+  repository_dispatch:
+    types: [linear-issue-ready, jira-issue-ready]
+  # Manual entry point and scheduled-poller target: `issue_id` accepts the
+  # canonical GitHub issue number ("42") or a tracker identifier ("REC-42" for
+  # Linear, "PROJ-123" for Jira) for the configured [tracker].backend.
+  workflow_dispatch:
+    inputs:
+      issue_id:
+        description: "Issue identifier ('42' for GitHub Issues, 'TEAM-123' for Linear, 'PROJ-123' for Jira)."
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  implement-issue:
+    name: Implement issue (W1)
+    # Trigger-aware guard: avoid dispatching the reusable workflow on
+    # non-matching issue labels (the reusable workflow also enforces the same
+    # guard as defense-in-depth).
+    if: >-
+      (github.event_name == 'issues' && github.event.label.name == (vars.LABEL_READY_FOR_WORK || 'Ready for work')) ||
+      (github.event_name == 'repository_dispatch' && (github.event.action == 'linear-issue-ready' || github.event.action == 'jira-issue-ready')) ||
+      github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    # Concurrency key is evaluated BEFORE any step runs, so it cannot consume
+    # step outputs. On dispatch events `github.event.issue.number` is absent
+    # and the key would collapse to one shared slot where `cancel-in-progress`
+    # evicts concurrent intake for unrelated issues. Resolve it from the event
+    # context itself; `github.run_id` keeps malformed dispatches (no usable
+    # identifier) isolated instead of colliding.
+    concurrency:
+      group: issue-to-pr-${{ github.event.issue.number || inputs.issue_id || github.event.client_payload.issue_id || github.run_id }}
+      cancel-in-progress: true
+    uses: RecursionFoundry/recursion-foundry-ci/.github/workflows/reusable-issue-to-pr.yml@cf9bffc264a9640f3810dcb253b7852d9230ba3a # re-pin to the latest release SHA
+    with:
+      control-plane-repository: RecursionFoundry/recursion-foundry-ci
+      control-plane-ref: cf9bffc264a9640f3810dcb253b7852d9230ba3a # keep in sync with the uses: SHA above
+      issue_id: ${{ inputs.issue_id || '' }}
+    # Explicit least-privilege secrets (never `secrets: inherit`). Only
+    # `WORKER_APP_PRIVATE_KEY` is required; everything else degrades to a
+    # documented no-op when unset (e.g. the `github` tracker backend needs no
+    # tracker credentials). Tracker credentials are wired only to trusted
+    # rf-ci steps — never to the agent runtime.
+    secrets:
+      WORKER_APP_PRIVATE_KEY: ${{ secrets.WORKER_APP_PRIVATE_KEY }}
+      LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+      JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+      JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+      SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+      SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      HITL_WEBHOOK_URL: ${{ secrets.HITL_WEBHOOK_URL }}
+      TAILSCALE_OAUTH_CLIENT_ID: ${{ secrets.TAILSCALE_OAUTH_CLIENT_ID }}
+      TAILSCALE_OAUTH_SECRET: ${{ secrets.TAILSCALE_OAUTH_SECRET }}
+      LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+      LANGFUSE_SECRET_KEY: ${{ secrets.LANGFUSE_SECRET_KEY }}
+      # Optional read token for the upstream checkout; only needed when the
+      # upstream repository is a PRIVATE fork (the public upstream works with
+      # your repository's own GITHUB_TOKEN).
+      CONTROL_PLANE_TOKEN: ${{ secrets.CONTROL_PLANE_TOKEN }}

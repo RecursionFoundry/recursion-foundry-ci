@@ -14,6 +14,7 @@ from typing import Any, Protocol, runtime_checkable
 # Linear client); these re-exports keep the historical import paths working.
 from recursion_foundry_ci._http import (
     DEFAULT_TIMEOUT_S,
+    DEFAULT_USER_AGENT,
     _is_same_origin,
     _SameOriginRedirectHandler,
     parse_next_link,
@@ -124,7 +125,7 @@ class UrllibGitHubClient:
         *,
         api_url: str = DEFAULT_API_URL,
         timeout_s: int = DEFAULT_TIMEOUT_S,
-        user_agent: str = "recursion-foundry-ci/0.1.0",
+        user_agent: str = DEFAULT_USER_AGENT,
     ) -> None:
         if not token or not token.strip():
             raise GitHubAPIError("GitHub API token is required and cannot be empty")

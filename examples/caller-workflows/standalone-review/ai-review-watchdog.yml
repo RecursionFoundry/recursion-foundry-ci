@@ -1,0 +1,70 @@
+name: AI Review Watchdog (W6)
+
+# Consumer caller template (REC-94 / 81e): W6 ai-review-watchdog via the
+# SHA-pinned upstream reusable workflow. Copy this file into your repository as
+# `.github/workflows/ai-review-watchdog.yml`, then replace BOTH pinned-SHA occurrences below (the `uses:` ref and the
+# `control-plane-ref` input) with the upstream release SHA you pin to.
+#
+# This caller owns the public filename, the event triggers, and the job
+# `permissions:`/`concurrency:`. The upstream reusable workflow owns the scan
+# steps (flag-only: it never re-triggers loops).
+#
+# `control-plane-ref` is pinned to the same upstream commit SHA as the
+# `uses:` ref — deliberately NOT `${{ github.sha }}` like same-repo dogfood
+# callers: here `github.sha` would resolve to YOUR repository's commit, not
+# the upstream foundry revision. Dependabot bumps the `uses:` SHA
+# automatically but does NOT touch `control-plane-ref`; keep both in sync.
+#
+# `concurrency:` is owned here: the reusable workflow must not duplicate it
+# with `cancel-in-progress: true`, or a run would cancel itself.
+
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Rehearse scan without posting comments, labels, or notifications'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ai-review-watchdog
+  cancel-in-progress: true
+
+jobs:
+  watchdog:
+    name: Scan for dead-ended review loops (W6)
+    uses: RecursionFoundry/recursion-foundry-ci/.github/workflows/reusable-ai-review-watchdog.yml@cf9bffc264a9640f3810dcb253b7852d9230ba3a # re-pin to the latest release SHA
+    with:
+      control-plane-repository: RecursionFoundry/recursion-foundry-ci
+      control-plane-ref: cf9bffc264a9640f3810dcb253b7852d9230ba3a # keep in sync with the uses: SHA above
+      # schedule -> live; manual dispatch -> the dry_run input (default true).
+      dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+    # Cap the reusable workflow's GITHUB_TOKEN (downgrade-only): at least what
+    # the scan needs, and never more than the reusable declares.
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+      actions: read
+      checks: read
+    # All optional: W6 uses GITHUB_TOKEN deliberately (adding `needs-human`
+    # must never trigger other workflows), and the tracker credentials feed
+    # only the trusted rf-ci scan step — there is no agent run in W6.
+    secrets:
+      LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+      JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+      JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+      SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+      SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      HITL_WEBHOOK_URL: ${{ secrets.HITL_WEBHOOK_URL }}
+      # Optional read token for the upstream checkout; only needed when the
+      # upstream repository is a PRIVATE fork (the public upstream works with
+      # your repository's own GITHUB_TOKEN).
+      CONTROL_PLANE_TOKEN: ${{ secrets.CONTROL_PLANE_TOKEN }}

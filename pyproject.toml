@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "recursion-foundry-ci"
-version = "0.1.0"
+version = "0.2.0"
 description = "Fail-closed foundry harness for autonomous software factories — a deterministic state machine with pluggable issue trackers, chat HITL, and inner-loop agent harnesses on GitHub Actions."
 readme = "README.md"
 license = { text = "MIT" }

@@ -26,7 +26,11 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
-from recursion_foundry_ci._http import DEFAULT_TIMEOUT_S, _SameOriginRedirectHandler
+from recursion_foundry_ci._http import (
+    DEFAULT_TIMEOUT_S,
+    DEFAULT_USER_AGENT,
+    _SameOriginRedirectHandler,
+)
 from recursion_foundry_ci.config import DEFAULT_LINEAR_API_URL
 from recursion_foundry_ci.tracker import (
     READY_ISSUES_DEFAULT_LIMIT,
@@ -362,7 +366,7 @@ class UrllibLinearClient:
         team_key: str,
         api_url: str = DEFAULT_LINEAR_API_URL,
         timeout_s: int = DEFAULT_TIMEOUT_S,
-        user_agent: str = "recursion-foundry-ci/0.1.0",
+        user_agent: str = DEFAULT_USER_AGENT,
     ) -> None:
         if not isinstance(api_key, str) or not api_key.strip():
             raise LinearAPIError("Linear API key is required and cannot be empty")

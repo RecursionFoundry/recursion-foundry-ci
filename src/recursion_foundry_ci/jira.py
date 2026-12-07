@@ -48,7 +48,11 @@ import urllib.parse
 import urllib.request
 from typing import Any, NoReturn
 
-from recursion_foundry_ci._http import DEFAULT_TIMEOUT_S, _SameOriginRedirectHandler
+from recursion_foundry_ci._http import (
+    DEFAULT_TIMEOUT_S,
+    DEFAULT_USER_AGENT,
+    _SameOriginRedirectHandler,
+)
 from recursion_foundry_ci.tracker import (
     READY_ISSUES_DEFAULT_LIMIT,
     TrackerAPIError,
@@ -417,7 +421,7 @@ class UrllibJiraClient:
         base_url: str,
         project_key: str,
         timeout_s: int = DEFAULT_TIMEOUT_S,
-        user_agent: str = "recursion-foundry-ci/0.1.0",
+        user_agent: str = DEFAULT_USER_AGENT,
     ) -> None:
         # Credentials are validated on the RAW pre-strip values (so env-var
         # control characters fail closed rather than being stripped away);
