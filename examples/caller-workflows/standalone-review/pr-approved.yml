@@ -2,8 +2,8 @@ name: PR Approved (W4)
 
 # Consumer caller template (REC-94 / 81e): W4 pr-approved via the SHA-pinned
 # upstream reusable workflow. Copy this file into your repository as
-# `.github/workflows/pr-approved.yml`, then replace BOTH `<SHA>` occurrences
-# below with the upstream release SHA you pin to.
+# `.github/workflows/pr-approved.yml`, then replace BOTH pinned-SHA occurrences below (the `uses:` ref and the
+# `control-plane-ref` input) with the upstream release SHA you pin to.
 #
 # This caller owns the public filename, the `pull_request_review: [submitted]`
 # trigger, the same-repo fork gate, and the job

@@ -1963,9 +1963,23 @@ def _example_template_doc(template_set: str, caller_name: str) -> Any:
 
 
 def _caller_contract(job: Any) -> dict[str, Any]:
-    """The caller-owned contract of a thin-caller job (everything but the
-    cross-repo `uses:`/`with:` delegation itself)."""
-    return {key: value for key, value in job.items() if key not in ("uses", "with")}
+    """The caller-owned contract of a thin-caller job.
+
+    Everything except the cross-repo delegation itself: `uses:` is replaced by
+    the upstream reusable workflow, and the two control-plane `with:` inputs
+    carry the pinned upstream SHA — both are template-specific. Every other
+    `with:` input (e.g. `issue_id`, `pr_number`, `dry_run`) is part of the
+    public contract and must stay in lockstep with the dogfood caller.
+    """
+    contract = {key: value for key, value in job.items() if key not in ("uses", "with")}
+    with_inputs = {
+        key: value
+        for key, value in (job.get("with") or {}).items()
+        if key not in ("control-plane-repository", "control-plane-ref")
+    }
+    if with_inputs:
+        contract["with"] = with_inputs
+    return contract
 
 
 def test_consumer_caller_template_sets_exist_and_parse() -> None:
@@ -1994,8 +2008,11 @@ def test_consumer_caller_templates_pin_upstream_reusable_workflows() -> None:
     `github.sha`/`github.event.repository.default_branch`, which resolve against
     the consumer's repository, not the upstream foundry. Secrets are passed
     explicitly (never `secrets: inherit`) and match the reusable workflow's
-    declared `workflow_call` secrets exactly, covering every required one."""
+    declared `workflow_call` secrets exactly, covering every required one. All
+    12 templates additionally pin the SAME upstream SHA: a template set is one
+    coherent release, and a per-file drift would silently mix revisions."""
     sha_re = re.compile(r"^[0-9a-f]{40}$")
+    pinned_shas: dict[str, str] = {}
     for template_set, names in (
         ("full", tuple(CONVERTED_WORKFLOWS)),
         ("standalone-review", STANDALONE_REVIEW_WORKFLOWS),
@@ -2014,6 +2031,7 @@ def test_consumer_caller_templates_pin_upstream_reusable_workflows() -> None:
             assert sha_re.fullmatch(sha), (
                 f"{template_set}/{name}: `uses:` ref must be a pinned 40-hex SHA, got {sha}"
             )
+            pinned_shas[f"{template_set}/{name}"] = sha
 
             caller_with = job.get("with") or {}
             assert caller_with.get("control-plane-repository") == UPSTREAM_REPO_SLUG
@@ -2031,6 +2049,10 @@ def test_consumer_caller_templates_pin_upstream_reusable_workflows() -> None:
                 assert job_secrets[secret_name] == f"${{{{ secrets.{secret_name} }}}}"
                 if spec["required"]:
                     assert job_secrets[secret_name]  # required secrets are wired
+
+    assert len(set(pinned_shas.values())) == 1, (
+        f"all 12 templates must pin the same upstream SHA, got: {pinned_shas}"
+    )
 
 
 def test_consumer_caller_templates_mirror_dogfood_caller_contracts() -> None:

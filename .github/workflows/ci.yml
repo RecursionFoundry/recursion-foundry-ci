@@ -212,6 +212,10 @@ jobs:
           export PATH="${TOOLS}:${PATH}"
           actionlint --version
           shellcheck --version | sed -n '2p'
+          # Bare `actionlint` scans .github/workflows only; pass the consumer
+          # caller templates (REC-94) explicitly so workflow-expression errors
+          # in shipped examples fail CI instead of surfacing in adopters' repos.
+          actionlint examples/caller-workflows/full/*.yml examples/caller-workflows/standalone-review/*.yml
           actionlint
           shellcheck -S warning deploy/arc/psa-labels.sh
 
@@ -253,7 +257,12 @@ jobs:
           # checkouts (`./_control_plane/.github/actions/run-agent`), so they are
           # noise, not debt. If you add workflows that reference local actions
           # inside the same directory tree, re-evaluate.
+          # The consumer caller templates (REC-94) are scanned explicitly (flat
+          # file list — directory collection expects a `.github` layout); their
+          # intentional W2/W5 triggers carry the same inline `zizmor: ignore`
+          # suppressions as the dogfood callers.
           zizmor --offline --min-severity medium .github/workflows .github/actions
+          zizmor --offline --min-severity medium examples/caller-workflows/*/*.yml
 
   # Stable required-check aggregator so branch protection and [checks].required
   # keep the single `Guardrails` context regardless of Python matrix changes.

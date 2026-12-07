@@ -2,8 +2,8 @@ name: AI Review Watchdog (W6)
 
 # Consumer caller template (REC-94 / 81e): W6 ai-review-watchdog via the
 # SHA-pinned upstream reusable workflow. Copy this file into your repository as
-# `.github/workflows/ai-review-watchdog.yml`, then replace BOTH `<SHA>`
-# occurrences below with the upstream release SHA you pin to.
+# `.github/workflows/ai-review-watchdog.yml`, then replace BOTH pinned-SHA occurrences below (the `uses:` ref and the
+# `control-plane-ref` input) with the upstream release SHA you pin to.
 #
 # This caller owns the public filename, the event triggers, and the job
 # `permissions:`/`concurrency:`. The upstream reusable workflow owns the scan

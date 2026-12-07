@@ -2,8 +2,8 @@ name: CI Review Gate (W5)
 
 # Consumer caller template (REC-94 / 81e): W5 ci-review-gate via the SHA-pinned
 # upstream reusable workflow. Copy this file into your repository as
-# `.github/workflows/ci-review-gate.yml`, then replace BOTH `<SHA>` occurrences
-# below with the upstream release SHA you pin to.
+# `.github/workflows/ci-review-gate.yml`, then replace BOTH pinned-SHA occurrences below (the `uses:` ref and the
+# `control-plane-ref` input) with the upstream release SHA you pin to.
 #
 # This caller owns the public filename, the `workflow_run` trigger, the
 # same-repo fork gate, and the job `permissions:`/`concurrency:`. The upstream
@@ -21,10 +21,7 @@ name: CI Review Gate (W5)
 # with `cancel-in-progress: true`, or a run would cancel itself.
 
 on:
-  # W5 intentionally uses workflow_run to observe CI completion; protected by
-  # the same-repo fork gate below (head_repository.full_name ==
-  # github.repository) and the trusted default-branch control-plane checkout
-  # performed by the reusable workflow.
+  # zizmor: ignore[dangerous-triggers] -- W5 intentionally uses workflow_run to observe CI completion; protected by the same-repo fork gate below (head_repository.full_name == github.repository) and the trusted default-branch control-plane checkout performed by the reusable workflow.
   workflow_run:
     workflows: [CI]
     types: [completed]

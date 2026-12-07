@@ -2,8 +2,8 @@ name: PR Auto Review (W2)
 
 # Consumer caller template (REC-94 / 81e): W2 pr-auto-review via the SHA-pinned
 # upstream reusable workflow. Copy this file into your repository as
-# `.github/workflows/pr-auto-review.yml`, then replace BOTH `<SHA>` occurrences
-# below with the upstream release SHA you pin to.
+# `.github/workflows/pr-auto-review.yml`, then replace BOTH pinned-SHA occurrences below (the `uses:` ref and the
+# `control-plane-ref` input) with the upstream release SHA you pin to.
 #
 # This caller owns the public filename, the event triggers (including the
 # REC-88 `pull_request_target` + `workflow_dispatch` re-trigger), the
@@ -23,11 +23,7 @@ name: PR Auto Review (W2)
 # with `cancel-in-progress: true`, or a run would cancel itself.
 
 on:
-  # W2 intentionally uses pull_request_target so the `labeled` trigger still
-  # fires while a PR is CONFLICTING (pull_request events die on the missing
-  # refs/pull/<N>/merge ref); protected by the same-repo fork gate below
-  # (head.repo.full_name == github.repository) and the trusted default-branch
-  # control-plane checkout performed by the reusable workflow.
+  # zizmor: ignore[dangerous-triggers] -- W2 intentionally uses pull_request_target so the `labeled` trigger still fires while a PR is CONFLICTING (pull_request events die on the missing refs/pull/<N>/merge ref); protected by the same-repo fork gate below (head.repo.full_name == github.repository) and the trusted default-branch control-plane checkout performed by the reusable workflow.
   pull_request_target:
     types: [labeled]
   # REC-88: deterministic manual re-trigger — a human re-runs W2 for a PR

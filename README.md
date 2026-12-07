@@ -277,7 +277,8 @@ rf-ci --help
 
 Consumer repositories do **not** copy workflow bodies. Add the thin, SHA-pinned
 caller templates from [`examples/caller-workflows/`](examples/caller-workflows/) —
-~25 lines each — which run the workflows **from this upstream repository** via
+triggers, gates, permissions, explicit secrets, and one upstream `uses:` call
+per file — which run the workflows **from this upstream repository** via
 `workflow_call`:
 
 ```text
@@ -481,8 +482,10 @@ reusable workflow** form: every workflow now also ships as a
 
 ### Why migrate
 
-- **~25 lines per workflow instead of hundreds** — triggers, job gates,
-  permissions, concurrency, and explicit secrets; zero workflow logic to own.
+- **A fraction of the YAML, zero workflow logic to own** — each caller is
+  triggers, job gates, permissions, concurrency, and explicit secrets
+  (~60–100 lines including inline guidance); the reusable workflow owns the
+  hundreds of lines of run steps.
 - **Single-SHA upgrades** — bump one commit SHA to move the entire harness
   (engine, composite actions, prompts, workflow logic) to a new release.
 - **Trust boundary preserved** — the reusable workflows check out **your**

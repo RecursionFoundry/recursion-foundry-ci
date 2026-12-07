@@ -15,6 +15,11 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
+# Single source of truth for the clients' User-Agent header, derived from the
+# package version so releases cannot drift the header (REC-94 review).
+from recursion_foundry_ci import __version__
+
+DEFAULT_USER_AGENT = f"recursion-foundry-ci/{__version__}"
 DEFAULT_TIMEOUT_S = 30
 _NEXT_LINK_RE = re.compile(r'<([^>]+)>;\s*rel="next"')
 

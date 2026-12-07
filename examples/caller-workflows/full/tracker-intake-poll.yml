@@ -2,8 +2,8 @@ name: Tracker Intake Poll (W1 scheduler)
 
 # Consumer caller template (REC-94 / 81e): scheduled tracker intake poller via
 # the SHA-pinned upstream reusable workflow. Copy this file into your
-# repository as `.github/workflows/tracker-intake-poll.yml`, then replace BOTH
-# `<SHA>` occurrences below with the upstream release SHA you pin to.
+# repository as `.github/workflows/tracker-intake-poll.yml`, then replace BOTH pinned-SHA occurrences below (the `uses:` ref and the
+# `control-plane-ref` input) with the upstream release SHA you pin to.
 #
 # Discovers ready Linear/Jira issues every 15 minutes and dispatches the W1
 # caller (`issue-to-pr.yml`) in YOUR repository for the top eligible
