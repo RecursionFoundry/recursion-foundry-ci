@@ -1,0 +1,82 @@
+name: CI Review Gate (W5)
+
+# Consumer caller template (REC-94 / 81e): W5 ci-review-gate via the SHA-pinned
+# upstream reusable workflow. Copy this file into your repository as
+# `.github/workflows/ci-review-gate.yml`, then replace BOTH `<SHA>` occurrences
+# below with the upstream release SHA you pin to.
+#
+# This caller owns the public filename, the `workflow_run` trigger, the
+# same-repo fork gate, and the job `permissions:`/`concurrency:`. The upstream
+# reusable workflow owns the run steps.
+#
+# The `workflow_run.workflows` filter must name YOUR CI workflow by its `name:`
+# field (`CI` below — rename it if your CI workflow is named differently).
+#
+# `control-plane-ref` MUST equal the `uses:` ref SHA — never `github.sha` or
+# `github.event.repository.default_branch`, which resolve against YOUR
+# repository rather than the upstream foundry. Dependabot bumps the `uses:`
+# SHA automatically but does NOT touch `control-plane-ref`; keep both in sync.
+#
+# `concurrency:` is owned here: the reusable workflow must not duplicate it
+# with `cancel-in-progress: true`, or a run would cancel itself.
+
+on:
+  # W5 intentionally uses workflow_run to observe CI completion; protected by
+  # the same-repo fork gate below (head_repository.full_name ==
+  # github.repository) and the trusted default-branch control-plane checkout
+  # performed by the reusable workflow.
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: CI gate and test-fix loop (W5)
+    # Same-repo fork-PR gate: avoid dispatching the reusable workflow on fork
+    # PRs or non-PR CI runs (the reusable workflow also enforces the same gate
+    # as defense-in-depth).
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      checks: read
+      statuses: read
+    concurrency:
+      # Key on the PR branch (not workflow_run.id): two CI completions for the same
+      # branch must never produce two concurrent CI-fix workers racing on one branch.
+      # cancel-in-progress cancels a stale in-flight remediation when a newer CI run
+      # for the same branch completes.
+      group: ci-review-gate-${{ github.event.workflow_run.head_branch }}
+      cancel-in-progress: true
+    uses: RecursionFoundry/recursion-foundry-ci/.github/workflows/reusable-ci-review-gate.yml@cf9bffc264a9640f3810dcb253b7852d9230ba3a # re-pin to the latest release SHA
+    with:
+      control-plane-repository: RecursionFoundry/recursion-foundry-ci
+      control-plane-ref: cf9bffc264a9640f3810dcb253b7852d9230ba3a # keep in sync with the uses: SHA above
+    # Explicit least-privilege secrets (never `secrets: inherit`). Only
+    # `WORKER_APP_PRIVATE_KEY` is required; everything else degrades to a
+    # documented no-op when unset. Tracker credentials are wired only to
+    # trusted rf-ci steps — never to the agent runtime.
+    secrets:
+      WORKER_APP_PRIVATE_KEY: ${{ secrets.WORKER_APP_PRIVATE_KEY }}
+      LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+      JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+      JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+      SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+      SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      HITL_WEBHOOK_URL: ${{ secrets.HITL_WEBHOOK_URL }}
+      TAILSCALE_OAUTH_CLIENT_ID: ${{ secrets.TAILSCALE_OAUTH_CLIENT_ID }}
+      TAILSCALE_OAUTH_SECRET: ${{ secrets.TAILSCALE_OAUTH_SECRET }}
+      LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+      LANGFUSE_SECRET_KEY: ${{ secrets.LANGFUSE_SECRET_KEY }}
+      # Optional read token for the upstream checkout; only needed when the
+      # upstream repository is a PRIVATE fork (the public upstream works with
+      # your repository's own GITHUB_TOKEN).
+      CONTROL_PLANE_TOKEN: ${{ secrets.CONTROL_PLANE_TOKEN }}

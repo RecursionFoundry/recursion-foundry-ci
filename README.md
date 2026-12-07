@@ -172,6 +172,11 @@ Each node in the diagram maps to a concrete, self-contained GitHub Actions workf
 | **W4** | [`pr-approved.yml`](.github/workflows/pr-approved.yml) | Review submitted `APPROVED` | Reviewer App + Worker App | Verify approval SHA against live head; stamp `ai-approved` via Worker App token or dismiss |
 | **W6** | [`ai-review-watchdog.yml`](.github/workflows/ai-review-watchdog.yml) | Cron `*/30 * * * *` | `GITHUB_TOKEN` | Flag-only stall detection; escalate dead-ended loops to `needs-human` |
 
+Consumer repositories don't copy these files: each workflow above is also
+published as a `reusable-*.yml` (`workflow_call`) that thin, SHA-pinned caller
+stubs invoke cross-repo — see [`examples/caller-workflows/`](examples/caller-workflows/)
+and [Migrating from Vendored Workflows](#migrating-from-vendored-workflows).
+
 ---
 
 ## Why Fail-Closed Matters
@@ -270,24 +275,32 @@ rf-ci --help
 
 ### 2. Wire Into Your Repository
 
-The workflows execute the engine, composite action, prompts, and config **from your repository's default branch** (the trusted control plane), so copy the platform files into the repo you want automated:
+Consumer repositories do **not** copy workflow bodies. Add the thin, SHA-pinned
+caller templates from [`examples/caller-workflows/`](examples/caller-workflows/) —
+~25 lines each — which run the workflows **from this upstream repository** via
+`workflow_call`:
 
 ```text
-.github/
-├── workflows/
-│   ├── issue-to-pr.yml          # W1
-│   ├── ci-review-gate.yml       # W5
-│   ├── pr-auto-review.yml       # W2
-│   ├── address-feedback.yml     # W3
-│   ├── pr-approved.yml          # W4
-│   └── ai-review-watchdog.yml   # W6
-├── actions/run-agent/           # hardened composite action (agent runtime)
-└── prompts/                     # w1-implement.md … w5-ci-fix.md
-.agentic-ci.example.toml         # → copy to .agentic-ci.toml
+.github/workflows/
+├── issue-to-pr.yml          # W1 caller
+├── tracker-intake-poll.yml  # W1 scheduler caller (optional — tracker intake)
+├── ci-review-gate.yml       # W5 caller
+├── pr-auto-review.yml       # W2 caller
+├── address-feedback.yml     # W3 caller
+├── pr-approved.yml          # W4 caller
+└── ai-review-watchdog.yml   # W6 caller
+.agentic-ci.toml             # your trusted control-plane config (default branch)
 ```
 
-> [!IMPORTANT]
-> Each workflow installs `rf-ci` from the target repo itself (`pip install ./_control_plane`), so the repo you wire this into must contain an installable package. Either **fork/vendor this repository** as the base, or replace that install step with a pinned install of `recursion-foundry-ci` (e.g. `pip install --no-deps git+https://github.com/RecursionFoundry/recursion-foundry-ci.git@<tag>`).
+Copy the set that matches your adoption mode — `full/` (entire loop with
+tracker intake) or `standalone-review/` (W2–W6 review harness on PRs from any
+agent, no intake) — pin both the `uses:` ref and the `control-plane-ref` input
+to the same upstream release SHA, and provision the secrets/variables from
+step 5. The reusable workflows install `rf-ci` themselves from the pinned
+upstream revision, so there is nothing to vendor and nothing to install in
+your repository; your default branch only supplies `.agentic-ci.toml` and any
+optional prompt overrides. Existing users of the old copy-the-YAML approach:
+see [Migrating from Vendored Workflows](#migrating-from-vendored-workflows).
 
 ### 3. Configure and Validate
 
@@ -457,6 +470,58 @@ If you need self-hosted runners (for an internal LLM gateway, private registry, 
 
 ---
 
+## Migrating from Vendored Workflows
+
+Earlier versions of this guide told adopters to copy the workflow bodies, the
+[`run-agent`](.github/actions/run-agent/) composite action, and `.github/prompts/`
+into their repositories (~3,500 lines, upgraded by hand). That path still works
+for air-gapped forks, but the supported upgrade path is the **SHA-pinned
+reusable workflow** form: every workflow now also ships as a
+`reusable-*.yml` (`workflow_call`) that a thin caller stub invokes cross-repo.
+
+### Why migrate
+
+- **~25 lines per workflow instead of hundreds** — triggers, job gates,
+  permissions, concurrency, and explicit secrets; zero workflow logic to own.
+- **Single-SHA upgrades** — bump one commit SHA to move the entire harness
+  (engine, composite actions, prompts, workflow logic) to a new release.
+- **Trust boundary preserved** — the reusable workflows check out **your**
+  default branch as the trusted control plane (`.agentic-ci.toml` + optional
+  prompt overrides) and execute engine + agent logic from the pinned upstream
+  revision, never from a PR.
+
+### How to migrate
+
+1. Copy the matching set from [`examples/caller-workflows/`](examples/caller-workflows/)
+   (`full/` or `standalone-review/`) over your vendored workflows, keeping the
+   public filenames (`tracker-intake-poll.yml` dispatches `issue-to-pr.yml` by
+   name; W5's `workflow_run` filter must match your CI workflow's `name:`).
+2. Pin **both** the `uses: …reusable-*.yml@<SHA>` ref and the
+   `with: control-plane-ref: <SHA>` input to the same release SHA. Do **not**
+   copy `github.sha` or `github.event.repository.default_branch` from this
+   repository's own dogfood callers — cross-repo those contexts resolve against
+   *your* repository, not the upstream foundry.
+3. Delete the vendored `.github/actions/run-agent/`, `.github/prompts/*`
+   (unless you keep deliberate overrides), and `.github/opencode-version` —
+   the pinned upstream revision supplies them.
+4. Keep your `.agentic-ci.toml`, labels, secrets, and variables as-is; the
+   secrets contract is unchanged. `CONTROL_PLANE_TOKEN` stays optional when
+   calling the public upstream repository and is only required for private
+   forks.
+
+### Upgrade flow (single-SHA)
+
+- **Dependabot** (`github-actions` ecosystem) bumps the `uses:` refs
+  automatically but does **not** update `with: control-plane-ref:` — sync the
+  two in the Dependabot PR (one line per workflow), or use a Renovate
+  `customManagers` regex that manages the pair together.
+- Pin **release SHAs** (tagged `vX.Y.Z`), never branches — refs must be
+  immutable and auditable. Release wheels + SHA-256 checksums are published on
+  the [GitHub Releases](https://github.com/RecursionFoundry/recursion-foundry-ci/releases)
+  page (see [`.github/workflows/release.yml`](.github/workflows/release.yml)).
+
+---
+
 ## Security Posture
 
 The design goal is that every autonomous action fails **closed**: when a guard cannot prove the action is safe, the workflow escalates to `needs-human` instead of proceeding. The threat model is honest about what remains — prompt injection is treated as a *when*, not an *if*, and the architecture is built so a compromised agent still cannot escalate itself.
@@ -481,6 +546,7 @@ Full analysis — STRIDE, App permission matrix, runner-isolation trade-offs, an
 | [`docs/architecture.md`](docs/architecture.md) | Deep dive on the 10 production edge cases, `.agentic-ci.toml` schema, HTML state markers, and full `rf-ci` CLI reference. |
 | [`docs/sandboxing-and-networking-lessons.md`](docs/sandboxing-and-networking-lessons.md) | Field engineering notes on Kata Containers (`kata-qemu-runtime-rs`) + privileged DinD rollback/re-adoption gates, `kube-router` post-DNAT `ECONNREFUSED` egress debugging, and DNS-reliability lessons for CI runners reaching tailnet LLM gateways. |
 | [`deploy/arc/README.md`](deploy/arc/README.md) | Hardened self-hosted Kubernetes Actions Runner Controller (ARC) reference manifests. |
+| [`examples/caller-workflows/`](examples/caller-workflows/) | SHA-pinned thin caller templates (`full/` and `standalone-review/` sets) for adopting the harness cross-repo without vendoring workflow YAML. |
 
 ---
 
