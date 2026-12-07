@@ -3,7 +3,7 @@
 Thin, SHA-pinned caller stubs that run the `recursion-foundry-ci` foundry
 harness (`W1`–`W6` + the tracker intake poller) **from this upstream
 repository** via `workflow_call` — no vendored workflow YAML, no copied
-composite actions, no copied prompts. Each stub is ~25–100 lines of
+composite actions, no copied prompts. Each stub is ~60–100 lines of
 trigger/permission/concurrency wiring plus one `uses:` call.
 
 See the main [README migration guide](../../README.md#migrating-from-vendored-workflows)
