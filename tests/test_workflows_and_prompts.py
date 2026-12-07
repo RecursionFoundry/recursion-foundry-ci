@@ -30,16 +30,18 @@ EXPECTED_WORKFLOWS = (
     "tracker-intake-poll.yml",
 )
 
-# Workflows converted to the reusable-workflow pattern (REC-92 / 81c). The
-# public caller keeps its filename, triggers, job `permissions:`, and
+# Workflows converted to the reusable-workflow pattern (REC-92 / 81c + REC-93 /
+# 81d). The public caller keeps its filename, triggers, job `permissions:`, and
 # `concurrency:`; the job body lives in the matching `reusable-*.yml`, which is
 # also directly callable by other repositories (REC-80). Caller -> reusable.
 CONVERTED_WORKFLOWS: dict[str, str] = {
+    "issue-to-pr.yml": "reusable-issue-to-pr.yml",
     "pr-auto-review.yml": "reusable-pr-auto-review.yml",
     "address-feedback.yml": "reusable-address-feedback.yml",
     "pr-approved.yml": "reusable-pr-approved.yml",
     "ci-review-gate.yml": "reusable-ci-review-gate.yml",
     "ai-review-watchdog.yml": "reusable-ai-review-watchdog.yml",
+    "tracker-intake-poll.yml": "reusable-tracker-intake-poll.yml",
 }
 
 REUSABLE_WORKFLOW_GLOB = "reusable-*.yml"
@@ -646,32 +648,39 @@ def test_prompts_render_cleanly_and_preserve_shell_and_graphql_vars(filename: st
 
 
 def test_w1_multi_trigger_tracker_intake_invariants() -> None:
-    """PR 3a (REC-39) + REC-58: W1 accepts three intake triggers for both
-    tracker backends (linear-issue-ready and jira-issue-ready dispatches) and
-    keeps tracker credentials and untrusted dispatch payloads out of the
+    """PR 3a (REC-39) + REC-58 + REC-93: W1 accepts three intake triggers for
+    both tracker backends (linear-issue-ready and jira-issue-ready dispatches)
+    and keeps tracker credentials and untrusted dispatch payloads out of the
     agent shell."""
-    w1 = _load_yaml_if_available(WORKFLOWS_DIR / "issue-to-pr.yml")
+    w1_caller_path = WORKFLOWS_DIR / "issue-to-pr.yml"
+    w1_caller = _load_yaml_if_available(w1_caller_path)
+    w1 = _load_yaml_if_available(_resolve_workflow_logic(w1_caller_path))
 
-    # 1. Multi-trigger intake declaration.
-    on = w1[True] if True in w1 else w1["on"]
+    # 1. Multi-trigger intake declaration (owned by the thin caller).
+    on = w1_caller[True] if True in w1_caller else w1_caller["on"]
     assert "issues" in on and on["issues"] == {"types": ["labeled"]}
     assert on["repository_dispatch"] == {"types": ["linear-issue-ready", "jira-issue-ready"]}
     wf_dispatch = on["workflow_dispatch"]
     assert wf_dispatch["inputs"]["issue_id"]["required"] is True
 
-    # 2. Trigger-aware job guard (the legacy label-only guard silently skipped
-    #    every step on dispatch events).
-    job = w1["jobs"]["implement-issue"]
-    guard = str(job.get("if") or "")
-    assert "github.event_name == 'issues'" in guard
-    assert "linear-issue-ready" in guard
-    assert "jira-issue-ready" in guard
-    assert "github.event_name == 'workflow_dispatch'" in guard
+    # 2. Trigger-aware job guard on BOTH caller and reusable (defense-in-depth;
+    #    the legacy label-only guard silently skipped every step on dispatch
+    #    events).
+    caller_job = w1_caller["jobs"]["implement-issue"]
+    reusable_job = w1["jobs"]["implement-issue"]
+    for label, job_doc in (("caller", caller_job), ("reusable", reusable_job)):
+        guard = str(job_doc.get("if") or "")
+        assert "github.event_name == 'issues'" in guard, f"{label} missing issues guard"
+        assert "linear-issue-ready" in guard, f"{label} missing linear-issue-ready guard"
+        assert "jira-issue-ready" in guard, f"{label} missing jira-issue-ready guard"
+        assert "github.event_name == 'workflow_dispatch'" in guard, (
+            f"{label} missing workflow_dispatch guard"
+        )
 
-    # 3. Concurrency key resolves an identifier from every trigger context;
-    #    `github.run_id` keeps malformed dispatches isolated instead of
-    #    collapsing into one shared cancel-in-progress slot.
-    group = str(job["concurrency"]["group"])
+    # 3. Concurrency key (owned by the thin caller) resolves an identifier from
+    #    every trigger context; `github.run_id` keeps malformed dispatches
+    #    isolated instead of collapsing into one shared cancel-in-progress slot.
+    group = str(caller_job["concurrency"]["group"])
     assert "github.event.issue.number" in group
     assert "inputs.issue_id" in group
     assert "github.event.client_payload.issue_id" in group
@@ -784,26 +793,30 @@ def test_w1_multi_trigger_tracker_intake_invariants() -> None:
 
 
 def test_poller_scheduled_intake_invariants() -> None:
-    """PR 3b (REC-40) + REC-58: the scheduled tracker intake poller
-    (`tracker-intake-poll.yml`) no-ops safely on an unconfigured-but-
-    intentional setup (github backend, or missing credentials for the
-    configured linear/jira backend), re-checks open/merged-PR idempotency
-    before every dispatch, and dispatches W1 ONLY through a GitHub App token
-    (GitHub suppresses `workflow_dispatch` created with `secrets.GITHUB_TOKEN`,
-    which would silently break the whole poller)."""
-    poll = _load_yaml_if_available(WORKFLOWS_DIR / "tracker-intake-poll.yml")
+    """PR 3b (REC-40) + REC-58 + REC-93: the scheduled tracker intake poller
+    (`tracker-intake-poll.yml` -> `reusable-tracker-intake-poll.yml`) no-ops
+    safely on an unconfigured-but-intentional setup (github backend, or missing
+    credentials for the configured linear/jira backend), re-checks
+    open/merged-PR idempotency before every dispatch, and dispatches W1 ONLY
+    through a GitHub App token (GitHub suppresses `workflow_dispatch` created
+    with `secrets.GITHUB_TOKEN`, which would silently break the whole poller)."""
+    poll_caller_path = WORKFLOWS_DIR / "tracker-intake-poll.yml"
+    poll_caller = _load_yaml_if_available(poll_caller_path)
+    poll = _load_yaml_if_available(_resolve_workflow_logic(poll_caller_path))
 
-    # 1. Scheduled + manual triggers.
-    on = poll[True] if True in poll else poll["on"]
+    # 1. Scheduled + manual triggers (owned by the thin caller).
+    on = poll_caller[True] if True in poll_caller else poll_caller["on"]
     assert any(str(entry.get("cron")) == "*/15 * * * *" for entry in (on["schedule"] or [])), (
         "Poller must run on the 15-minute schedule"
     )
     assert "workflow_dispatch" in on
 
-    # 2. Single shared slot per tick with cancel-in-progress: overlapping
-    #    scheduled runs would double-count the per-tick dispatch cap.
+    # 2. Single shared slot per tick with cancel-in-progress (owned by the thin
+    #    caller): overlapping scheduled runs would double-count the per-tick
+    #    dispatch cap.
+    caller_job = poll_caller["jobs"]["poll-and-dispatch"]
     job = poll["jobs"]["poll-and-dispatch"]
-    concurrency = poll.get("concurrency") or job.get("concurrency") or {}
+    concurrency = poll_caller.get("concurrency") or caller_job.get("concurrency") or {}
     assert str(concurrency["group"]) == "tracker-intake-poll"
     assert concurrency["cancel-in-progress"] is True
 
@@ -935,23 +948,23 @@ def test_poller_scheduled_intake_invariants() -> None:
     )
     assert "actions: write" not in str(job_perms)
 
-    # 9. Trusted-by-construction checkout (REC-34 decision): the scheduled
-    #    poller is not a PR workflow (no fork gate applies) and always runs on
-    #    the default branch — so its checkout must never override `ref:` (a
-    #    mutable ref would make the config/tracker reads attacker-steerable)
-    #    and must keep `persist-credentials: false`. A dedicated
-    #    `_control_plane` checkout like the PR workflows use is therefore NOT
-    #    required; this assertion pins the property instead.
+    # 9. Trusted checkouts (REC-34 + REC-93): the reusable poller checks out
+    #    `_control_plane` pinned to `default_branch || github.ref_name`
+    #    (`schedule` payloads carry no `event.repository`) and `_rf_ci` pinned to
+    #    `inputs.control-plane-ref`, both with `persist-credentials: false`.
     checkouts = [
         s for s in _iter_steps_from_parsed(poll) if "actions/checkout" in str(s.get("uses") or "")
     ]
-    assert checkouts, "Poller must contain at least one checkout step"
-    for checkout in checkouts:
-        checkout_with = checkout.get("with") or {}
-        assert "ref" not in checkout_with, (
-            "Poller checkout must not override ref (default branch only)"
-        )
-        assert checkout_with.get("persist-credentials") is False
+    assert len(checkouts) == 2, "Reusable poller must check out _control_plane and _rf_ci"
+    by_path = {str((s.get("with") or {}).get("path") or ""): s.get("with") or {} for s in checkouts}
+    assert set(by_path) == {"_control_plane", "_rf_ci"}
+    assert by_path["_control_plane"].get("ref") == (
+        "${{ github.event.repository.default_branch || github.ref_name }}"
+    )
+    assert by_path["_control_plane"].get("persist-credentials") is False
+    assert by_path["_rf_ci"].get("repository") == "${{ inputs.control-plane-repository }}"
+    assert by_path["_rf_ci"].get("ref") == "${{ inputs.control-plane-ref }}"
+    assert by_path["_rf_ci"].get("persist-credentials") is False
 
 
 _REC41_MIRROR_SITES: dict[str, list[tuple[str, str]]] = {
@@ -1732,6 +1745,169 @@ def test_w4_pr_approved_conversion_invariants() -> None:
     assert (setup_steps[0].get("with") or {}).get("python-version") == "3.11"
 
 
+def test_w1_issue_to_pr_conversion_invariants() -> None:
+    """REC-93 / 81d: W1-specific caller→reusable expectations — 3 triggers +
+    `cancel-in-progress: true` concurrency on caller, 3-scope permissions
+    parity, default-branch `control-plane-ref` + `issue_id` forwarding,
+    job-level `PYTHONNOUSERSITE: "1"`, required `WORKER_APP_PRIVATE_KEY` +
+    13 optional secrets, single worker `run-agent` call with `_control_plane`
+    and `_worktree`, and 1 post-agent tamper sweep that scrubs and re-checks
+    out both `_control_plane` and `_rf_ci` and reinstalls via `setup-rf-ci`
+    with `force-reinstall: 'true'`."""
+    caller_path = WORKFLOWS_DIR / "issue-to-pr.yml"
+    reusable_path = WORKFLOWS_DIR / CONVERTED_WORKFLOWS["issue-to-pr.yml"]
+    caller = _load_yaml_if_available(caller_path)
+    reusable = _load_yaml_if_available(reusable_path)
+    (caller_job,) = caller["jobs"].values()
+    reusable_job = _rf_ci_job(reusable)
+    steps = _iter_steps_from_parsed(reusable)
+
+    # Caller pins control-plane-ref to default branch and forwards issue_id.
+    caller_with = caller_job.get("with") or {}
+    assert caller_with.get("control-plane-ref") == "${{ github.event.repository.default_branch }}"
+    assert caller_with.get("issue_id") == "${{ inputs.issue_id || '' }}"
+    assert caller_job["concurrency"]["cancel-in-progress"] is True
+
+    # Reusable workflow_call declares optional issue_id input with empty default.
+    wc = (reusable[True] if True in reusable else reusable["on"])["workflow_call"]
+    issue_id_input = wc["inputs"]["issue_id"]
+    assert str(issue_id_input["type"]) == "string"
+    assert issue_id_input["required"] is False
+    assert issue_id_input["default"] == ""
+
+    # 3-scope permissions parity on both sides.
+    expected_perms = {
+        "contents": "read",
+        "pull-requests": "write",
+        "issues": "write",
+    }
+    assert reusable_job.get("permissions") == expected_perms
+    assert caller_job.get("permissions") == expected_perms
+
+    # Job-level PYTHONNOUSERSITE protects post-agent steps from user-site shadowing.
+    assert (reusable_job.get("env") or {}).get("PYTHONNOUSERSITE") == "1"
+
+    # Secret requirements: WORKER_APP_PRIVATE_KEY required; all other 13 optional.
+    wc_secrets = wc.get("secrets") or {}
+    expected_secrets = {
+        "WORKER_APP_PRIVATE_KEY": True,
+        "LINEAR_API_KEY": False,
+        "JIRA_EMAIL": False,
+        "JIRA_API_TOKEN": False,
+        "SLACK_BOT_TOKEN": False,
+        "SLACK_CHANNEL_ID": False,
+        "TELEGRAM_BOT_TOKEN": False,
+        "TELEGRAM_CHAT_ID": False,
+        "HITL_WEBHOOK_URL": False,
+        "TAILSCALE_OAUTH_CLIENT_ID": False,
+        "TAILSCALE_OAUTH_SECRET": False,
+        "LLM_API_KEY": False,
+        "LANGFUSE_SECRET_KEY": False,
+        "CONTROL_PLANE_TOKEN": False,
+    }
+    assert {name: spec["required"] for name, spec in wc_secrets.items()} == expected_secrets
+
+    # Single worker run-agent invocation targeting _control_plane + _worktree.
+    run_agent_steps = [
+        s for s in steps if str(s.get("uses") or "") == "./_rf_ci/.github/actions/run-agent"
+    ]
+    assert len(run_agent_steps) == 1, "W1 must have 1 worker run-agent step"
+    worker_with = run_agent_steps[0].get("with") or {}
+    assert worker_with.get("control-plane-dir") == "_control_plane"
+    assert worker_with.get("working-directory") == "_worktree"
+
+    # Tamper-sweep structure: 1 post-agent sweep scrubbing _control_plane + _rf_ci.
+    sweep_resets = [s for s in steps if "rm -rf _control_plane _rf_ci" in str(s.get("run") or "")]
+    assert len(sweep_resets) == 1, "W1 must run 1 tamper sweep scrubbing _control_plane and _rf_ci"
+    reset_cmd = str(sweep_resets[0]["run"])
+    assert 'rm -f "$HOME/.gitconfig"' in reset_cmd
+    assert 'rm -rf "$HOME/.config/git"' in reset_cmd
+
+    cp_checkouts = [
+        s
+        for s in steps
+        if str(s.get("uses") or "").startswith("actions/checkout@")
+        and (s.get("with") or {}).get("path") == "_control_plane"
+    ]
+    rf_checkouts = [
+        s
+        for s in steps
+        if str(s.get("uses") or "").startswith("actions/checkout@")
+        and (s.get("with") or {}).get("path") == "_rf_ci"
+    ]
+    assert len(cp_checkouts) == 2, "W1 must have 1 initial + 1 sweep _control_plane checkout"
+    assert len(rf_checkouts) == 2, "W1 must have 1 initial + 1 sweep _rf_ci checkout"
+    for cp in cp_checkouts:
+        assert (cp.get("with") or {}).get("ref") == (
+            "${{ github.event.repository.default_branch || github.ref_name }}"
+        )
+
+    setup_steps = [
+        s for s in steps if str(s.get("uses") or "") == "./_rf_ci/.github/actions/setup-rf-ci"
+    ]
+    assert len(setup_steps) == 2, "W1 must have 1 initial + 1 sweep setup-rf-ci step"
+    assert (setup_steps[0].get("with") or {}).get("python-version") == "3.11"
+    reinstall_with = setup_steps[1].get("with") or {}
+    assert reinstall_with.get("source-dir") == "_rf_ci"
+    assert reinstall_with.get("force-reinstall") == "true"
+    assert "python-version" not in reinstall_with, (
+        "W1 tamper-sweep reinstall must omit python-version"
+    )
+
+
+def test_tracker_intake_poll_conversion_invariants() -> None:
+    """REC-93 / 81d: poller-specific caller→reusable expectations — `schedule` +
+    `workflow_dispatch` triggers and `tracker-intake-poll` concurrency on
+    caller, `github.sha` `control-plane-ref` (schedule-safe), 2-scope
+    permissions parity (`contents: read` + `pull-requests: read` per REC-87),
+    all 5 secrets optional (preserving the documented no-op contract; no
+    HITL/Tailscale/LLM/Langfuse secrets), no `run-agent`, and `setup-rf-ci`
+    install."""
+    caller_path = WORKFLOWS_DIR / "tracker-intake-poll.yml"
+    reusable_path = WORKFLOWS_DIR / CONVERTED_WORKFLOWS["tracker-intake-poll.yml"]
+    caller = _load_yaml_if_available(caller_path)
+    reusable = _load_yaml_if_available(reusable_path)
+    (caller_job,) = caller["jobs"].values()
+    reusable_job = _rf_ci_job(reusable)
+    steps = _iter_steps_from_parsed(reusable)
+
+    # Caller pins control-plane-ref to github.sha (safe on schedule where
+    # github.event.repository.default_branch is empty).
+    caller_with = caller_job.get("with") or {}
+    assert caller_with.get("control-plane-ref") == "${{ github.sha }}"
+
+    # 2-scope permissions parity on both sides (REC-87).
+    expected_perms = {
+        "contents": "read",
+        "pull-requests": "read",
+    }
+    assert reusable_job.get("permissions") == expected_perms
+    assert caller_job.get("permissions") == expected_perms
+
+    # Secret requirements: all 5 optional (no-op contract); no HITL/Tailscale/
+    # LLM/Langfuse secrets.
+    wc = (reusable[True] if True in reusable else reusable["on"])["workflow_call"]
+    wc_secrets = wc.get("secrets") or {}
+    expected_secrets = {
+        "WORKER_APP_PRIVATE_KEY": False,
+        "LINEAR_API_KEY": False,
+        "JIRA_EMAIL": False,
+        "JIRA_API_TOKEN": False,
+        "CONTROL_PLANE_TOKEN": False,
+    }
+    assert {name: spec["required"] for name, spec in wc_secrets.items()} == expected_secrets
+
+    # No run-agent, exactly 1 setup-rf-ci step with python-version: 3.11.
+    assert not any(str(s.get("uses") or "").endswith("run-agent") for s in steps), (
+        "Poller must not invoke run-agent"
+    )
+    setup_steps = [
+        s for s in steps if str(s.get("uses") or "") == "./_rf_ci/.github/actions/setup-rf-ci"
+    ]
+    assert len(setup_steps) == 1, "Poller must have exactly 1 setup-rf-ci step"
+    assert (setup_steps[0].get("with") or {}).get("python-version") == "3.11"
+
+
 def test_reusable_workflows_are_workflow_call_and_referenced() -> None:
     """REC-92 / 81c regression guard: every `reusable-*.yml` is reachable — it
     declares `on: workflow_call` and is actually invoked by a workflow, so no
@@ -1762,7 +1938,7 @@ def test_w1_claims_issue_before_worker() -> None:
     """PR 3b cross-workflow invariant: W1 removes the ready label (claim)
     BEFORE the worker, so the scheduled poller cannot re-dispatch an in-flight
     issue and cancel-restart the running worker via the concurrency group."""
-    w1 = _load_yaml_if_available(WORKFLOWS_DIR / "issue-to-pr.yml")
+    w1 = _load_yaml_if_available(_resolve_workflow_logic(WORKFLOWS_DIR / "issue-to-pr.yml"))
     steps = _iter_steps_from_parsed(w1)
 
     claim = next(s for s in steps if s.get("id") == "claim")
@@ -2013,7 +2189,7 @@ def test_public_oss_hygiene_in_github_opencode_and_gitleaks() -> None:
 
 def test_workflow_hardening_invariants() -> None:
     # W1 must use authenticated gh api for branch existence, never unauthenticated git ls-remote.
-    w1_text = (WORKFLOWS_DIR / "issue-to-pr.yml").read_text(encoding="utf-8")
+    w1_text = _resolve_workflow_logic(WORKFLOWS_DIR / "issue-to-pr.yml").read_text(encoding="utf-8")
     assert "git ls-remote" not in w1_text
     assert 'gh api "repos/${GH_REPO}/git/ref/heads/${TARGET_BRANCH}"' in w1_text
 

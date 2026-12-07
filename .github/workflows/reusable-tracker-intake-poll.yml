@@ -1,0 +1,358 @@
+name: Tracker Intake Poll (W1 scheduler, reusable)
+
+# Reusable form of the scheduled tracker intake poller (PR 3b): discovers
+# tracker issues (Linear or Jira, selected by `[tracker].backend`) carrying the
+# configured ready-for-work label and dispatches W1 (`issue-to-pr.yml`) for the
+# top eligible candidates. Runs no agents and touches no HITL secrets; only
+# re-checks idempotency and fans out bounded dispatches. Called by the thin
+# dogfood caller `tracker-intake-poll.yml`; any repository may call it directly
+# for standalone verification (REC-80).
+#
+# No-op contract: when `[tracker].backend` is "github" (no tracker poller
+# dispatch: `tracker_poller_max_dispatch = 0`) or the backend's required
+# credentials (`LINEAR_API_KEY` for Linear; `JIRA_EMAIL` + `JIRA_API_TOKEN`
+# for Jira) are unset, the poller exits 0 with a step-summary note — a
+# misconfigured-but-intentional no-op is a successful tick, never a page.
+# (One boundary: `backend = "jira"` with an empty `[jira]` section is
+# rejected at parse time by `validate-config`, so it never reaches this
+# gate as a silent no-op.)
+#
+# Idempotency across the W1 worker window: W1 claims an issue by removing the
+# ready label (and mirroring its in-progress state) BEFORE the worker runs, so
+# an in-flight issue is no longer listed here and cannot be re-dispatched.
+#
+# App-token dispatch is mandatory: GitHub suppresses `workflow_dispatch`
+# events created with `secrets.GITHUB_TOKEN`, which would silently break the
+# whole poller.
+#
+# Reusable-workflow contract (REC-93 / 81d). Inside a reusable workflow called
+# from another repository, `uses: ./...` resolves against the CALLER's
+# workspace and `uses:` cannot contain expressions, so this workflow checks out
+# the upstream repository itself:
+#   * `_control_plane` — the caller's default branch: trusted control-plane
+#     config.
+#   * `_rf_ci` — `control-plane-repository` at `control-plane-ref`: the
+#     composite actions and bundled defaults.
+#   * Install rf-ci with `./_rf_ci/.github/actions/setup-rf-ci` (`source-dir:
+#     _rf_ci`); never install it inline.
+#   * `concurrency:` is owned by the CALLER — duplicating it here with
+#     `cancel-in-progress: true` would let a run cancel itself.
+#   * Workflow-level `env:` does not propagate caller -> callee, so `GH_REPO`
+#     and `RF_CI_CONFIG` are declared at job level below.
+#   * `vars.*` resolves against the CALLER's repository, so consumers define
+#     `RUNNER_LABEL`, `RF_CI_CONFIG_PATH`, `WORKER_APP_CLIENT_ID`, etc.
+#     themselves.
+
+on:
+  workflow_call:
+    inputs:
+      control-plane-repository:
+        description: >-
+          Repository hosting the rf-ci composite actions and bundled defaults.
+        type: string
+        required: false
+        default: RecursionFoundry/recursion-foundry-ci
+      control-plane-ref:
+        description: >-
+          Immutable ref (commit SHA preferred) of `control-plane-repository` to
+          check out. Required so callers pin an auditable revision rather than a
+          mutable branch.
+        type: string
+        required: true
+    secrets:
+      # Optional: Worker GitHub App key for dispatching W1 (`workflow_dispatch`).
+      # Kept optional to preserve the documented no-op contract when backend is
+      # `github` or tracker credentials are unset.
+      WORKER_APP_PRIVATE_KEY:
+        required: false
+      # Tracker credentials for trusted rf-ci steps only. Optional: the poller
+      # exits 0 with a step-summary note when backend is `github` or the active
+      # backend's credentials are unset.
+      LINEAR_API_KEY:
+        required: false
+      JIRA_EMAIL:
+        required: false
+      JIRA_API_TOKEN:
+        required: false
+      # Optional read token for the `_rf_ci` checkout when
+      # `control-plane-repository` is not the caller's own repository. Unset ->
+      # `github.token`, which covers same-repo dogfooding.
+      CONTROL_PLANE_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  poll-and-dispatch:
+    name: Poll ready issues and dispatch W1
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
+    env:
+      GH_REPO: ${{ github.repository }}
+      # REC-73: switchable config file for every trusted rf-ci step in this
+      # job (repo variable RF_CI_CONFIG_PATH, admin-set only); unset -> the
+      # shipped default. Resolved inside the trusted _control_plane checkout.
+      # rf-ci also honors $RF_CI_CONFIG natively when --config is omitted.
+      RF_CI_CONFIG: ${{ format('_control_plane/{0}', vars.RF_CI_CONFIG_PATH || '.agentic-ci.toml') }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      # Required on private repos for the GraphQL open/merged-PR idempotency query
+      # in the candidate-selection step (public repos allow implicit metadata read).
+      pull-requests: read
+    steps:
+      - name: Checkout trusted control plane (default branch)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Empty on `schedule` (no event.repository); fall back to the default
+          # branch name rather than relying on checkout's implicit ref fallback.
+          ref: ${{ github.event.repository.default_branch || github.ref_name }}
+          path: _control_plane
+          persist-credentials: false
+
+      - name: Checkout rf-ci (control-plane-ref)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.control-plane-repository }}
+          ref: ${{ inputs.control-plane-ref }}
+          path: _rf_ci
+          token: ${{ secrets.CONTROL_PLANE_TOKEN || github.token }}
+          persist-credentials: false
+
+      - name: Set up Python 3.11 and rf-ci
+        uses: ./_rf_ci/.github/actions/setup-rf-ci
+        with:
+          source-dir: _rf_ci
+          python-version: '3.11'
+
+      # Event-agnostic repository facts: `schedule` events carry no usable
+      # `github.event.repository`, so everything downstream derives from
+      # `github.repository` / the parsed config instead.
+      - name: Validate config and load repository defaults
+        id: cfg
+        env:
+          REPO_FULL: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          rf-ci --config "$RF_CI_CONFIG" --github-output "$GITHUB_OUTPUT" validate-config >/dev/null
+          echo "repo_name=${REPO_FULL#*/}" >> "$GITHUB_OUTPUT"
+
+      # Explicit no-op gate: an intentionally-unconfigured poller is a
+      # SUCCESSFUL tick. Never `exit 1` here — a misconfigured-but-intentional
+      # no-op must not page anyone.
+      - name: No-op gate (backend and credentials)
+        id: gate
+        env:
+          TRACKER_BACKEND: ${{ steps.cfg.outputs.tracker_backend }}
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          # Jira credentials (basic-auth username + API token) are consumed
+          # ONLY by this gate and the trusted rf-ci steps below — never in
+          # `if:` expressions (GitHub masks secrets context there).
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ "$TRACKER_BACKEND" = "github" ]; then
+            REASON="[tracker].backend = 'github' (no tracker poller dispatch; W1 intake is GitHub Issues only)"
+          elif [ "$TRACKER_BACKEND" = "linear" ] && [ -z "$LINEAR_API_KEY" ]; then
+            REASON="LINEAR_API_KEY is not configured (required by the 'linear' backend)"
+          elif [ "$TRACKER_BACKEND" = "jira" ] && { [ -z "$JIRA_EMAIL" ] || [ -z "$JIRA_API_TOKEN" ]; }; then
+            REASON="JIRA_EMAIL and JIRA_API_TOKEN are not configured (required by the 'jira' backend)"
+          elif [ "$TRACKER_BACKEND" != "linear" ] && [ "$TRACKER_BACKEND" != "jira" ]; then
+            REASON="[tracker].backend = '${TRACKER_BACKEND}' does not support poller dispatch"
+          else
+            echo "noop=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          {
+            echo "## Tracker Intake Poll (W1 scheduler)"
+            echo ""
+            echo "**No-op tick:** ${REASON}. Nothing was dispatched."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "noop=true" >> "$GITHUB_OUTPUT"
+
+      - name: List ready tracker issues
+        id: ready
+        if: steps.gate.outputs.noop != 'true'
+        env:
+          # tracker-* commands read GH_TOKEN/GITHUB_TOKEN from the environment
+          # and fail closed on an empty token (adapter contract).
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          rf-ci --config "$RF_CI_CONFIG" --github-output "$GITHUB_OUTPUT" \
+            tracker-list-ready --repo "$GH_REPO" >/dev/null
+
+      # Eligibility + idempotency re-check BEFORE dispatching: `tracker-list-ready`
+      # already filtered blocking labels and state types (`eligible`), and this
+      # step additionally skips any issue that already has an open or merged PR
+      # on `<branch_prefix><ISSUE_ID>`. W1 re-verifies in-job, but skipping here
+      # keeps the poller from re-dispatching on every tick and burning App-token
+      # dispatches.
+      - name: Select candidates (idempotency re-check + per-tick cap)
+        id: select
+        if: steps.gate.outputs.noop != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # `issues` is rf-ci's compact JSON array (descriptions stripped);
+          # passed opaquely via env and parsed in Python, never interpolated
+          # into shell.
+          ISSUES_JSON: ${{ steps.ready.outputs.issues }}
+          # Backend-selected per-tick cap from validate-config (REC-57):
+          # `[linear].poller_max_dispatch` / `[jira].poller_max_dispatch`;
+          # `0` on the github backend (which the no-op gate already excludes).
+          MAX_DISPATCH: ${{ steps.cfg.outputs.tracker_poller_max_dispatch }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO_FULL: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          REPO_NAME="${REPO_FULL#*/}"
+          IDS_FILE="$(mktemp)"
+          # Fail-closed identifier gate (authoritative, in Python where the
+          # structured data lives): only canonical GitHub-issue numbers or
+          # `TEAM-N` tracker identifiers (system-generated `TEAM-<N>` on
+          # Linear; letter-first Jira keys like `PROJ-123` and underscore-
+          # containing keys) — single-line, no leading zeros — are emitted as
+          # candidates. Anything else is dropped with a stderr warning and
+          # never reaches a shell variable or the GraphQL lookup. The regex
+          # is a deliberate superset of the Jira key grammar: where it is
+          # wider than a backend's own grammar (e.g. `AB-CD-123`), the
+          # backend's identifier validation rejects it fail-closed, so no
+          # Jira-legal key is ever rejected here.
+          CANDIDATES=$(python3 - <<'PY'
+          import json, os, re, sys
+
+          # Numeric form aligned with W1's identifier grammar (no leading
+          # zeros); tracker identifiers are `TEAM-<N>`-shaped.
+          IDENT_RE = re.compile(r"^(?:[1-9][0-9]*|[A-Z][A-Z0-9_-]*-[1-9][0-9]*)$")
+          CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+          issues = json.loads(os.environ.get("ISSUES_JSON") or "[]")
+          if not isinstance(issues, list):
+              sys.exit("tracker-list-ready `issues` output is not a list")
+          for item in issues:
+              if not isinstance(item, dict) or item.get("eligible") is not True:
+                  continue
+              identifier = str(item.get("identifier") or "")
+              branch = str(item.get("branch") or "")
+              if not identifier or not branch:
+                  continue
+              if not IDENT_RE.fullmatch(identifier):
+                  print(
+                      f"skipping non-canonical issue identifier {identifier!r}",
+                      file=sys.stderr,
+                  )
+                  continue
+              if CONTROL_RE.search(branch):
+                  print(
+                      f"skipping issue {identifier!r}: branch name contains control characters",
+                      file=sys.stderr,
+                  )
+                  continue
+              print(f"{identifier}\t{branch}")
+          PY
+          ) || exit 1
+
+          SELECTED=0
+          SKIPPED=0
+          while IFS=$'\t' read -r IDENT BRANCH; do
+            [ -z "$IDENT" ] && continue
+            if [ "$SELECTED" -ge "${MAX_DISPATCH:-5}" ]; then
+              break
+            fi
+            # shellcheck disable=SC2016
+            COUNTS=$(gh api graphql \
+              -f owner="$REPO_OWNER" \
+              -f name="$REPO_NAME" \
+              -f headRefName="$BRANCH" \
+              -f query='query($owner:String!, $name:String!, $headRefName:String!) { repository(owner:$owner, name:$name) { openPrs: pullRequests(headRefName:$headRefName, states:[OPEN], first:1) { totalCount } mergedPrs: pullRequests(headRefName:$headRefName, states:[MERGED], first:1) { totalCount } } }' \
+              --jq '[.data.repository.openPrs.totalCount, .data.repository.mergedPrs.totalCount] | @tsv')
+            IFS=$'\t' read -r OPEN_COUNT MERGED_COUNT <<< "$COUNTS"
+            if [ "$OPEN_COUNT" -gt 0 ] || [ "$MERGED_COUNT" -gt 0 ]; then
+              echo "Skip ${IDENT}: PR already exists for ${BRANCH} (open=${OPEN_COUNT}, merged=${MERGED_COUNT})"
+              SKIPPED=$((SKIPPED + 1))
+              continue
+            fi
+            printf '%s\n' "$IDENT" >> "$IDS_FILE"
+            SELECTED=$((SELECTED + 1))
+          done < <(printf '%s\n' "$CANDIDATES")
+
+          IDS_JSON=$(python3 - "$IDS_FILE" <<'PY'
+          import json, sys
+
+          with open(sys.argv[1], encoding="utf-8") as fh:
+              ids = [line.strip() for line in fh if line.strip()]
+          print(json.dumps(ids))
+          PY
+          )
+          {
+            echo "count=${SELECTED}"
+            echo "skipped=${SKIPPED}"
+            echo "issue_ids=${IDS_JSON}"
+          } >> "$GITHUB_OUTPUT"
+          # Observability for the most common steady state: a tick where every
+          # candidate was skipped (or none were eligible) still gets a summary
+          # — the dispatch step below is gated off and would write nothing.
+          if [ "$SELECTED" -eq 0 ]; then
+            {
+              echo "## Tracker Intake Poll (W1 scheduler)"
+              echo ""
+              echo "No dispatchable candidates this tick (eligible candidates skipped by idempotency/cap: ${SKIPPED})."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Mint scoped orchestration token for W1 dispatch
+        id: orchestration-token
+        # Explicit no-op gate first: never rely on numeric casting of a
+        # missing `count` output (null coerces to 0, but that is an accident
+        # of GitHub's comparison rules, not the documented no-op contract).
+        if: steps.gate.outputs.noop != 'true' && steps.select.outputs.count != '0'
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ vars.WORKER_APP_CLIENT_ID }}
+          private-key: ${{ secrets.WORKER_APP_PRIVATE_KEY }}
+          repositories: ${{ steps.cfg.outputs.repo_name }}
+          permission-contents: read
+          permission-actions: write
+
+      # App-token dispatch ONLY: GitHub suppresses `workflow_dispatch` events
+      # created with `secrets.GITHUB_TOKEN`, which would silently break the
+      # poller (no W1 run would ever start).
+      - name: Dispatch W1 for selected issues
+        id: dispatch
+        if: steps.gate.outputs.noop != 'true' && steps.select.outputs.count != '0'
+        env:
+          GH_TOKEN: ${{ steps.orchestration-token.outputs.token }}
+          ISSUE_IDS: ${{ steps.select.outputs.issue_ids }}
+          WORKFLOW_FILE: issue-to-pr.yml
+          DEFAULT_BRANCH: ${{ steps.cfg.outputs.default_branch }}
+          DISPATCH_COUNT: ${{ steps.select.outputs.count }}
+          SKIP_COUNT: ${{ steps.select.outputs.skipped }}
+        run: |
+          set -euo pipefail
+          DISPATCHED=$(python3 - "$ISSUE_IDS" "$WORKFLOW_FILE" "$DEFAULT_BRANCH" <<'PY'
+          import json, subprocess, sys
+
+          issue_ids, workflow_file, default_branch = sys.argv[1], sys.argv[2], sys.argv[3]
+          ids = json.loads(issue_ids or "[]")
+          for issue_id in ids:
+              subprocess.run(
+                  [
+                      "gh", "workflow", "run", workflow_file,
+                      "--ref", default_branch,
+                      "-f", f"issue_id={issue_id}",
+                  ],
+                  check=True,
+              )
+          print(", ".join(f"`{i}`" for i in ids) or "(none)")
+          PY
+          )
+          {
+            echo "## Tracker Intake Poll (W1 scheduler)"
+            echo ""
+            echo "Dispatched W1 for ${DISPATCH_COUNT} issue(s): ${DISPATCHED}"
+            echo "Idempotency skips this tick: ${SKIP_COUNT}"
+          } >> "$GITHUB_STEP_SUMMARY"
