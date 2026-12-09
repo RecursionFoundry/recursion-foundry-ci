@@ -61,6 +61,13 @@ question_timeout_seconds = 5400
 # multi-trigger issue intake. Defaults to GitHub Issues when the section is absent.
 # [tracker]
 # backend = "linear"                 # github | linear | jira
+# REC-79: with mirror_pr_lifecycle = false (the default), routine PR-lifecycle
+# transitions are delegated to the native Linear/Jira GitHub integrations —
+# W1 skips the started/review state moves and the "W1 opened PR" handoff
+# comment, and W4's approved mirror is a documented no-op
+# (noop="mirror_disabled"). Needs-human escalations and intake (the
+# ready_for_work removal + ai-pr label) stay active either way.
+# mirror_pr_lifecycle = false
 
 # Linear configuration — required when [tracker].backend = "linear".
 # [linear]
@@ -68,18 +75,26 @@ question_timeout_seconds = 5400
 # worker_author_name = "…"           # Stable worker identity: app/bot name, immutable
 #                                    # email, or user UUID — never a mutable display name.
 # Optional outcome-mirroring state names (empty string = no-op). Needs-human
-# escalations (W2/W3/W5, W6 watchdog) mirror `state_needs_human`, and the W4
-# `ai-approved` outcome mirrors `state_in_review`:
+# escalations (W2/W3/W5, W6 watchdog, and all W1 failure paths) mirror
+# `state_needs_human` on every backend. The lifecycle states `state_in_progress`
+# and `state_in_review` are consumed only when
+# [tracker].mirror_pr_lifecycle = true (W1's claim moves `state_in_progress`;
+# W1's mirror step and the W4 `ai-approved` outcome both mirror
+# `state_in_review`); `state_done` is currently unconsumed — merge → Done
+# transitions belong to the native Linear GitHub integration. Parsed but
+# dormant when mirror_pr_lifecycle = false:
 # state_in_progress = "In Progress"
 # state_in_review = "In Review"
 # state_needs_human = "Needs Human"
 # state_done = "Done"
 # Dispatchable state the W6 orphan sweep restores when re-qualifying a
-# stranded claim (set it when you configure state_in_progress, or the sweep
-# escalates instead of re-queuing started-state issues). The named state's
-# *type* must be inside intake_allowed_state_types (e.g. a Backlog state,
-# never the In Progress state) — the sweep verifies this at runtime and
-# escalates when the reset would not make the issue dispatchable:
+# stranded claim — regardless of mirror_pr_lifecycle (a native integration or
+# a human can move a claimed issue out of an intake state, so the sweep must
+# always be able to re-queue it; set it when you configure state_in_progress,
+# or the sweep escalates instead of re-queuing started-state issues). The
+# named state's *type* must be inside intake_allowed_state_types (e.g. a
+# Backlog state, never the In Progress state) — the sweep verifies this at
+# runtime and escalates when the reset would not make the issue dispatchable:
 # state_ready = "Backlog"
 # Linear state types eligible for autonomous intake ("started" is excluded by
 # default: W1 claims an issue at dispatch, and a started issue must not
@@ -97,16 +112,25 @@ question_timeout_seconds = 5400
 # authenticates comment authorship of `<!-- ai-deferred-workflows -->`
 # (the accountId is immutable, unlike a display name).
 # Optional outcome-mirroring state names (empty string = no-op). Needs-human
-# escalations (W2/W3/W5, W6 watchdog) mirror `state_needs_human`, and the W4
-# `ai-approved` outcome mirrors `state_in_review`:
+# escalations (W2/W3/W5, W6 watchdog, and all W1 failure paths) mirror
+# `state_needs_human` on every backend. The lifecycle states
+# `state_in_progress` and `state_in_review` are consumed only when
+# [tracker].mirror_pr_lifecycle = true (W1's claim moves `state_in_progress`;
+# W1's mirror step and the W4 `ai-approved` outcome both mirror
+# `state_in_review`); `state_done` is currently unconsumed — merge → Done
+# transitions belong to the native Jira GitHub integration (or a Jira
+# Automation rule; see README). These stay parsed but dormant unless
+# mirror_pr_lifecycle is enabled:
 # state_in_progress = "In Progress"
 # state_in_review = "In Review"
 # state_needs_human = "Needs Human"
 # state_done = "Done"
 # Dispatchable state the W6 orphan sweep restores when re-qualifying a
-# stranded claim (set it when you configure state_in_progress, or the sweep
-# escalates instead of re-queuing non-`new`-category issues). The named
-# state's status *category* must be inside intake_allowed_state_categories
+# stranded claim — regardless of mirror_pr_lifecycle (a native integration or
+# a human can move a claimed issue out of an intake state, so the sweep must
+# always be able to re-queue it; set it when you configure state_in_progress,
+# or the sweep escalates instead of re-queuing non-`new`-category issues). The
+# named state's status *category* must be inside intake_allowed_state_categories
 # (e.g. a To Do state, never the In Progress state) — the sweep verifies this
 # at runtime and escalates when the reset would not make the issue
 # dispatchable:

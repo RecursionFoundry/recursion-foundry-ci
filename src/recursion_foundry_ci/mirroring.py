@@ -69,7 +69,9 @@ class MirrorOutcomeResult:
     issue_id: str
     outcome: str
     # Documented no-op reason: "" when mirroring ran, otherwise
-    # "no_linked_issue" (empty --issue) or "backend_not_linear".
+    # "no_linked_issue" (empty --issue), "backend_not_linear", or
+    # "mirror_disabled" (`[tracker].mirror_pr_lifecycle = false`, REC-79:
+    # approved-outcome mirroring delegated to native tracker integrations).
     noop: str = ""
     commented: bool = False
     added_labels: tuple[str, ...] = field(default_factory=tuple)
@@ -217,11 +219,23 @@ def mirror_tracker_outcome(
     Raises `MirrorOutcomeError` for invalid arguments and propagates
     `TrackerAPIError` from the tracker (fail-closed; the caller owns the
     retry/suppress policy).
+
+    With `[tracker].mirror_pr_lifecycle = false` (REC-79), approved-outcome
+    mirroring is a documented no-op (`noop="mirror_disabled"`, no tracker
+    calls): the routine PR-lifecycle transitions are delegated to the native
+    Linear/Jira GitHub integrations. Needs-human escalations always run.
     """
     if not isinstance(issue_id, str) or not issue_id.strip():
         raise MirrorOutcomeError("mirror_tracker_outcome requires a non-empty issue identifier")
     if not isinstance(pr_number, int) or pr_number <= 0:
         raise MirrorOutcomeError(f"PR number must be a positive integer, got {pr_number!r}")
+    if outcome.strip() == "approved" and not config.tracker.mirror_pr_lifecycle:
+        return MirrorOutcomeResult(
+            ok=True,
+            issue_id=issue_id,
+            outcome="approved",
+            noop="mirror_disabled",
+        )
 
     marker, label_name, state_name = resolve_outcome_config(outcome, config)
     body = build_mirror_comment(

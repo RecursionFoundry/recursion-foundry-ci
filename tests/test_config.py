@@ -247,7 +247,7 @@ def test_tracker_and_linear_defaults_when_omitted() -> None:
     assert cfg.linear.intake_allowed_state_types == ("backlog", "unstarted")
     assert cfg.linear.poller_max_dispatch == 5
     raw = cfg.to_dict()
-    assert raw["tracker"] == {"backend": "github"}
+    assert raw["tracker"] == {"backend": "github", "mirror_pr_lifecycle": False}
     assert raw["linear"]["intake_allowed_state_types"] == [
         "backlog",
         "unstarted",
@@ -273,6 +273,7 @@ def test_tracker_and_linear_sections_parse() -> None:
         }
     )
     assert cfg.tracker.backend == "linear"
+    assert cfg.tracker.mirror_pr_lifecycle is False  # default when omitted (REC-79)
     assert cfg.linear.team_key == "REC"
     assert cfg.linear.api_url == "https://linear.example/graphql"
     assert cfg.linear.worker_author_name == "ci-worker"
@@ -303,6 +304,19 @@ def test_tracker_backend_and_unknown_keys_rejected() -> None:
         parse_config({**valid, "tracker": {"backend": "github", "url": "x"}})
     with pytest.raises(ConfigError, match="Unknown key"):
         parse_config({**valid, "linear": {"team_key": "REC", "bogus": 1}})
+
+
+def test_tracker_mirror_pr_lifecycle_bool_parsing() -> None:
+    """REC-79: mirror_pr_lifecycle defaults to false, parses explicit
+    booleans, and rejects non-boolean values."""
+    valid = {"checks": {"required": ["Guardrails"]}}
+    assert parse_config(valid).tracker.mirror_pr_lifecycle is False
+    cfg = parse_config({**valid, "tracker": {"mirror_pr_lifecycle": True}})
+    assert cfg.tracker.mirror_pr_lifecycle is True
+    cfg = parse_config({**valid, "tracker": {"mirror_pr_lifecycle": False}})
+    assert cfg.tracker.mirror_pr_lifecycle is False
+    with pytest.raises(ConfigError, match=r"\[tracker\]\.mirror_pr_lifecycle must be a boolean"):
+        parse_config({**valid, "tracker": {"mirror_pr_lifecycle": "yes"}})
 
 
 def test_linear_team_key_format_validation() -> None:

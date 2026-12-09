@@ -77,7 +77,10 @@ def _jira_config(sample_config: Config) -> Config:
     constraint."""
     return replace(
         sample_config,
-        tracker=TrackerConfig(backend="jira"),
+        # mirror_pr_lifecycle=True: the E2E approved-outcome mirror tests
+        # exercise the real mirror; the mirror_disabled default is covered
+        # in test_mirroring/test_cli (REC-79).
+        tracker=TrackerConfig(backend="jira", mirror_pr_lifecycle=True),
         jira=JiraConfig(
             base_url=BASE_URL,
             project_key=PROJECT_KEY,

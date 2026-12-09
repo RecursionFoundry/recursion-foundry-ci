@@ -909,6 +909,11 @@ def run_cli(
                     # default "github").
                     "label_ready_for_work": config.labels.ready_for_work,
                     "tracker_backend": config.tracker.backend,
+                    # REC-79: `false` delegates routine PR-lifecycle mirroring
+                    # (started/review states, "W1 opened PR" comment) to the
+                    # native Linear/Jira GitHub integrations; needs-human
+                    # escalations and intake stay active either way.
+                    "tracker_mirror_pr_lifecycle": config.tracker.mirror_pr_lifecycle,
                     "linear_team_key": config.linear.team_key,
                     "linear_worker_author_name": config.linear.worker_author_name,
                     "linear_state_in_progress": config.linear.state_in_progress,
@@ -1573,6 +1578,21 @@ def run_cli(
                     issue_id=linked_issue,
                     outcome=args.outcome,
                     noop="backend_not_linear",
+                ).to_dict()
+                _emit_json(payload, stdout=out, github_output=args.github_output)
+                return 0
+            # REC-79: with `[tracker].mirror_pr_lifecycle = false`, approved
+            # mirroring is a documented no-op (`noop="mirror_disabled"`,
+            # matching mirroring.py): routine PR-lifecycle transitions are
+            # delegated to the native Linear/Jira GitHub integrations, so W4
+            # can keep invoking unconditionally without tracker credentials
+            # or network calls. Needs-human escalations always run.
+            if args.outcome == "approved" and not config.tracker.mirror_pr_lifecycle:
+                payload = MirrorOutcomeResult(
+                    ok=True,
+                    issue_id=linked_issue,
+                    outcome="approved",
+                    noop="mirror_disabled",
                 ).to_dict()
                 _emit_json(payload, stdout=out, github_output=args.github_output)
                 return 0
