@@ -191,8 +191,9 @@ def test_readme_hero_matches_banner_framing() -> None:
         None,
     )
     assert picture is not None, "README.md must embed the banner SVGs via a <picture> block"
-    assert 'srcset="docs/assets/banner-dark.svg"' in picture, "dark banner source missing"
-    assert 'src="docs/assets/banner-light.svg"' in picture, "light banner fallback missing"
+    raw = "https://raw.githubusercontent.com/RecursionFoundry/recursion-foundry-ci/main"
+    assert f'srcset="{raw}/docs/assets/banner-dark.svg"' in picture, "dark banner source missing"
+    assert f'src="{raw}/docs/assets/banner-light.svg"' in picture, "light banner fallback missing"
     assert "fail-closed foundry harness" in picture, "banner alt text lost foundry framing"
     assert re.search(r"fail-closed foundry harness for autonomous software factories", readme), (
         "README hero tagline lost the foundry-harness framing"

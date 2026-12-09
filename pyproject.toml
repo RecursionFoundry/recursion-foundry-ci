@@ -8,6 +8,7 @@ version = "0.2.0"
 description = "Fail-closed foundry harness for autonomous software factories — a deterministic state machine with pluggable issue trackers, chat HITL, and inner-loop agent harnesses on GitHub Actions."
 readme = "README.md"
 license = { text = "MIT" }
+authors = [{ name = "RecursionFoundry" }]
 requires-python = ">=3.11"
 dependencies = []
 keywords = [
@@ -41,6 +42,14 @@ dev = [
 
 [project.scripts]
 rf-ci = "recursion_foundry_ci.cli:main"
+
+# REC-95: complete package metadata for the PyPI Trusted Publishing release.
+[project.urls]
+Homepage = "https://github.com/RecursionFoundry/recursion-foundry-ci"
+Repository = "https://github.com/RecursionFoundry/recursion-foundry-ci"
+Issues = "https://github.com/RecursionFoundry/recursion-foundry-ci/issues"
+Releases = "https://github.com/RecursionFoundry/recursion-foundry-ci/releases"
+Documentation = "https://github.com/RecursionFoundry/recursion-foundry-ci/tree/main/docs"
 
 [tool.setuptools.packages.find]
 where = ["src"]

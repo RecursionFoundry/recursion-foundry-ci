@@ -286,19 +286,61 @@ def test_workflows_and_actions_parse_cleanly_and_have_no_id_token_write() -> Non
     yaml_files = _iter_yaml_files()
     assert len(yaml_files) >= len(EXPECTED_WORKFLOWS) + 1
 
+    # REC-95: the sole legitimate `id-token: write` grant is release.yml's
+    # publish-pypi job (PyPI Trusted Publishing exchanges the job's OIDC token
+    # for PyPI credentials). The carve-out below is structural and fail-closed:
+    # PyYAML is required (not skipped), so the carve-out cannot silently pass.
+    release_path = (WORKFLOWS_DIR / "release.yml").resolve()
+
     for path in yaml_files:
         text = path.read_text(encoding="utf-8")
         assert text.strip(), f"Empty YAML file: {path}"
         assert "\t" not in text, f"Tab indentation found in YAML file: {path}"
-        assert "id-token: write" not in text, f"Forbidden id-token: write in {path}"
-        assert re.search(r"id-token\s*:\s*write", text) is None, (
-            f"Forbidden id-token write in {path}"
-        )
 
         parsed = _load_yaml_if_available(path)
-        if parsed is not None:
-            assert isinstance(parsed, dict), f"Top-level YAML must be mapping: {path}"
-            assert "name" in parsed, f"Missing top-level name in {path}"
+        # Fail-closed guard: a YAML file that parses to nothing (or a loader
+        # failure) must fail here, never let the carve-out checks below pass
+        # vacuously.
+        assert parsed is not None, f"YAML file must parse to a mapping: {path}"
+        assert isinstance(parsed, dict), f"Top-level YAML must be mapping: {path}"
+        assert "name" in parsed, f"Missing top-level name in {path}"
+
+        if path.resolve() == release_path:
+            jobs = parsed.get("jobs")
+            assert isinstance(jobs, dict), "release.yml must declare jobs"
+            assert "publish-pypi" in jobs, (
+                "release.yml must carry the publish-pypi Trusted Publishing job"
+            )
+            for job_name, job in jobs.items():
+                perms = (job or {}).get("permissions") or {}
+                if isinstance(perms, dict) and "id-token" in perms:
+                    assert job_name == "publish-pypi", (
+                        f"id-token granted outside publish-pypi in release.yml: {job_name}"
+                    )
+                    assert perms == {"id-token": "write"}, (
+                        f"publish-pypi must request exactly id-token: write, got: {perms}"
+                    )
+            # Environment gate for Trusted Publishing (string or mapping form).
+            env = jobs["publish-pypi"].get("environment")
+            env_name = env if isinstance(env, str) else (env or {}).get("name")
+            assert env_name == "pypi", (
+                f"publish-pypi must run in the `pypi` environment (PyPI-side "
+                f"trusted-publisher policy), got: {env!r}"
+            )
+            # The textual grant must be scoped to that job: exactly one
+            # non-comment occurrence, which the structural check above
+            # attributes to publish-pypi.
+            code_lines = [line for line in text.splitlines() if not line.lstrip().startswith("#")]
+            matches = [
+                match for line in code_lines for match in re.findall(r"id-token\s*:\s*write", line)
+            ]
+            assert len(matches) == 1, (
+                f"release.yml must contain exactly one id-token grant: {matches}"
+            )
+        else:
+            assert re.search(r"id-token\s*:\s*write", text) is None, (
+                f"Forbidden id-token write in {path}"
+            )
 
 
 def test_all_external_uses_are_sha_pinned() -> None:
