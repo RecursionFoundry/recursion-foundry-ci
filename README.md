@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg" />
-    <img alt="recursion-foundry-ci — fail-closed foundry harness for autonomous software factories on your existing stack" src="docs/assets/banner-light.svg" width="880">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/RecursionFoundry/recursion-foundry-ci/main/docs/assets/banner-dark.svg" />
+    <img alt="recursion-foundry-ci — fail-closed foundry harness for autonomous software factories on your existing stack" src="https://raw.githubusercontent.com/RecursionFoundry/recursion-foundry-ci/main/docs/assets/banner-light.svg" width="880">
   </picture>
 </p>
 
@@ -14,13 +14,13 @@
   <a href="https://github.com/RecursionFoundry/recursion-foundry-ci/actions/workflows/ci.yml">
     <img alt="CI" src="https://img.shields.io/github/actions/workflow/status/RecursionFoundry/recursion-foundry-ci/ci.yml?branch=main&style=flat-square&label=CI">
   </a>
-  <a href="LICENSE">
+  <a href="https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/LICENSE">
     <img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-blue?style=flat-square">
   </a>
-  <a href="pyproject.toml">
+  <a href="https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/pyproject.toml">
     <img alt="Python 3.11+" src="https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square">
   </a>
-  <a href="pyproject.toml">
+  <a href="https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/pyproject.toml">
     <img alt="Zero runtime dependencies" src="https://img.shields.io/badge/dependencies-zero-brightgreen?style=flat-square">
   </a>
 </p>
@@ -49,8 +49,8 @@ It deliberately separates two harness layers:
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg" />
-    <img alt="Architecture: an issue tracker (GitHub Issues / Linear) syncs with the fail-closed foundry harness (outer loop, rf-ci + W1–W6), which exchanges Q&A and alerts with human-in-the-loop backends and drives GitHub PRs & GitHub Actions, where the agent harness (inner loop) turns prompts into code edits" src="docs/assets/architecture-light.svg" width="880">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/RecursionFoundry/recursion-foundry-ci/main/docs/assets/architecture-dark.svg" />
+    <img alt="Architecture: an issue tracker (GitHub Issues / Linear) syncs with the fail-closed foundry harness (outer loop, rf-ci + W1–W6), which exchanges Q&A and alerts with human-in-the-loop backends and drives GitHub PRs & GitHub Actions, where the agent harness (inner loop) turns prompts into code edits" src="https://raw.githubusercontent.com/RecursionFoundry/recursion-foundry-ci/main/docs/assets/architecture-light.svg" width="880">
   </picture>
 </p>
 
@@ -72,9 +72,9 @@ Keep your issue tracker, your chat tool, your inner-loop agent harness, and your
 
 | Layer | Supported Today | Planned / Adapter-Ready | Notes |
 | --- | --- | --- | --- |
-| **Issue Trackers** *(Intake & Mirroring)* | **GitHub Issues**, **Linear**, **Jira** | — | Clean `IssueTrackerClient` protocol in [`src/recursion_foundry_ci/tracker.py`](src/recursion_foundry_ci/tracker.py). See [Optional: Linear Issue-Tracker Intake](#optional-linear-issue-tracker-intake) and [Optional: Jira Cloud Issue-Tracker Intake](#optional-jira-cloud-issue-tracker-intake). |
+| **Issue Trackers** *(Intake & Mirroring)* | **GitHub Issues**, **Linear**, **Jira** | — | Clean `IssueTrackerClient` protocol in [`src/recursion_foundry_ci/tracker.py`](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/src/recursion_foundry_ci/tracker.py). See [Optional: Linear Issue-Tracker Intake](#optional-linear-issue-tracker-intake) and [Optional: Jira Cloud Issue-Tracker Intake](#optional-jira-cloud-issue-tracker-intake). |
 | **Human-in-the-Loop** *(Questions & Escalations)* | **Slack** *(interactive)*, **Telegram** *(interactive)*, **GitHub Comments**, **Generic Webhook** *(notify — works with Discord webhooks today)*, **Noop** | Native interactive **Discord** adapter | Configured via `[hitl].backend` in [Configuration](#configuration). |
-| **Agent Harnesses (Inner Loop)** | **OpenCode**, **Claude Code**, **Codex**, **`custom-command`** *(built into `run-agent`; wire `custom-command:` in your workflow step to invoke any CLI harness today, including `pi` and `agy` / Antigravity CLI)* | Native runtime adapters for **`pi`** and **`agy`** *(Antigravity CLI)* | Built into [`.github/actions/run-agent/action.yml`](.github/actions/run-agent/action.yml). Shipped `W1`–`W5` select runtime/model via `AGENT_RUNTIME` / `AGENT_MODEL` / `REVIEWER_MODEL` repo variables (`claude-code` and `codex` expect their CLIs on `PATH`). |
+| **Agent Harnesses (Inner Loop)** | **OpenCode**, **Claude Code**, **Codex**, **`custom-command`** *(built into `run-agent`; wire `custom-command:` in your workflow step to invoke any CLI harness today, including `pi` and `agy` / Antigravity CLI)* | Native runtime adapters for **`pi`** and **`agy`** *(Antigravity CLI)* | Built into [`.github/actions/run-agent/action.yml`](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/.github/actions/run-agent/action.yml). Shipped `W1`–`W5` select runtime/model via `AGENT_RUNTIME` / `AGENT_MODEL` / `REVIEWER_MODEL` repo variables (`claude-code` and `codex` expect their CLIs on `PATH`). |
 | **Models & Gateways** | **OpenAI-compatible gateways** (LiteLLM, direct providers, self-hosted) via `LLM_BASE_URL` / `LLM_API_KEY` on **OpenCode** (and `custom-command`); **CLI-native provider/auth** on **Claude Code** & **Codex** | — | Configured via `LLM_BASE_URL`, `LLM_API_KEY`, `AGENT_MODEL`, and `REVIEWER_MODEL` (or each CLI's own provider/auth config). |
 | **Code Forge & CI Execution** | **GitHub PRs + GitHub Actions** (`ubuntu-latest` or self-hosted Kubernetes ARC) | — | The forge/CI layer is GitHub-native today while the decision engine (`rf-ci`) is decoupled. |
 
@@ -165,16 +165,16 @@ Each node in the diagram maps to a concrete, self-contained GitHub Actions workf
 
 | Stage | Workflow File | Trigger | Identity | Responsibility |
 | --- | --- | --- | --- | --- |
-| **W1** | [`issue-to-pr.yml`](.github/workflows/issue-to-pr.yml) | Issue labeled `Ready for work` | Worker App | Preflight, implement issue, push `agent/issue-N`, open `ai-pr` PR |
-| **W5** | [`ci-review-gate.yml`](.github/workflows/ci-review-gate.yml) | `workflow_run` (CI completed) | Worker App | Auto-fix red CI within budget; clear stale `ai-approved`; request review when green |
-| **W2** | [`pr-auto-review.yml`](.github/workflows/pr-auto-review.yml) | PR labeled `ai-review-requested` | Reviewer App | Wait for required checks, review diff; 1 free in-job retry, then marker-budgeted re-triggers |
-| **W3** | [`address-feedback.yml`](.github/workflows/address-feedback.yml) | Review submitted `CHANGES_REQUESTED` | Worker App | Push fix or reclaim bookkeeping-only no-op rounds |
-| **W4** | [`pr-approved.yml`](.github/workflows/pr-approved.yml) | Review submitted `APPROVED` | Reviewer App + Worker App | Verify approval SHA against live head; stamp `ai-approved` via Worker App token or dismiss |
-| **W6** | [`ai-review-watchdog.yml`](.github/workflows/ai-review-watchdog.yml) | Cron `*/30 * * * *` | `GITHUB_TOKEN` | Flag-only stall detection; escalate dead-ended loops to `needs-human` |
+| **W1** | [`issue-to-pr.yml`](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/.github/workflows/issue-to-pr.yml) | Issue labeled `Ready for work` | Worker App | Preflight, implement issue, push `agent/issue-N`, open `ai-pr` PR |
+| **W5** | [`ci-review-gate.yml`](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/.github/workflows/ci-review-gate.yml) | `workflow_run` (CI completed) | Worker App | Auto-fix red CI within budget; clear stale `ai-approved`; request review when green |
+| **W2** | [`pr-auto-review.yml`](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/.github/workflows/pr-auto-review.yml) | PR labeled `ai-review-requested` | Reviewer App | Wait for required checks, review diff; 1 free in-job retry, then marker-budgeted re-triggers |
+| **W3** | [`address-feedback.yml`](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/.github/workflows/address-feedback.yml) | Review submitted `CHANGES_REQUESTED` | Worker App | Push fix or reclaim bookkeeping-only no-op rounds |
+| **W4** | [`pr-approved.yml`](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/.github/workflows/pr-approved.yml) | Review submitted `APPROVED` | Reviewer App + Worker App | Verify approval SHA against live head; stamp `ai-approved` via Worker App token or dismiss |
+| **W6** | [`ai-review-watchdog.yml`](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/.github/workflows/ai-review-watchdog.yml) | Cron `*/30 * * * *` | `GITHUB_TOKEN` | Flag-only stall detection; escalate dead-ended loops to `needs-human` |
 
 Consumer repositories don't copy these files: each workflow above is also
 published as a `reusable-*.yml` (`workflow_call`) that thin, SHA-pinned caller
-stubs invoke cross-repo — see [`examples/caller-workflows/`](examples/caller-workflows/)
+stubs invoke cross-repo — see [`examples/caller-workflows/`](https://github.com/RecursionFoundry/recursion-foundry-ci/tree/main/examples/caller-workflows/)
 and [Migrating from Vendored Workflows](#migrating-from-vendored-workflows).
 
 ---
@@ -188,7 +188,7 @@ Most software factory demos work in screenshots and fall over in production. The
 1. **A zero-dependency Python 3.11+ state-machine engine (`rf-ci`)** built strictly on the standard library (`tomllib`, `urllib`, `json`, `re`, `argparse`, `dataclasses`, `datetime`) with automatic `Link: rel="next"` pagination, fail-closed error handling, and 100% offline-testable pure decision functions.
 2. **A 6-workflow (`W1`–`W6`) dual-App GitHub Actions architecture** that runs out of the box on GitHub-hosted `ubuntu-latest` VMs — plus a battle-tested self-hosted Kubernetes ARC reference (`deploy/arc/`) hardened with default-deny NetworkPolicies and Pod Security Admission.
 
-Every guard below is implemented in `src/recursion_foundry_ci/`, verified offline by `pytest`, and documented in depth in [`docs/architecture.md`](docs/architecture.md). The five pillars:
+Every guard below is implemented in `src/recursion_foundry_ci/`, verified offline by `pytest`, and documented in depth in [`docs/architecture.md`](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/docs/architecture.md). The five pillars:
 
 - **Structural non-recursion** — Worker App and Reviewer App emit cross-workflow triggers; `GITHUB_TOKEN` performs only non-recursive housekeeping, so the loop cannot self-trigger by design.
 - **Recovery, not blind retries** — two-tier no-verdict stream-drop recovery (W2), bookkeeping-only no-op round reclamation (W3), and budget-bounded CI auto-fix (W5) — each with explicit escalation when the budget is spent.
@@ -219,7 +219,7 @@ Every guard below is implemented in `src/recursion_foundry_ci/`, verified offlin
 
 ## Configuration
 
-Everything behavioral lives in one declarative file, `.agentic-ci.toml` (see [`.agentic-ci.example.toml`](.agentic-ci.example.toml)). The knobs you will actually touch:
+Everything behavioral lives in one declarative file, `.agentic-ci.toml` (see [`.agentic-ci.example.toml`](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/.agentic-ci.example.toml)). The knobs you will actually touch:
 
 ```toml
 [agent]
@@ -249,7 +249,7 @@ protected_paths = [            # regexes: agent may never touch these paths
 ]
 ```
 
-The full schema — including `[labels]`, `[bots]`, `[tracker]`/`[linear]`/`[jira]`, and HITL timeouts — is documented in [`docs/architecture.md`](docs/architecture.md).
+The full schema — including `[labels]`, `[bots]`, `[tracker]`/`[linear]`/`[jira]`, and HITL timeouts — is documented in [`docs/architecture.md`](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/docs/architecture.md).
 
 #### OpenCode runtime notes
 
@@ -266,6 +266,27 @@ When using the OpenCode runtime (`AGENT_RUNTIME = "opencode"`, the default), the
 
 ### 1. Install the Engine
 
+**From PyPI** (published automatically on `v*` tags via OIDC Trusted Publishing — no API token secret involved):
+
+```bash
+pip install recursion-foundry-ci
+# or, without installing into your environment:
+uvx --from recursion-foundry-ci rf-ci --help
+```
+
+**Hash-verified GitHub Release wheel** (defense-in-depth alternative — download
+`recursion_foundry_ci-<version>-py3-none-any.whl` and `SHA256SUMS.txt` from the
+[GitHub Releases](https://github.com/RecursionFoundry/recursion-foundry-ci/releases)
+page, then):
+
+```bash
+sha256sum --check --strict SHA256SUMS.txt
+pip install --no-deps ./recursion_foundry_ci-*.whl
+rf-ci --help
+```
+
+**Editable dev install** (working from a clone of this repository):
+
 ```bash
 pip install -e .
 rf-ci --help
@@ -276,7 +297,7 @@ rf-ci --help
 ### 2. Wire Into Your Repository
 
 Consumer repositories do **not** copy workflow bodies. Add the thin, SHA-pinned
-caller templates from [`examples/caller-workflows/`](examples/caller-workflows/) —
+caller templates from [`examples/caller-workflows/`](https://github.com/RecursionFoundry/recursion-foundry-ci/tree/main/examples/caller-workflows/) —
 triggers, gates, permissions, explicit secrets, and one upstream `uses:` call
 per file — which run the workflows **from this upstream repository** via
 `workflow_call`:
@@ -313,7 +334,7 @@ rf-ci validate-config
 
 ### 4. Provision Two Least-Privilege GitHub Apps
 
-Create and install two dedicated GitHub Apps on your repository (exact permission matrix in [`docs/threat-model.md`](docs/threat-model.md#3-tri-identity-github-app-permission-matrix)):
+Create and install two dedicated GitHub Apps on your repository (exact permission matrix in [`docs/threat-model.md`](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/docs/threat-model.md#3-tri-identity-github-app-permission-matrix)):
 
 - **Worker App (`bots.worker_login`):** `contents: write`, `pull_requests: write`, `issues: write`, `checks: read` (**no `workflows: write`**). The installation may also grant `actions: read`, minted only when explicitly requested (`permission-actions: read`, used by the W5 CI-fix agent to fetch failing run logs).
 - **Reviewer App (`bots.reviewer_login`):** `pull_requests: write`, `issues: read`, `contents: read`, `checks: read` (**no `contents: write`, no `workflows: write`**).
@@ -326,7 +347,7 @@ Create and install two dedicated GitHub Apps on your repository (exact permissio
 | `WORKER_APP_PRIVATE_KEY` | Secret | ✅ | Worker App private key (PEM) |
 | `REVIEWER_APP_CLIENT_ID` | Variable | ✅ | Reviewer GitHub App client ID |
 | `REVIEWER_APP_PRIVATE_KEY` | Secret | ✅ | Reviewer App private key (PEM) |
-| `LLM_API_KEY` | Secret | ✅ (OpenCode) | Spend-capped, model-scoped LLM API key (required for OpenCode / OpenAI-compatible gateways; Claude Code & Codex use their own CLI auth — see [`SECURITY.md`](SECURITY.md)) |
+| `LLM_API_KEY` | Secret | ✅ (OpenCode) | Spend-capped, model-scoped LLM API key (required for OpenCode / OpenAI-compatible gateways; Claude Code & Codex use their own CLI auth — see [`SECURITY.md`](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/SECURITY.md)) |
 | `HITL_BACKEND` | Variable | — | Override HITL backend: `github_comment` / `slack` / `telegram` / `webhook` / `noop` |
 | `SLACK_BOT_TOKEN`, `SLACK_CHANNEL_ID` | Secrets | — | Slack HITL notifications + interactive `hitl-ask` (bot scopes: `chat:write`, `channels:history` / `groups:history`) |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | Secrets | — | Telegram HITL notifications + interactive `hitl-ask` |
@@ -402,14 +423,14 @@ state_needs_human = "Needs Human"
 state_ready = "Backlog"            # state the W6 orphan sweep restores on re-queue
 ```
 
-**Secret:** set `LINEAR_API_KEY` (a Linear API key — these are **workspace**-scoped: `rf-ci` enforces the `[linear].team_key` scope client-side, but the credential itself can read/write any team in the workspace, so store and rotate it accordingly). It is wired **only** to trusted `rf-ci` steps — the agent runtime never receives it, so a prompt-injected agent cannot read or mutate the tracker (see [`docs/threat-model.md`](docs/threat-model.md) §8).
+**Secret:** set `LINEAR_API_KEY` (a Linear API key — these are **workspace**-scoped: `rf-ci` enforces the `[linear].team_key` scope client-side, but the credential itself can read/write any team in the workspace, so store and rotate it accordingly). It is wired **only** to trusted `rf-ci` steps — the agent runtime never receives it, so a prompt-injected agent cannot read or mutate the tracker (see [`docs/threat-model.md`](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/docs/threat-model.md) §8).
 
 **Native Linear GitHub integration (routine lifecycle transitions).** Linear's GitHub app links `Closes REC-42.` PRs to issues and drives the merge → Done transition natively, so `[tracker].mirror_pr_lifecycle` defaults to `false`: W1 claims the issue without moving it (intake still removes the `Ready for work` label and adds the tracker `ai-pr` label), W1's PR handoff comment is skipped (the PR body's `Closes`/`Part of` cross-reference already links the PR — this applies to GitHub Issues too, where native `Closes #N` / `Part of #N` cross-references link the PR without any mirror comment), and W4's approved mirror returns a successful no-op (`noop="mirror_disabled"`). Set `mirror_pr_lifecycle = true` only if you want `rf-ci` to move the started/review states itself (requires `state_in_progress`/`state_in_review` to be configured); leaving it `false` also reduces the Linear API key's write-scope needs — the token never performs routine lifecycle writes. `needs-human` escalations are never gated by this setting.
 
 **Intake trigger — pick one:**
 
-- **Scheduled poller (recommended, zero infra).** [`tracker-intake-poll.yml`](.github/workflows/tracker-intake-poll.yml) runs on a best-effort 15-minute schedule (hosted-runner crons can be delayed or dropped — treat the cadence as "at most every 15 minutes"), lists `Ready for work` issues in dispatchable state types via `rf-ci tracker-list-ready`, skips issues that already have an open/merged PR, and dispatches W1 (capped by the backend-selected `tracker_poller_max_dispatch` — `[linear].poller_max_dispatch` / `[jira].poller_max_dispatch`, default 5 per tick). On the `github` backend — or with the backend's required credentials (`LINEAR_API_KEY` for Linear, `JIRA_EMAIL` + `JIRA_API_TOKEN` for Jira) unset — the tick is a documented no-op that writes a step summary, never a page.
-- **Webhook bridge.** A small external service fans Linear's webhooks into GitHub `repository_dispatch`. The bridge must validate the `Linear-Signature` HMAC, reject replays, and pass **only** the issue identifier — strip titles/descriptions/comments/state from the Linear webhook payload before dispatching (they can arrive and would smuggle attacker-influenced content into the workflow context), exactly as [`docs/threat-model.md`](docs/threat-model.md) §8 requires:
+- **Scheduled poller (recommended, zero infra).** [`tracker-intake-poll.yml`](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/.github/workflows/tracker-intake-poll.yml) runs on a best-effort 15-minute schedule (hosted-runner crons can be delayed or dropped — treat the cadence as "at most every 15 minutes"), lists `Ready for work` issues in dispatchable state types via `rf-ci tracker-list-ready`, skips issues that already have an open/merged PR, and dispatches W1 (capped by the backend-selected `tracker_poller_max_dispatch` — `[linear].poller_max_dispatch` / `[jira].poller_max_dispatch`, default 5 per tick). On the `github` backend — or with the backend's required credentials (`LINEAR_API_KEY` for Linear, `JIRA_EMAIL` + `JIRA_API_TOKEN` for Jira) unset — the tick is a documented no-op that writes a step summary, never a page.
+- **Webhook bridge.** A small external service fans Linear's webhooks into GitHub `repository_dispatch`. The bridge must validate the `Linear-Signature` HMAC, reject replays, and pass **only** the issue identifier — strip titles/descriptions/comments/state from the Linear webhook payload before dispatching (they can arrive and would smuggle attacker-influenced content into the workflow context), exactly as [`docs/threat-model.md`](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/docs/threat-model.md) §8 requires:
 
   ```json
   {
@@ -459,11 +480,11 @@ state_ready = "To Do"              # status the W6 orphan sweep restores on re-q
 > [!IMPORTANT]
 > **Jira labels cannot contain spaces** (and cannot exceed 255 characters). When `backend = "jira"`, set `[labels].ready_for_work` — and every label the loop mutates — to a space-free token like `ready-for-work`. Neither config parsing nor the Jira client rejects spaces (an invalid label surfaces as Jira's HTTP 400 mid-loop), so fix the label names up front. The committed `Ready for work` default stays unchanged for GitHub/Linear.
 
-**Secret:** set `JIRA_EMAIL` + `JIRA_API_TOKEN` (the Atlassian basic-auth pair) — see the [secrets table](#5-set-secrets-and-variables). They are wired **only** to trusted `rf-ci` steps — the agent runtime never receives them, so a prompt-injected agent cannot read or mutate the tracker (see [`docs/threat-model.md`](docs/threat-model.md) §8).
+**Secret:** set `JIRA_EMAIL` + `JIRA_API_TOKEN` (the Atlassian basic-auth pair) — see the [secrets table](#5-set-secrets-and-variables). They are wired **only** to trusted `rf-ci` steps — the agent runtime never receives them, so a prompt-injected agent cannot read or mutate the tracker (see [`docs/threat-model.md`](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/docs/threat-model.md) §8).
 
 **Intake trigger — pick one:**
 
-- **Scheduled poller (recommended, zero infra).** [`tracker-intake-poll.yml`](.github/workflows/tracker-intake-poll.yml) runs on a best-effort 15-minute schedule, lists `ready_for_work`-labeled issues in allowed status categories via `rf-ci tracker-list-ready`, skips issues that already have an open/merged PR, and dispatches W1 (capped by `[jira].poller_max_dispatch`, default 5 per tick). With `JIRA_EMAIL`/`JIRA_API_TOKEN` unset, the tick is a documented no-op that writes a step summary, never a page.
+- **Scheduled poller (recommended, zero infra).** [`tracker-intake-poll.yml`](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/.github/workflows/tracker-intake-poll.yml) runs on a best-effort 15-minute schedule, lists `ready_for_work`-labeled issues in allowed status categories via `rf-ci tracker-list-ready`, skips issues that already have an open/merged PR, and dispatches W1 (capped by `[jira].poller_max_dispatch`, default 5 per tick). With `JIRA_EMAIL`/`JIRA_API_TOKEN` unset, the tick is a documented no-op that writes a step summary, never a page.
 - **Webhook bridge.** A small external service fans Atlassian webhooks into GitHub `repository_dispatch`, dispatching `jira-issue-ready` with **only** the issue identifier:
 
   ```json
@@ -473,7 +494,7 @@ state_ready = "To Do"              # status the W6 orphan sweep restores on re-q
   }
   ```
 
-  W1 re-validates the identifier and re-fetches everything else live from Jira, so a spoofed dispatch can at most waste a run that fails preflight. Bridge hardening requirements are in [`docs/threat-model.md`](docs/threat-model.md) §8.
+  W1 re-validates the identifier and re-fetches everything else live from Jira, so a spoofed dispatch can at most waste a run that fails preflight. Bridge hardening requirements are in [`docs/threat-model.md`](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/docs/threat-model.md) §8.
 - **Jira Cloud Automation rule (zero infra, no bridge service).** Jira Cloud's native Automation can fan an issue into the intake trigger directly — add a rule with the **Send web request** action:
 
   - **URL:** `https://api.github.com/repos/<owner>/<repo>/dispatches`
@@ -500,14 +521,14 @@ W2–W5 escalation and approval outcomes mirror back to the linked Jira issue th
 
 ### Optional: Self-Hosted Kubernetes ARC Runners
 
-If you need self-hosted runners (for an internal LLM gateway, private registry, or high-RAM test jobs), see the hardened reference deployment in [`deploy/arc/README.md`](deploy/arc/README.md) — including `values-runner-scale-set.example.yaml`, default-deny `networkpolicy-runners.yaml`, and `psa-labels.sh`.
+If you need self-hosted runners (for an internal LLM gateway, private registry, or high-RAM test jobs), see the hardened reference deployment in [`deploy/arc/README.md`](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/deploy/arc/README.md) — including `values-runner-scale-set.example.yaml`, default-deny `networkpolicy-runners.yaml`, and `psa-labels.sh`.
 
 ---
 
 ## Migrating from Vendored Workflows
 
 Earlier versions of this guide told adopters to copy the workflow bodies, the
-[`run-agent`](.github/actions/run-agent/) composite action, and `.github/prompts/`
+[`run-agent`](https://github.com/RecursionFoundry/recursion-foundry-ci/tree/main/.github/actions/run-agent/) composite action, and `.github/prompts/`
 into their repositories (~3,500 lines, upgraded by hand). That path still works
 for air-gapped forks, but the supported upgrade path is the **SHA-pinned
 reusable workflow** form: every workflow now also ships as a
@@ -528,7 +549,7 @@ reusable workflow** form: every workflow now also ships as a
 
 ### How to migrate
 
-1. Copy the matching set from [`examples/caller-workflows/`](examples/caller-workflows/)
+1. Copy the matching set from [`examples/caller-workflows/`](https://github.com/RecursionFoundry/recursion-foundry-ci/tree/main/examples/caller-workflows/)
    (`full/` or `standalone-review/`) over your vendored workflows, keeping the
    public filenames (`tracker-intake-poll.yml` dispatches `issue-to-pr.yml` by
    name; W5's `workflow_run` filter must match your CI workflow's `name:`).
@@ -554,7 +575,7 @@ reusable workflow** form: every workflow now also ships as a
 - Pin **release SHAs** (tagged `vX.Y.Z`), never branches — refs must be
   immutable and auditable. Release wheels + SHA-256 checksums are published on
   the [GitHub Releases](https://github.com/RecursionFoundry/recursion-foundry-ci/releases)
-  page (see [`.github/workflows/release.yml`](.github/workflows/release.yml)).
+  page (see [`.github/workflows/release.yml`](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/.github/workflows/release.yml)).
 
 ---
 
@@ -569,7 +590,7 @@ When `[tracker].backend = "jira"` is enabled, the same authentication compares c
 > [!WARNING]
 > Runtime verification of `[linear].worker_author_name` (an API check that the configured value resolves to a stable identity, failing closed when it only matches a mutable `displayName`) is **not implemented**. The offline config validation guarantees only format sanity — getting the identity wrong fails open toward auto-close (the worker's own marker fails authentication, flipping the PR body to `Closes TEAM-N` and closing issues with pending protected-path work). Double-check the configured value against the bot/app name, email, or UUID in your Linear workspace, and prefer a user UUID over an email so PII does not land in `$GITHUB_OUTPUT`.
 
-Full analysis — STRIDE, App permission matrix, runner-isolation trade-offs, and honest residual risk — lives in [`docs/threat-model.md`](docs/threat-model.md), with the non-negotiable invariants and hardening checklist in [`SECURITY.md`](SECURITY.md).
+Full analysis — STRIDE, App permission matrix, runner-isolation trade-offs, and honest residual risk — lives in [`docs/threat-model.md`](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/docs/threat-model.md), with the non-negotiable invariants and hardening checklist in [`SECURITY.md`](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/SECURITY.md).
 
 ---
 
@@ -577,15 +598,15 @@ Full analysis — STRIDE, App permission matrix, runner-isolation trade-offs, an
 
 | Document | Audience & Scope |
 | --- | --- |
-| [`SECURITY.md`](SECURITY.md) | Vulnerability reporting, non-negotiable security invariants, and production hardening checklist. |
-| [`docs/threat-model.md`](docs/threat-model.md) | Full STRIDE analysis, trust-boundary diagram, tri-identity App permission matrix, pwn-request prevention, runner isolation trade-offs, and honest prompt-injection / secret-exposure posture. |
-| [`docs/architecture.md`](docs/architecture.md) | Deep dive on the 10 production edge cases, `.agentic-ci.toml` schema, HTML state markers, and full `rf-ci` CLI reference. |
-| [`docs/sandboxing-and-networking-lessons.md`](docs/sandboxing-and-networking-lessons.md) | Field engineering notes on Kata Containers (`kata-qemu-runtime-rs`) + privileged DinD rollback/re-adoption gates, `kube-router` post-DNAT `ECONNREFUSED` egress debugging, and DNS-reliability lessons for CI runners reaching tailnet LLM gateways. |
-| [`deploy/arc/README.md`](deploy/arc/README.md) | Hardened self-hosted Kubernetes Actions Runner Controller (ARC) reference manifests. |
-| [`examples/caller-workflows/`](examples/caller-workflows/) | SHA-pinned thin caller templates (`full/` and `standalone-review/` sets) for adopting the harness cross-repo without vendoring workflow YAML. |
+| [`SECURITY.md`](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/SECURITY.md) | Vulnerability reporting, non-negotiable security invariants, and production hardening checklist. |
+| [`docs/threat-model.md`](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/docs/threat-model.md) | Full STRIDE analysis, trust-boundary diagram, tri-identity App permission matrix, pwn-request prevention, runner isolation trade-offs, and honest prompt-injection / secret-exposure posture. |
+| [`docs/architecture.md`](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/docs/architecture.md) | Deep dive on the 10 production edge cases, `.agentic-ci.toml` schema, HTML state markers, and full `rf-ci` CLI reference. |
+| [`docs/sandboxing-and-networking-lessons.md`](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/docs/sandboxing-and-networking-lessons.md) | Field engineering notes on Kata Containers (`kata-qemu-runtime-rs`) + privileged DinD rollback/re-adoption gates, `kube-router` post-DNAT `ECONNREFUSED` egress debugging, and DNS-reliability lessons for CI runners reaching tailnet LLM gateways. |
+| [`deploy/arc/README.md`](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/deploy/arc/README.md) | Hardened self-hosted Kubernetes Actions Runner Controller (ARC) reference manifests. |
+| [`examples/caller-workflows/`](https://github.com/RecursionFoundry/recursion-foundry-ci/tree/main/examples/caller-workflows/) | SHA-pinned thin caller templates (`full/` and `standalone-review/` sets) for adopting the harness cross-repo without vendoring workflow YAML. |
 
 ---
 
 ## License
 
-MIT License — see [`LICENSE`](LICENSE).
+MIT License — see [`LICENSE`](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/LICENSE).

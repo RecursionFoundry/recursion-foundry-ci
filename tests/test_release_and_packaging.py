@@ -18,6 +18,7 @@ Covers:
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -338,8 +339,36 @@ def test_bundled_default_renders_with_strict_allowlist_semantics() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 4. release.yml structural invariants
+# 4. release.yml structural invariants (REC-95: 3-job least-privilege split,
+#    PyPI Trusted Publishing via OIDC)
 # ---------------------------------------------------------------------------
+
+RELEASE_TAG_GATE = "${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}"
+UPSTREAM_REPO = "https://github.com/RecursionFoundry/recursion-foundry-ci"
+README = REPO_ROOT / "README.md"
+
+
+def _release_workflow() -> dict:
+    """Parse release.yml with PyYAML, failing closed when it is unavailable."""
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError as exc:  # pragma: no cover - env misconfiguration
+        raise RuntimeError(
+            "PyYAML is required for the release-workflow verification suite "
+            "(install with `pip install -e .[dev]`)"
+        ) from exc
+    doc = yaml.safe_load(RELEASE_WF.read_text(encoding="utf-8"))
+    assert isinstance(doc, dict), "release.yml must parse to a top-level mapping"
+    jobs = doc.get("jobs")
+    assert isinstance(jobs, dict), "release.yml must declare jobs"
+    assert set(jobs) == {"build", "github-release", "publish-pypi"}, (
+        f"release.yml must be exactly the three REC-95 jobs, got: {sorted(jobs)}"
+    )
+    return jobs
+
+
+def _run_blocks(job: dict) -> list[str]:
+    return [str(step.get("run") or "") for step in job.get("steps") or [] if isinstance(step, dict)]
 
 
 def test_release_workflow_exists_and_pins_every_action_by_sha() -> None:
@@ -369,34 +398,158 @@ def test_release_workflow_builds_checksums_and_smoke_tests_the_wheel() -> None:
         "release smoke test must not assume /tmp/opencode exists on clean runners"
     )
     assert "RUNNER_TEMP" in text
+    # No cache on the publishing path (zizmor cache-poisoning audit).
+    assert "enable-cache: false" in text, "release builds must never use the uv cache"
+
+
+def test_release_workflow_splits_into_three_least_privilege_jobs() -> None:
+    jobs = _release_workflow()
+    build, github_release, publish_pypi = (
+        jobs["build"],
+        jobs["github-release"],
+        jobs["publish-pypi"],
+    )
+    # Needs graph: publish jobs are gated on the build; PyPI also waits for the
+    # GitHub Release so the release URL exists before PyPI serves the package.
+    assert not build.get("needs"), "build must be the first job"
+    assert github_release.get("needs") == ["build"]
+    assert publish_pypi.get("needs") == ["build", "github-release"]
+    # Tag-push gating on the publish jobs (a manual workflow_dispatch stays a
+    # build-only dry run).
+    assert github_release.get("if") == RELEASE_TAG_GATE
+    assert publish_pypi.get("if") == RELEASE_TAG_GATE
+    # Permissions isolation.
+    assert build.get("permissions") == {"contents": "read"}, build.get("permissions")
+    assert github_release.get("permissions") == {"contents": "write"}
+    assert publish_pypi.get("permissions") == {"id-token": "write"}, (
+        "publish-pypi must request exactly id-token: write (contents implicitly none)"
+    )
+    # Privileged publish jobs are isolated on ephemeral GitHub-hosted VMs; they
+    # never ride the self-hosted runner pool (only build may use RUNNER_LABEL).
+    assert build.get("runs-on") == "${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}"
+    assert github_release.get("runs-on") == "ubuntu-latest"
+    assert publish_pypi.get("runs-on") == "ubuntu-latest"
+    # PyPI Trusted Publishing environment gate.
+    environment = publish_pypi.get("environment")
+    env_name = environment if isinstance(environment, str) else (environment or {}).get("name")
+    assert env_name == "pypi", f"publish-pypi must run in the `pypi` environment: {environment!r}"
+
+
+def test_release_workflow_checks_tag_against_version_in_build_only() -> None:
+    jobs = _release_workflow()
+    guard_steps = [
+        step
+        for step in jobs["build"].get("steps") or []
+        if isinstance(step, dict) and 'TAG_VERSION="${GH_REF_NAME#v}"' in str(step.get("run") or "")
+    ]
+    assert len(guard_steps) == 1, "tag-vs-version guard must run exactly once, in build"
+    guard = guard_steps[0]
+    assert guard.get("if") == RELEASE_TAG_GATE
+    guard_env = guard.get("env") or {}
+    assert guard_env.get("GH_REF_NAME") == "${{ github.ref_name }}", (
+        "github.ref_name must reach the guard only through the GH_REF_NAME env indirection"
+    )
+    # Template-injection hygiene everywhere: no inline ${{ }} interpolation in
+    # any release.yml run block.
+    for job in jobs.values():
+        for block in _run_blocks(job):
+            assert "${{" not in block, f"inline interpolation in run block: {block[:80]!r}"
+    # And no publish job re-checks out the repository (they consume artifacts).
+    for job_name in ("github-release", "publish-pypi"):
+        steps = jobs[job_name].get("steps") or []
+        uses = [str(s.get("uses") or "") for s in steps if isinstance(s, dict)]
+        assert not any("actions/checkout" in u for u in uses), (
+            f"{job_name} must not carry a checkout; it runs from the artifact"
+        )
 
 
 def test_release_workflow_publishes_only_on_tags_and_never_injects_ref_in_run() -> None:
     text = RELEASE_WF.read_text(encoding="utf-8")
     assert '"v*"' in text and "workflow_dispatch" in text
-    # The release step is conditional on a push of a tag ref (so a manual
+    # The publish jobs are conditional on a push of a tag ref (so a manual
     # workflow_dispatch against a tag ref stays a build-only dry run).
-    release_step = [
+    release_gates = [
         line
         for line in text.splitlines()
         if "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')" in line
     ]
-    assert release_step, "release creation must be gated on push to refs/tags/v"
+    assert release_gates, "publish steps must be gated on push to refs/tags/v"
     # Template-injection hygiene: github.ref_name reaches `gh release create`
     # only through the GH_REF_NAME env indirection, never inline interpolation.
     assert 'gh release create "$GH_REF_NAME"' in text
     assert "gh release create ${{" not in text
-    # Tag-vs-package version guard: prevents publishing a mismatched wheel.
-    assert 'TAG_VERSION="${GH_REF_NAME#v}"' in text
-    assert 'if [ "$TAG_VERSION" != "$PKG_VERSION" ]' in text
+    # github-release has no checkout/.git, so repo context flows via GH_REPO.
+    assert '--repo "$GH_REPO"' in text, "gh release create must pin the repo via GH_REPO"
+    assert "GH_REPO: ${{ github.repository }}" in text
+
+
+def test_release_workflow_uploads_and_downloads_rf_ci_dist_artifact() -> None:
+    jobs = _release_workflow()
+    uploads = [
+        step
+        for step in jobs["build"].get("steps") or []
+        if isinstance(step, dict) and "actions/upload-artifact@" in str(step.get("uses") or "")
+    ]
+    assert len(uploads) == 1, "build must upload the rf-ci-dist artifact exactly once"
+    upload = uploads[0]
+    assert "if" not in upload, "the dist upload must be unconditional (dry runs included)"
+    upload_with = upload.get("with") or {}
+    assert upload_with.get("name") == "rf-ci-dist"
+    assert upload_with.get("if-no-files-found") == "error"
+    assert upload_with.get("retention-days") == 7
+    for job_name in ("github-release", "publish-pypi"):
+        downloads = [
+            step
+            for step in jobs[job_name].get("steps") or []
+            if isinstance(step, dict)
+            and "actions/download-artifact@" in str(step.get("uses") or "")
+        ]
+        assert len(downloads) == 1, f"{job_name} must download rf-ci-dist exactly once"
+        download_with = downloads[0].get("with") or {}
+        assert download_with.get("name") == "rf-ci-dist", (
+            f"{job_name} must restore the artifact by explicit name so dist/ and "
+            "SHA256SUMS.txt land side-by-side in the workspace root"
+        )
+
+
+def test_release_workflow_reverifies_checksums_in_every_job() -> None:
+    jobs = _release_workflow()
+    for job_name, job in jobs.items():
+        blocks = _run_blocks(job)
+        assert blocks, f"{job_name} must have run steps"
+        assert any("sha256sum --check --strict" in block for block in blocks), (
+            f"{job_name} must re-verify SHA256SUMS.txt covers every artifact"
+        )
+
+
+def test_release_workflow_publishes_to_pypi_via_trusted_publishing() -> None:
+    jobs = _release_workflow()
+    publish_steps = [
+        step
+        for step in jobs["publish-pypi"].get("steps") or []
+        if isinstance(step, dict) and "pypa/gh-action-pypi-publish@" in str(step.get("uses") or "")
+    ]
+    assert len(publish_steps) == 1, "publish-pypi must invoke the PyPI publish action once"
+    publish_with = publish_steps[0].get("with") or {}
+    assert publish_with.get("packages-dir") == "dist/"
+    assert publish_with.get("attestations") is True, "PyPI publishes must carry attestations"
+    # No API token anywhere: Trusted Publishing only.
+    text = RELEASE_WF.read_text(encoding="utf-8")
+    assert "PYPI_API_TOKEN" not in text and "pypi_token" not in text.lower(), (
+        "PyPI publishing must use OIDC Trusted Publishing, never an API token secret"
+    )
 
 
 def test_release_workflow_permissions_are_least_privilege() -> None:
     text = RELEASE_WF.read_text(encoding="utf-8")
+    code_lines = [line for line in text.splitlines() if not line.lstrip().startswith("#")]
     assert "contents: read" in text, "top-level permissions default to read"
-    # contents: write appears only in the release job (release creation).
-    write_lines = [line for line in text.splitlines() if "contents: write" in line]
+    # contents: write appears only in the github-release job (release creation).
+    write_lines = [line for line in code_lines if "contents: write" in line]
     assert len(write_lines) == 1, write_lines
+    # id-token: write appears only in the publish-pypi job (Trusted Publishing).
+    token_lines = [line for line in code_lines if "id-token: write" in line]
+    assert len(token_lines) == 1, token_lines
 
 
 def test_release_smoke_test_runs_for_real_when_uv_is_available() -> None:
@@ -439,3 +592,118 @@ def test_release_smoke_test_runs_for_real_when_uv_is_available() -> None:
             text=True,
         )
         assert "Review pull request #5" in out.read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# 5. Package metadata for the PyPI release (REC-95)
+# ---------------------------------------------------------------------------
+
+
+def test_pyproject_declares_project_urls_pointing_at_upstream() -> None:
+    import tomllib
+
+    data = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
+    urls = data["project"]["urls"]
+    for key in ("Homepage", "Repository", "Issues", "Releases", "Documentation"):
+        assert key in urls, f"[project.urls] must declare {key!r}"
+        assert str(urls[key]).startswith(UPSTREAM_REPO), (
+            f"[project.urls].{key} must point at {UPSTREAM_REPO}, got: {urls[key]}"
+        )
+    assert urls["Issues"] == f"{UPSTREAM_REPO}/issues"
+    assert urls["Releases"] == f"{UPSTREAM_REPO}/releases"
+
+
+def test_pyproject_declares_authors() -> None:
+    import tomllib
+
+    data = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
+    assert data["project"]["authors"], "[project.authors must be populated for PyPI metadata]"
+
+
+def test_package_version_matches_pyproject() -> None:
+    """The wheel version PyPI serves must equal pyproject.toml (and thus the
+    v* release tag the release pipeline verifies)."""
+    import tomllib
+
+    import recursion_foundry_ci
+
+    data = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
+    assert recursion_foundry_ci.__version__ == data["project"]["version"], (
+        "recursion_foundry_ci.__version__ drifted from [project].version in pyproject.toml"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 6. README links are absolute and resolve in the repository (REC-95)
+# ---------------------------------------------------------------------------
+
+_MARKDOWN_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+_HTML_ATTR_RE = re.compile(r"\b(?:href|src|srcset)\s*=\s*[\"']([^\"']+)[\"']")
+_CODE_FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
+_GITHUB_FILE_URL_RE = re.compile(
+    r"^https://github\.com/RecursionFoundry/recursion-foundry-ci/(blob|tree)/main/([^#?]+)"
+    r"(?:[#?].*)?$"
+)
+_GITHUB_RAW_URL_RE = re.compile(
+    r"^https://raw\.githubusercontent\.com/RecursionFoundry/recursion-foundry-ci/main/([^#?]+)"
+    r"(?:[#?].*)?$"
+)
+
+
+def _readme_link_targets() -> list[str]:
+    """Every markdown link and HTML href/src/srcset target outside fenced code
+    blocks and without #anchor-only / mailto: URLs."""
+    text = README.read_text(encoding="utf-8")
+    text = _CODE_FENCE_RE.sub("", text)
+    targets: list[str] = []
+    targets.extend(match.group(1) for match in _MARKDOWN_LINK_RE.finditer(text))
+    for match in _HTML_ATTR_RE.finditer(text):
+        # srcset may carry multiple candidates with pixel-density descriptors
+        # ("a.svg 2x, b.svg 1x"); each candidate is a separate target.
+        for candidate in match.group(1).split(","):
+            candidate = candidate.strip().split()[0] if candidate.strip() else ""
+            if candidate:
+                targets.append(candidate)
+    return targets
+
+
+def test_readme_has_no_relative_links_or_assets() -> None:
+    targets = _readme_link_targets()
+    assert targets, "README.md must contain links to scan"
+    relative = [
+        target
+        for target in targets
+        if not target.startswith(("https://", "http://", "#", "mailto:"))
+    ]
+    assert relative == [], (
+        "README.md ships to PyPI where relative links break — every link/asset "
+        f"must be an absolute URL (found relative targets: {relative})"
+    )
+
+
+def test_readme_absolute_links_resolve_inside_the_repo() -> None:
+    """Every github.com blob/tree and raw.githubusercontent target (fragment
+    stripped) must exist in the working tree: files for blob/raw, directories
+    for tree."""
+    assert README.is_file()
+    checked = 0
+    for target in _readme_link_targets():
+        blob_tree = _GITHUB_FILE_URL_RE.match(target)
+        raw = _GITHUB_RAW_URL_RE.match(target)
+        if not blob_tree and not raw:
+            continue
+        checked += 1
+        if blob_tree:
+            kind, rel_path = blob_tree.group(1), blob_tree.group(2)
+            path = REPO_ROOT / rel_path
+            if kind == "blob":
+                assert path.is_file(), f"README blob link target missing in repo: {rel_path}"
+            else:
+                assert path.is_dir(), f"README tree link target missing in repo: {rel_path}"
+        else:
+            assert raw is not None
+            path = REPO_ROOT / raw.group(1)
+            assert path.is_file(), f"README raw-asset target missing in repo: {raw.group(1)}"
+    assert checked >= 4, (
+        f"expected the README's repo-file/raw URLs to be exercised (checked {checked})"
+    )

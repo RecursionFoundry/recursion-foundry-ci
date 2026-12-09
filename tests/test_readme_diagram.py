@@ -58,10 +58,11 @@ def test_readme_embeds_dual_theme_architecture_svg(readme_text: str) -> None:
         "README.md must embed the architecture diagram via one <picture> block"
     )
     block = matches[0]
-    assert 'srcset="docs/assets/architecture-dark.svg"' in block, (
+    raw = "https://raw.githubusercontent.com/RecursionFoundry/recursion-foundry-ci/main"
+    assert f'srcset="{raw}/docs/assets/architecture-dark.svg"' in block, (
         "dark-mode architecture SVG source is missing from the <picture> block"
     )
-    assert 'src="docs/assets/architecture-light.svg"' in block, (
+    assert f'src="{raw}/docs/assets/architecture-light.svg"' in block, (
         "light-mode architecture SVG fallback is missing from the <picture> block"
     )
     assert "alt=" in block, "the architecture <img> must carry alt text"

@@ -1,10 +1,14 @@
-# REC-89: Publish the zero-dependency `rf-ci` wheel + SHA256SUMS to GitHub Releases.
+# REC-89/REC-95: Publish the zero-dependency `rf-ci` wheel + SHA256SUMS to
+# GitHub Releases, and publish to PyPI via Trusted Publishing (OIDC).
 #
-# Tag-triggered (`v*`) build-and-release; `workflow_dispatch` runs a build-only
-# dry run (artifacts are uploaded for inspection, no release is created).
-# PyPI publishing via Trusted Publishing is deliberately deferred (tracked
-# follow-up): GitHub Release wheel + hash verification first, per grooming
-# decision 2026-12-06.
+# Tag-triggered (`v*`) three-job pipeline; `workflow_dispatch` runs a build-only
+# dry run (artifacts are uploaded for inspection, nothing is published).
+#
+# Least-privilege split:
+#   * build          — read-only, self-hosted runner eligible (vars.RUNNER_LABEL)
+#   * github-release — contents: write, isolated on an ephemeral hosted VM
+#   * publish-pypi   — id-token: write only (OIDC Trusted Publishing), isolated
+#                      on an ephemeral hosted VM behind the `pypi` environment
 name: Release rf-ci
 
 on:
@@ -21,13 +25,15 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build-and-release:
-    name: Build wheel & publish release
+  build:
+    name: Build wheel, checksums & smoke test
+    # Read-only build work may ride the configured runner label (self-hosted);
+    # the privileged publish jobs below are pinned to ephemeral hosted VMs.
     runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 15
     permissions:
-      # Release creation only; the workflow never mutates repository content.
-      contents: write
+      # Read-only: the build job never touches repository content.
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -45,6 +51,24 @@ jobs:
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.11"
+
+      # Release gate: a `v*` tag must match pyproject.toml's version, checked
+      # here (the only job with a checkout) so a mismatch fails fast and the
+      # downstream publish jobs never run. `github.ref_name` reaches the shell
+      # only through the GH_REF_NAME env indirection — never inline
+      # interpolation (template-injection hygiene).
+      - name: Verify tag matches package version
+        if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+        env:
+          GH_REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          TAG_VERSION="${GH_REF_NAME#v}"
+          PKG_VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          if [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
+            echo "::error::Release tag ${GH_REF_NAME} does not match pyproject.toml version ${PKG_VERSION}" >&2
+            exit 1
+          fi
 
       - name: Build wheel and sdist
         run: |
@@ -95,30 +119,100 @@ jobs:
           cd dist
           sha256sum --check --strict ../SHA256SUMS.txt
 
-      - name: Create GitHub Release
-        if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REF_NAME: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          TAG_VERSION="${GH_REF_NAME#v}"
-          PKG_VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
-          if [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
-            echo "::error::Release tag ${GH_REF_NAME} does not match pyproject.toml version ${PKG_VERSION}" >&2
-            exit 1
-          fi
-          gh release create "$GH_REF_NAME" \
-            --verify-tag \
-            --title "rf-ci $GH_REF_NAME" \
-            --generate-notes \
-            dist/*.whl dist/*.tar.gz SHA256SUMS.txt
-
-      - name: Upload build artifacts (workflow_dispatch dry run)
-        if: ${{ !(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) }}
+      # Unconditional upload: workflow_dispatch dry runs get the artifacts for
+      # inspection too; a tag push that reaches this step has already passed
+      # the build gates above.
+      - name: Upload dist artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: rf-ci-dist
           path: |
             dist/
             SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  github-release:
+    name: Publish GitHub Release
+    needs: [build]
+    # Privileged publish jobs are isolated on ephemeral GitHub-hosted VMs;
+    # they never ride the self-hosted runner pool.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    permissions:
+      # Release creation only; the workflow never mutates repository content.
+      contents: write
+    steps:
+      # Explicit `name:` (not a path pattern) so `dist/` and SHA256SUMS.txt
+      # restore side-by-side in the workspace root, matching the layout the
+      # checksums were generated against.
+      - name: Download dist artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: rf-ci-dist
+
+      # Re-verify the artifact the release is about to publish, post-download,
+      # so corruption between build and release is impossible to miss.
+      - name: Re-verify SHA256SUMS covers every artifact
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum --check --strict ../SHA256SUMS.txt
+
+      # No actions/checkout here: `GH_REPO` / `GH_REF_NAME` env indirection
+      # supplies repo/tag context without .git (template-injection hygiene).
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          GH_REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release create "$GH_REF_NAME" \
+            --repo "$GH_REPO" \
+            --verify-tag \
+            --title "rf-ci $GH_REF_NAME" \
+            --generate-notes \
+            dist/*.whl dist/*.tar.gz SHA256SUMS.txt
+
+  publish-pypi:
+    name: Publish to PyPI (Trusted Publishing)
+    needs: [build, github-release]
+    # Privileged publish jobs are isolated on ephemeral GitHub-hosted VMs;
+    # they never ride the self-hosted runner pool.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    # PyPI Trusted Publishing: the pypi environment gates the run, and the
+    # publish action exchanges this job's OIDC token for PyPI credentials —
+    # no API token secret is configured or used.
+    environment:
+      name: pypi
+      url: https://pypi.org/p/recursion-foundry-ci
+    # Only the OIDC token mint permission; everything else (contents included)
+    # is implicitly none.
+    permissions:
+      id-token: write
+    steps:
+      # Explicit `name:` (not a path pattern) so `dist/` and SHA256SUMS.txt
+      # restore side-by-side in the workspace root, matching the layout the
+      # checksums were generated against.
+      - name: Download dist artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: rf-ci-dist
+
+      # Re-verify the artifact PyPI is about to serve, post-download, so
+      # corruption between build and publish is impossible to miss.
+      - name: Re-verify SHA256SUMS covers every artifact
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum --check --strict ../SHA256SUMS.txt
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@76f52bc884231f62b9a034ebfe128415bbaabdfc # v1.12.4
+        with:
+          packages-dir: dist/
+          attestations: true
