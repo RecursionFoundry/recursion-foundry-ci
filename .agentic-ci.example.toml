@@ -61,6 +61,13 @@ question_timeout_seconds = 5400
 # multi-trigger issue intake. Defaults to GitHub Issues when the section is absent.
 # [tracker]
 # backend = "linear"                 # github | linear | jira
+# REC-79: with mirror_pr_lifecycle = false (the default), routine PR-lifecycle
+# transitions are delegated to the native Linear/Jira GitHub integrations —
+# W1 skips the started/review state moves and the "W1 opened PR" handoff
+# comment, and W4's approved mirror is a documented no-op
+# (noop="mirror_disabled"). Needs-human escalations and intake (the
+# ready_for_work removal + ai-pr label) stay active either way.
+# mirror_pr_lifecycle = false
 
 # Linear configuration — required when [tracker].backend = "linear".
 # [linear]
@@ -68,8 +75,13 @@ question_timeout_seconds = 5400
 # worker_author_name = "…"           # Stable worker identity: app/bot name, immutable
 #                                    # email, or user UUID — never a mutable display name.
 # Optional outcome-mirroring state names (empty string = no-op). Needs-human
-# escalations (W2/W3/W5, W6 watchdog) mirror `state_needs_human`, and the W4
-# `ai-approved` outcome mirrors `state_in_review`:
+# escalations (W2/W3/W5, W6 watchdog, and all W1 failure paths) mirror
+# `state_needs_human` on every backend; the lifecycle states are consumed only
+# when [tracker].mirror_pr_lifecycle = true (W1 claims move
+# `state_in_progress`, the W4 `ai-approved` outcome mirrors `state_in_review`,
+# and the W6 orphan sweep restores `state_ready`). `state_done` is currently
+# unconsumed — merge → Done transitions belong to the native Linear GitHub
+# integration. Parsed but dormant when mirror_pr_lifecycle = false:
 # state_in_progress = "In Progress"
 # state_in_review = "In Review"
 # state_needs_human = "Needs Human"
@@ -97,8 +109,14 @@ question_timeout_seconds = 5400
 # authenticates comment authorship of `<!-- ai-deferred-workflows -->`
 # (the accountId is immutable, unlike a display name).
 # Optional outcome-mirroring state names (empty string = no-op). Needs-human
-# escalations (W2/W3/W5, W6 watchdog) mirror `state_needs_human`, and the W4
-# `ai-approved` outcome mirrors `state_in_review`:
+# escalations (W2/W3/W5, W6 watchdog, and all W1 failure paths) mirror
+# `state_needs_human` on every backend; the lifecycle states are consumed only
+# when [tracker].mirror_pr_lifecycle = true (W1 claims move
+# `state_in_progress`, the W4 `ai-approved` outcome mirrors `state_in_review`,
+# and the W6 orphan sweep restores `state_ready`). `state_done` is currently
+# unconsumed — merge → Done transitions belong to the native Jira GitHub
+# integration (or a Jira Automation rule; see README). These stay parsed but
+# dormant unless mirror_pr_lifecycle is enabled:
 # state_in_progress = "In Progress"
 # state_in_review = "In Review"
 # state_needs_human = "Needs Human"

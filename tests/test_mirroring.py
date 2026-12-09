@@ -21,9 +21,11 @@ from tests.conftest import FakeIssueTrackerClient, make_tracker_issue
 
 
 def _linear_config(sample_config):
+    # mirror_pr_lifecycle=True: the approved-outcome mirroring tests exercise
+    # the real mirror; the mirror_disabled default is tested separately (REC-79).
     return replace(
         sample_config,
-        tracker=TrackerConfig(backend="linear"),
+        tracker=TrackerConfig(backend="linear", mirror_pr_lifecycle=True),
         linear=LinearConfig(
             team_key="REC",
             worker_author_name="rf-ci-worker",
@@ -38,7 +40,7 @@ def _jira_config(sample_config):
     Linear section, so any test passing asserts the dispatch (not aliasing)."""
     return replace(
         sample_config,
-        tracker=TrackerConfig(backend="jira"),
+        tracker=TrackerConfig(backend="jira", mirror_pr_lifecycle=True),
         linear=LinearConfig(
             team_key="REC",
             state_needs_human="Linear Parked",
@@ -326,4 +328,58 @@ def test_mirror_tracker_outcome_jira_propagates_tracker_errors_fail_closed(sampl
         mirror_tracker_outcome(
             tracker, cfg, issue_id="PROJ-42", outcome="needs-human", pr_number=18
         )
+    assert tracker.posted_comments == []
+
+
+# ---------------------------------------------------------------------------
+# REC-79: `[tracker].mirror_pr_lifecycle = false` gates the approved mirror
+# ---------------------------------------------------------------------------
+
+
+def test_mirror_tracker_outcome_approved_is_noop_when_mirror_disabled(sample_config) -> None:
+    """With the default `mirror_pr_lifecycle = false`, approved mirroring is a
+    successful no-op (`noop="mirror_disabled"`) with ZERO tracker calls:
+    routine lifecycle transitions belong to the native Linear/Jira GitHub
+    integrations. Needs-human escalations still run."""
+    cfg = _linear_config(sample_config)
+    cfg = replace(cfg, tracker=TrackerConfig(backend="linear"))  # default: disabled
+    assert cfg.tracker.mirror_pr_lifecycle is False
+    tracker = _tracker_with_issue()
+
+    result = mirror_tracker_outcome(
+        tracker, cfg, issue_id="REC-42", outcome="approved", pr_number=18
+    )
+    assert result.ok is True
+    assert result.noop == "mirror_disabled"
+    assert result.added_labels == ()
+    assert result.state_set == ""
+    assert result.commented is False
+    assert tracker.added_labels == []
+    assert tracker.state_transitions == []
+    assert tracker.posted_comments == []
+
+    # Needs-human escalations remain active on the same config.
+    result = mirror_tracker_outcome(
+        tracker, cfg, issue_id="REC-42", outcome="needs-human", pr_number=18
+    )
+    assert result.ok is True
+    assert result.noop == ""
+    assert result.added_labels == ("needs-human",)
+    assert result.state_set == "Needs Human"
+    assert tracker.added_labels == [("REC-42", ["needs-human"])]
+
+
+def test_mirror_tracker_outcome_approved_jira_mirror_disabled_noop(sample_config) -> None:
+    cfg = _jira_config(sample_config)
+    cfg = replace(cfg, tracker=TrackerConfig(backend="jira"))  # default: disabled
+    assert cfg.tracker.mirror_pr_lifecycle is False
+    tracker = _tracker_with_issue()
+
+    result = mirror_tracker_outcome(
+        tracker, cfg, issue_id="REC-42", outcome="approved", pr_number=18
+    )
+    assert result.ok is True
+    assert result.noop == "mirror_disabled"
+    assert tracker.added_labels == []
+    assert tracker.state_transitions == []
     assert tracker.posted_comments == []

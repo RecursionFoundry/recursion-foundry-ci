@@ -330,6 +330,7 @@ jobs:
           ISSUE_ID: ${{ steps.issue.outputs.issue_id }}
           READY_LABEL: ${{ steps.cfg.outputs.label_ready_for_work }}
           STATE_IN_PROGRESS: ${{ steps.cfg.outputs.tracker_state_in_progress }}
+          MIRROR_PR_LIFECYCLE: ${{ steps.cfg.outputs.tracker_mirror_pr_lifecycle }}
         run: |
           set -euo pipefail
           rf_ci() {
@@ -337,16 +338,21 @@ jobs:
           }
           # Best effort, with the same failure semantics as the mirror step:
           # GitHub 404s on a missing label, and Linear/Jira fail closed only
-          # when the configured label name does not resolve. The workflow
-          # state transition (empty config = documented no-op) is the belt-
-          # and-braces signal: the poller's intake filter excludes started
-          # states.
+          # when the configured label name does not resolve. With
+          # `mirror_pr_lifecycle = true` the workflow state transition
+          # (empty config = documented no-op) is the belt-and-braces signal:
+          # the poller's intake filter excludes started states.
           if ! rf_ci tracker-label --repo "$GH_REPO" --issue "$ISSUE_ID" --remove "$READY_LABEL" >/dev/null; then
-            echo "::warning::Could not remove '${READY_LABEL}' from tracker issue ${ISSUE_ID} — duplicate-work protection is degraded: the started-state intake filter only engages when a started state is configured for the tracker backend, and the idempotency guard only covers post-PR re-dispatch" >&2
+            echo "::warning::Could not remove '${READY_LABEL}' from tracker issue ${ISSUE_ID} — duplicate-work protection is degraded: the started-state intake filter only engages when mirror_pr_lifecycle=true and a started state is configured for the tracker backend, and the idempotency guard only covers post-PR re-dispatch" >&2
           fi
           # Backend-agnostic state mirror (REC-58): empty `[tracker]` state
           # config = documented no-op inside the CLI (GitHub backend too).
-          rf_ci tracker-set-state --issue "$ISSUE_ID" --state "$STATE_IN_PROGRESS" >/dev/null
+          # REC-79: skipped entirely when mirror_pr_lifecycle=false — the
+          # native Linear/Jira GitHub integrations own routine lifecycle
+          # transitions by default.
+          if [ "$MIRROR_PR_LIFECYCLE" = "true" ]; then
+            rf_ci tracker-set-state --issue "$ISSUE_ID" --state "$STATE_IN_PROGRESS" >/dev/null
+          fi
 
       - name: Run worker agent
         id: worker
@@ -535,6 +541,7 @@ jobs:
           TARGET_BRANCH: ${{ steps.idempotency.outputs.branch }}
           DEFAULT_BRANCH: ${{ steps.cfg.outputs.default_branch }}
           NEEDS_HUMAN_LABEL: ${{ steps.cfg.outputs.label_needs_human }}
+          STATE_NEEDS_HUMAN: ${{ steps.cfg.outputs.tracker_state_needs_human }}
           RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
           SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
@@ -559,8 +566,9 @@ jobs:
             VIOLATIONS="$(python3 -c 'import json,sys; print("\n".join(json.load(sys.stdin)["violations"]))' <<< "$SCAN_OUT")"
             escalate_tracker() {
               # Backend-agnostic escalation (REC-58): the configured tracker
-              # client owns the escalation comment + label on every backend
-              # (GitHub posts via the step's GITHUB_TOKEN — non-recursive).
+              # client owns the escalation comment + label + state on every
+              # backend (GitHub posts via the step's GITHUB_TOKEN —
+              # non-recursive).
               rf-ci --config "$RF_CI_CONFIG" tracker-comment \
                 --issue "$ISSUE_ID" --body-file - <<EOF
           Protected-path changes were detected on \`${TARGET_BRANCH}\`:
@@ -571,6 +579,10 @@ jobs:
           EOF
               rf-ci --config "$RF_CI_CONFIG" tracker-label \
                 --issue "$ISSUE_ID" --add "$NEEDS_HUMAN_LABEL" >/dev/null
+              # Best effort (REC-79 needs-human parity): a misconfigured
+              # needs-human state name must never abort before hitl-notify.
+              rf-ci --config "$RF_CI_CONFIG" tracker-set-state \
+                --issue "$ISSUE_ID" --state "$STATE_NEEDS_HUMAN" >/dev/null || true
             }
             escalate_tracker
             rf-ci --config "$RF_CI_CONFIG" hitl-notify \
@@ -599,6 +611,7 @@ jobs:
           TARGET_BRANCH: ${{ steps.idempotency.outputs.branch }}
           DEFAULT_BRANCH: ${{ steps.cfg.outputs.default_branch }}
           NEEDS_HUMAN_LABEL: ${{ steps.cfg.outputs.label_needs_human }}
+          STATE_NEEDS_HUMAN: ${{ steps.cfg.outputs.tracker_state_needs_human }}
           WORKER_OUTCOME: ${{ steps.worker.outcome }}
           RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
@@ -622,6 +635,13 @@ jobs:
               --body "W1 could not find branch \`${TARGET_BRANCH}\` after worker execution. Marked \`needs-human\`." >/dev/null
             GH_TOKEN="$WORKFLOW_GH_TOKEN" rf-ci --config "$RF_CI_CONFIG" tracker-label \
               --issue "$ISSUE_ID" --add "$NEEDS_HUMAN_LABEL" >/dev/null
+            # Same non-recursive prefix as comment/label above: a GitHub
+            # backend must escalate as github-actions[bot], not as the worker
+            # App identity this step's GH_TOKEN holds (Linear/Jira ignore it).
+            # Best effort (REC-79 needs-human parity): a misconfigured
+            # needs-human state name must never abort before hitl-notify.
+            GH_TOKEN="$WORKFLOW_GH_TOKEN" rf-ci --config "$RF_CI_CONFIG" tracker-set-state \
+              --issue "$ISSUE_ID" --state "$STATE_NEEDS_HUMAN" >/dev/null || true
             rf-ci --config "$RF_CI_CONFIG" hitl-notify \
               "W1 failed on issue ${ISSUE_ID}: expected branch ${TARGET_BRANCH} was not pushed." \
               --repo "$GH_REPO" --issue "$ISSUE_ID" || true
@@ -692,6 +712,7 @@ jobs:
           READY_LABEL: ${{ steps.cfg.outputs.label_ready_for_work }}
           AI_PR_LABEL: ${{ steps.cfg.outputs.label_ai_pr }}
           STATE_IN_REVIEW: ${{ steps.cfg.outputs.tracker_state_in_review }}
+          MIRROR_PR_LIFECYCLE: ${{ steps.cfg.outputs.tracker_mirror_pr_lifecycle }}
         run: |
           set -euo pipefail
 
@@ -713,19 +734,27 @@ jobs:
           # Backend-agnostic outcome mirroring (REC-58): every backend (GitHub
           # included) flows through the tracker CLI path — parity with the
           # Linear/Jira intake.
+          # REC-79: the ai-pr label stays unconditional — `tracker-list-ready`
+          # and the W6 orphan sweep key on it (the coupling is not a
+          # lifecycle-mirror concern); the review-state transition and the
+          # "W1 opened PR" handoff comment are gated on mirror_pr_lifecycle.
           # Optional workflow-state transition; empty config = documented no-op.
-          rf_ci tracker-set-state --issue "$ISSUE_ID" --state "$STATE_IN_REVIEW" >/dev/null
+          if [ "$MIRROR_PR_LIFECYCLE" = "true" ]; then
+            rf_ci tracker-set-state --issue "$ISSUE_ID" --state "$STATE_IN_REVIEW" >/dev/null
+          fi
           # Optional ai-pr mirror label (best effort: the label may not exist
           # in the tracker workspace yet).
           if ! rf_ci tracker-label --issue "$ISSUE_ID" --add "$AI_PR_LABEL" >/dev/null; then
             echo "::warning::Could not add '${AI_PR_LABEL}' to tracker issue ${ISSUE_ID} (create the label in the tracker workspace to enable the mirror)" >&2
           fi
-          # Deliberately NOT `|| true`: a transient tracker API error fails
-          # the mirror step on every backend (parity — a missing PR handoff
-          # comment is a real signal, unlike the cancellation breadcrumb).
-          rf_ci tracker-comment \
-            --issue "$ISSUE_ID" \
-            --body "W1 opened PR [#${PR_NUMBER}](${PR_URL}) for this issue; the autonomous review loop takes over from here." >/dev/null
+          if [ "$MIRROR_PR_LIFECYCLE" = "true" ]; then
+            # Deliberately NOT `|| true`: a transient tracker API error fails
+            # the mirror step on every backend (parity — a missing PR handoff
+            # comment is a real signal, unlike the cancellation breadcrumb).
+            rf_ci tracker-comment \
+              --issue "$ISSUE_ID" \
+              --body "W1 opened PR [#${PR_NUMBER}](${PR_URL}) for this issue; the autonomous review loop takes over from here." >/dev/null
+          fi
 
       - name: Notify human on worker failure
         if: >-
@@ -741,6 +770,7 @@ jobs:
           ISSUE_ID: ${{ steps.issue.outputs.issue_id }}
           TARGET_BRANCH: ${{ steps.idempotency.outputs.branch }}
           NEEDS_HUMAN_LABEL: ${{ steps.cfg.outputs.label_needs_human }}
+          STATE_NEEDS_HUMAN: ${{ steps.cfg.outputs.tracker_state_needs_human }}
           CLAIM_OUTCOME: ${{ steps.claim.outcome }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
@@ -761,12 +791,16 @@ jobs:
             FAILURE_BODY="W1 implementation worker failed on branch \`${TARGET_BRANCH}\` (run: ${RUN_URL}). Marked \`needs-human\`."
           fi
           # Backend-agnostic escalation (REC-58): the configured tracker
-          # client owns the escalation comment + label on every backend
-          # (GitHub posts via the step's GITHUB_TOKEN — non-recursive).
+          # client owns the escalation comment + label + state on every
+          # backend (GitHub posts via the step's GITHUB_TOKEN — non-recursive).
           rf-ci --config "$RF_CI_CONFIG" tracker-comment \
             --issue "$ISSUE_ID" --body "$FAILURE_BODY" >/dev/null
           rf-ci --config "$RF_CI_CONFIG" tracker-label \
             --issue "$ISSUE_ID" --add "$NEEDS_HUMAN_LABEL" >/dev/null
+          # Best effort (REC-79 needs-human parity): a misconfigured
+          # needs-human state name must never abort before hitl-notify.
+          rf-ci --config "$RF_CI_CONFIG" tracker-set-state \
+            --issue "$ISSUE_ID" --state "$STATE_NEEDS_HUMAN" >/dev/null || true
           rf-ci --config "$RF_CI_CONFIG" hitl-notify \
             "W1 worker failed on issue ${ISSUE_ID}. Human triage required." \
             --repo "$GH_REPO" --issue "$ISSUE_ID" || true

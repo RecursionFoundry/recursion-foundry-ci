@@ -133,6 +133,11 @@ class HitlConfig:
 @dataclass(frozen=True)
 class TrackerConfig:
     backend: str = "github"
+    # REC-79: routine PR-lifecycle mirroring (started state on claim, review
+    # state on approval, "W1 opened PR" comment) is delegated to the native
+    # Linear/Jira GitHub integrations by default; only needs-human escalations
+    # and intake (ready_for_work removal + ai-pr label) stay active.
+    mirror_pr_lifecycle: bool = False
 
 
 @dataclass(frozen=True)
@@ -588,12 +593,15 @@ def parse_config(data: dict[str, Any]) -> Config:
     )
 
     tracker_raw = _expect_section(data, "tracker")
-    _check_unknown_keys(tracker_raw, {"backend"}, "tracker")
+    _check_unknown_keys(tracker_raw, {"backend", "mirror_pr_lifecycle"}, "tracker")
     tracker_backend = _expect_str(tracker_raw, "backend", "github", "tracker")
     if tracker_backend not in VALID_TRACKER_BACKENDS:
         valid = ", ".join(sorted(VALID_TRACKER_BACKENDS))
         raise ConfigError(f"[tracker].backend must be one of ({valid}), got {tracker_backend!r}")
-    tracker = TrackerConfig(backend=tracker_backend)
+    tracker = TrackerConfig(
+        backend=tracker_backend,
+        mirror_pr_lifecycle=_expect_bool(tracker_raw, "mirror_pr_lifecycle", False, "tracker"),
+    )
 
     linear_raw = _expect_section(data, "linear")
     _check_unknown_keys(

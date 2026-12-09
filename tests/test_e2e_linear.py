@@ -44,7 +44,10 @@ REPO = "org/repo"
 def _linear_config(sample_config: Config) -> Config:
     return replace(
         sample_config,
-        tracker=TrackerConfig(backend="linear"),
+        # mirror_pr_lifecycle=True: the E2E approved-outcome mirror tests
+        # exercise the real mirror; the mirror_disabled default is covered
+        # in test_mirroring/test_cli (REC-79).
+        tracker=TrackerConfig(backend="linear", mirror_pr_lifecycle=True),
         linear=LinearConfig(
             team_key="REC",
             worker_author_name="rf-ci-worker",

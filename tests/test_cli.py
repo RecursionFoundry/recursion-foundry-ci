@@ -106,12 +106,33 @@ def test_cli_validate_config_emits_tracker_backend_and_linear_team_key(tmp_path:
     assert code == 0, stderr
     data = json.loads(stdout)
     assert data["config"]["tracker"]["backend"] == "linear"
+    assert data["config"]["tracker"]["mirror_pr_lifecycle"] is False
     assert data["config"]["linear"]["team_key"] == "REC"
     content = gh_out.read_text(encoding="utf-8")
     assert "tracker_backend=linear" in content
+    assert "tracker_mirror_pr_lifecycle=false" in content
     assert "linear_team_key=REC" in content
     assert "linear_worker_author_name=rf-ci-worker" in content
     assert "label_ready_for_work=Ready for work" in content
+
+
+def test_cli_validate_config_emits_mirror_pr_lifecycle_true(tmp_path: Path) -> None:
+    """REC-79: the toggle round-trips as `tracker_mirror_pr_lifecycle=true`."""
+    cfg = tmp_path / "tracker.toml"
+    cfg.write_text(
+        '[checks]\nrequired = ["Guardrails"]\n'
+        '[tracker]\nbackend = "linear"\nmirror_pr_lifecycle = true\n'
+        '[linear]\nteam_key = "REC"\nworker_author_name = "rf-ci-worker"\n',
+        encoding="utf-8",
+    )
+    gh_out = tmp_path / "out.txt"
+    code, stdout, stderr = _invoke(
+        ["--config", str(cfg), "--github-output", str(gh_out), "validate-config"]
+    )
+    assert code == 0, stderr
+    data = json.loads(stdout)
+    assert data["config"]["tracker"]["mirror_pr_lifecycle"] is True
+    assert "tracker_mirror_pr_lifecycle=true" in gh_out.read_text(encoding="utf-8")
 
 
 def test_cli_preflight_scan_checks_reviews_recovery_watchdog_prompt_and_hitl(
@@ -620,13 +641,16 @@ def _write_github_cfg(tmp_path: Path) -> Path:
     return cfg
 
 
-def _write_linear_cfg(tmp_path: Path, *, team_key: str = "REC") -> Path:
+def _write_linear_cfg(
+    tmp_path: Path, *, team_key: str = "REC", mirror_pr_lifecycle: bool = False
+) -> Path:
     cfg = tmp_path / "linear.toml"
     cfg.write_text(
         '[repo]\nbranch_prefix = "agent/"\n'
         '[checks]\nrequired = ["Guardrails"]\n'
         '[hitl]\nbackend = "noop"\n'
         '[tracker]\nbackend = "linear"\n'
+        f"mirror_pr_lifecycle = {str(mirror_pr_lifecycle).lower()}\n"
         f'[linear]\nteam_key = "{team_key}"\nworker_author_name = "rf-ci-worker"\n'
         'state_needs_human = "Needs Human"\nstate_in_review = "In Review"\n'
         'state_ready = "Backlog"\n',
@@ -644,6 +668,7 @@ def _write_jira_cfg(
     state_needs_human: str = "Needs Human",
     state_done: str = "Done",
     state_ready: str = "To Do",
+    mirror_pr_lifecycle: bool = False,
 ) -> Path:
     """Jira-backend config mirroring `_write_linear_cfg`'s shape (REC-57).
 
@@ -656,6 +681,7 @@ def _write_jira_cfg(
         '[checks]\nrequired = ["Guardrails"]\n'
         '[hitl]\nbackend = "noop"\n'
         '[tracker]\nbackend = "jira"\n'
+        f"mirror_pr_lifecycle = {str(mirror_pr_lifecycle).lower()}\n"
         '[labels]\nready_for_work = "ready-for-work"\n'
         f'[jira]\nbase_url = "https://jira.example.com"\nproject_key = "{project_key}"\n'
         'worker_author_id = "jira-worker-account-id"\n'
@@ -1528,6 +1554,93 @@ def test_cli_tracker_mirror_outcome_noop_and_fail_closed(
     assert "team_key" in err
 
 
+def test_cli_tracker_mirror_outcome_mirror_disabled(
+    fake_tracker: FakeIssueTrackerClient,
+    tmp_path: Path,
+) -> None:
+    """REC-79: with `[tracker].mirror_pr_lifecycle = false` (the default), the
+    approved mirror short-circuits as a successful no-op BEFORE any tracker
+    client is built (`noop="mirror_disabled"`, no tracker calls), while
+    needs-human escalations still run for real."""
+    # Default (false): approved short-circuits without touching the tracker.
+    disabled_cfg = str(_write_linear_cfg(tmp_path))
+    fake_tracker.issues["REC-42"] = make_tracker_issue("REC-42", labels=("ai-pr",))
+    code, out, err = _invoke(
+        [
+            "--config",
+            disabled_cfg,
+            "tracker-mirror-outcome",
+            "--issue",
+            "REC-42",
+            "--outcome",
+            "approved",
+            "--pr",
+            "18",
+        ],
+        tracker_client=fake_tracker,
+    )
+    assert code == 0, err
+    payload = json.loads(out)
+    assert payload == {
+        "ok": True,
+        "issue_id": "REC-42",
+        "outcome": "approved",
+        "noop": "mirror_disabled",
+        "commented": False,
+        "added_labels": [],
+        "state_set": "",
+    }
+    assert fake_tracker.added_labels == []
+    assert fake_tracker.state_transitions == []
+    assert fake_tracker.posted_comments == []
+
+    # Needs-human stays active on the same disabled config.
+    code, out, err = _invoke(
+        [
+            "--config",
+            disabled_cfg,
+            "tracker-mirror-outcome",
+            "--issue",
+            "REC-42",
+            "--outcome",
+            "needs-human",
+            "--pr",
+            "18",
+        ],
+        tracker_client=fake_tracker,
+    )
+    assert code == 0, err
+    payload = json.loads(out)
+    assert payload["ok"] is True and payload["noop"] == ""
+    assert payload["added_labels"] == ["needs-human"]
+    assert payload["commented"] is True
+
+    # Opt-in (true): approved mirrors for real again.
+    enabled_cfg = str(_write_linear_cfg(tmp_path, mirror_pr_lifecycle=True))
+    enabled_tracker = FakeIssueTrackerClient()
+    enabled_tracker.issues["REC-42"] = make_tracker_issue("REC-42", labels=("ai-pr",))
+    code, out, err = _invoke(
+        [
+            "--config",
+            enabled_cfg,
+            "tracker-mirror-outcome",
+            "--issue",
+            "REC-42",
+            "--outcome",
+            "approved",
+            "--pr",
+            "18",
+        ],
+        tracker_client=enabled_tracker,
+    )
+    assert code == 0, err
+    payload = json.loads(out)
+    assert payload["ok"] is True and payload["noop"] == ""
+    assert payload["added_labels"] == ["ai-approved"]
+    assert payload["state_set"] == "In Review"
+    assert enabled_tracker.added_labels == [("REC-42", ["ai-approved"])]
+
+
 def test_cli_watchdog_scan_linear_backend_runs_orphan_sweep(
     fake_client: FakeGitHubClient,
     fake_tracker: FakeIssueTrackerClient,
@@ -2268,7 +2381,7 @@ def test_cli_jira_tracker_mirror_outcome(
     """REC-57: the mirror subcommand mirrors to Jira issues with
     `resolve_outcome_config`'s Jira-aware state names; the GitHub no-op
     string stays `backend_not_linear`."""
-    jira_cfg = str(_write_jira_cfg(tmp_path))
+    jira_cfg = str(_write_jira_cfg(tmp_path, mirror_pr_lifecycle=True))
     fake_tracker.issues["PROJ-42"] = make_tracker_issue(
         "PROJ-42", labels=("ai-pr",), state_name="In Progress", state_type="started"
     )

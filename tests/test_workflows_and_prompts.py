@@ -2101,12 +2101,21 @@ def test_w1_claims_issue_before_worker() -> None:
     )
 
     claim_run = str(claim["run"])
-    # Claim REMOVES the ready label (never re-applies it).
+    # Claim REMOVES the ready label (never re-applies it) — unconditional:
+    # intake stays active regardless of mirror_pr_lifecycle (REC-79).
     assert '--remove "$READY_LABEL"' in claim_run
     assert '--add "$READY_LABEL"' not in claim_run
     # Claim also mirrors the in-progress state through the backend-agnostic
-    # `tracker_state_in_progress` output (empty config = no-op).
+    # `tracker_state_in_progress` output (empty config = no-op) — but only
+    # when mirror_pr_lifecycle=true (REC-79: routine lifecycle transitions
+    # are delegated to the native tracker integrations by default).
     assert '--state "$STATE_IN_PROGRESS"' in claim_run
+    assert 'if [ "$MIRROR_PR_LIFECYCLE" = "true" ]; then' in claim_run
+    # The state move sits inside the mirror gate, while the label removal
+    # stays outside it (unconditional intake).
+    assert claim_run.index('if [ "$MIRROR_PR_LIFECYCLE" = "true" ]; then') < claim_run.index(
+        '--state "$STATE_IN_PROGRESS"'
+    )
     # Claim re-verifies the same guard the worker consumes, and the guard's
     # env wiring carries the tracker credentials (adapter contract).
     claim_if = str(claim.get("if") or "")
@@ -2122,19 +2131,46 @@ def test_w1_claims_issue_before_worker() -> None:
     assert (
         claim_env.get("STATE_IN_PROGRESS") == "${{ steps.cfg.outputs.tracker_state_in_progress }}"
     )
+    assert claim_env.get("MIRROR_PR_LIFECYCLE") == (
+        "${{ steps.cfg.outputs.tracker_mirror_pr_lifecycle }}"
+    )
     assert "TRACKER_BACKEND" not in claim_env, (
         "The claim step must not branch on the backend in shell (REC-58)"
     )
 
     # The mirror step keeps its post-PR removal (idempotent no-op after claim)
-    # and still never re-applies the ready label.
+    # and still never re-applies the ready label — and the ai-pr label add
+    # stays UNCONDITIONAL: `tracker-list-ready` and the W6 orphan sweep key
+    # on it (REC-79's critical coupling), so it sits outside the gate.
     mirror = next(s for s in steps if s.get("id") == "mirror")
-    assert '--remove "$READY_LABEL"' in str(mirror["run"])
+    mirror_run = str(mirror["run"])
+    assert '--remove "$READY_LABEL"' in mirror_run
+    assert '--add "$AI_PR_LABEL"' in mirror_run
+    assert (mirror.get("env") or {}).get("AI_PR_LABEL") == "${{ steps.cfg.outputs.label_ai_pr }}"
     # REC-58: the mirror's review-state env consumes the backend-agnostic
     # output (pinned symmetrically with the claim step's in-progress state).
     assert (mirror.get("env") or {}).get("STATE_IN_REVIEW") == (
         "${{ steps.cfg.outputs.tracker_state_in_review }}"
     )
+    assert (mirror.get("env") or {}).get("MIRROR_PR_LIFECYCLE") == (
+        "${{ steps.cfg.outputs.tracker_mirror_pr_lifecycle }}"
+    )
+    # REC-79: the review-state transition AND the "W1 opened PR" handoff
+    # comment are both gated on mirror_pr_lifecycle (routine lifecycle
+    # mirroring is delegated to the native integrations by default), while
+    # the ai-pr + ready_for_work label mutations stay unconditional.
+    assert 'if [ "$MIRROR_PR_LIFECYCLE" = "true" ]; then' in mirror_run
+    state_gate_idx = mirror_run.index('if [ "$MIRROR_PR_LIFECYCLE" = "true" ]; then')
+    assert '--state "$STATE_IN_REVIEW"' in mirror_run
+    assert mirror_run.index('--state "$STATE_IN_REVIEW"') > state_gate_idx
+    assert (
+        'rf_ci tracker-label --repo "$GH_REPO" --issue "$ISSUE_ID" --remove "$READY_LABEL"'
+        in (mirror_run[:state_gate_idx])
+    )
+    comment_gate_idx = mirror_run.rindex('if [ "$MIRROR_PR_LIFECYCLE" = "true" ]; then')
+    assert '--body "W1 opened PR' in mirror_run
+    assert mirror_run.index('--body "W1 opened PR') > comment_gate_idx
+    assert mirror_run.index('--add "$AI_PR_LABEL"') < comment_gate_idx
 
     # A claim failure must escalate: the label is already gone and the worker
     # is skipped (`steps.worker.outcome == 'skipped'`), so the escalation
@@ -2147,6 +2183,65 @@ def test_w1_claims_issue_before_worker() -> None:
     assert "steps.worker.outcome == 'failure'" in escalate_if
     # And its body branch covers the claim-failure wording.
     assert "CLAIM_OUTCOME" in str(escalate.get("run") or "")
+
+
+def test_w1_failure_paths_escalate_needs_human_state() -> None:
+    """REC-79 needs-human parity: all three W1 failure paths (protected-path
+    safety net, PR-ensure escalation, worker/claim failure notification) wire
+    `STATE_NEEDS_HUMAN` from `steps.cfg.outputs.tracker_state_needs_human`
+    and transition the issue via `tracker-set-state` — best-effort (`|| true`)
+    so a misconfigured state name never aborts before hitl-notify. Needs-human
+    escalations are NEVER gated by `mirror_pr_lifecycle`."""
+    w1 = _load_yaml_if_available(_resolve_workflow_logic(WORKFLOWS_DIR / "issue-to-pr.yml"))
+    steps = _iter_steps_from_parsed(w1)
+
+    failure_paths = {
+        s.get("id") or str(s.get("name") or ""): s
+        for s in steps
+        if "Notify human" in str(s.get("name") or "") or s.get("id") in ("safety-net", "pr-ensure")
+    }
+    assert set(failure_paths) == {"safety-net", "pr-ensure", "Notify human on worker failure"}
+
+    for path_id, step in failure_paths.items():
+        env = step.get("env") or {}
+        run = str(step.get("run") or "")
+        assert (
+            env.get("STATE_NEEDS_HUMAN") == "${{ steps.cfg.outputs.tracker_state_needs_human }}"
+        ), (
+            f"{path_id}: STATE_NEEDS_HUMAN must come from the backend-agnostic "
+            "tracker_state_needs_human output"
+        )
+        assert env.get("NEEDS_HUMAN_LABEL"), f"{path_id}: needs-human label must stay wired"
+        assert '--add "$NEEDS_HUMAN_LABEL"' in run, f"{path_id}: needs-human label escalation"
+        assert '--state "$STATE_NEEDS_HUMAN"' in run, (
+            f"{path_id}: the needs-human state transition must be wired (parity with "
+            "the W2–W5/W6 escalation mirroring)"
+        )
+        assert '--state "$STATE_NEEDS_HUMAN" >/dev/null || true' in run, (
+            f"{path_id}: the state transition must be best-effort so a misconfigured "
+            "state name never aborts before hitl-notify"
+        )
+        # The escalation steps are unconditional mutations — they must not be
+        # gated behind a mirror_pr_lifecycle check.
+        assert "MIRROR_PR_LIFECYCLE" not in run, (
+            f"{path_id}: needs-human escalation must not be gated by mirror_pr_lifecycle"
+        )
+
+    # pr-ensure's step-level GH_TOKEN is the Worker App token, so its tracker
+    # escalations carry the workflow token prefix (non-recursive GitHub-backend
+    # escalation, same as its tracker-comment/tracker-label calls).
+    pr_ensure_run = str(failure_paths["pr-ensure"].get("run") or "")
+    assert 'GH_TOKEN="$WORKFLOW_GH_TOKEN" rf-ci --config "$RF_CI_CONFIG" tracker-set-state' in (
+        pr_ensure_run
+    )
+    # The other two paths' step GH_TOKEN is already secrets.GITHUB_TOKEN
+    # (non-recursive), so they never need the workflow-token prefix.
+    for path_id in ("safety-net", "Notify human on worker failure"):
+        run = str(failure_paths[path_id].get("run") or "")
+        assert 'GH_TOKEN="$WORKFLOW_GH_TOKEN"' not in run, (
+            f"{path_id}: tracker-set-state must not re-prefix GH_TOKEN (the step's "
+            "env already holds the non-recursive secrets.GITHUB_TOKEN)"
+        )
 
 
 def test_app_token_mints_never_request_none_permissions() -> None:
