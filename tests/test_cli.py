@@ -1557,14 +1557,20 @@ def test_cli_tracker_mirror_outcome_noop_and_fail_closed(
 def test_cli_tracker_mirror_outcome_mirror_disabled(
     fake_tracker: FakeIssueTrackerClient,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """REC-79: with `[tracker].mirror_pr_lifecycle = false` (the default), the
     approved mirror short-circuits as a successful no-op BEFORE any tracker
     client is built (`noop="mirror_disabled"`, no tracker calls), while
     needs-human escalations still run for real."""
     # Default (false): approved short-circuits without touching the tracker.
+    # Prove the short-circuit sits before get_tracker() by invoking with NO
+    # injected tracker client and no LINEAR_API_KEY: if the short-circuit were
+    # missing or moved below get_tracker(), client construction would fail
+    # closed on the missing credential (exit 1) instead of returning the
+    # documented no-op payload.
     disabled_cfg = str(_write_linear_cfg(tmp_path))
-    fake_tracker.issues["REC-42"] = make_tracker_issue("REC-42", labels=("ai-pr",))
+    monkeypatch.delenv("LINEAR_API_KEY", raising=False)
     code, out, err = _invoke(
         [
             "--config",
@@ -1577,7 +1583,6 @@ def test_cli_tracker_mirror_outcome_mirror_disabled(
             "--pr",
             "18",
         ],
-        tracker_client=fake_tracker,
     )
     assert code == 0, err
     payload = json.loads(out)
@@ -1594,7 +1599,9 @@ def test_cli_tracker_mirror_outcome_mirror_disabled(
     assert fake_tracker.state_transitions == []
     assert fake_tracker.posted_comments == []
 
-    # Needs-human stays active on the same disabled config.
+    # Needs-human stays active on the same disabled config (this leg exercises
+    # the real mirroring path, so the tracker client is injected again).
+    fake_tracker.issues["REC-42"] = make_tracker_issue("REC-42", labels=("ai-pr",))
     code, out, err = _invoke(
         [
             "--config",
