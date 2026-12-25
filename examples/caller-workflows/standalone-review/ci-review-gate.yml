@@ -51,10 +51,10 @@ jobs:
       # for the same branch completes.
       group: ci-review-gate-${{ github.event.workflow_run.head_branch }}
       cancel-in-progress: true
-    uses: RecursionFoundry/recursion-foundry-ci/.github/workflows/reusable-ci-review-gate.yml@cf9bffc264a9640f3810dcb253b7852d9230ba3a # re-pin to the latest release SHA
+    uses: RecursionFoundry/recursion-foundry-ci/.github/workflows/reusable-ci-review-gate.yml@5b764165a799b14e15890f5c44f1ff9b4e6bc5df # re-pin to the latest release SHA
     with:
       control-plane-repository: RecursionFoundry/recursion-foundry-ci
-      control-plane-ref: cf9bffc264a9640f3810dcb253b7852d9230ba3a # keep in sync with the uses: SHA above
+      control-plane-ref: 5b764165a799b14e15890f5c44f1ff9b4e6bc5df # keep in sync with the uses: SHA above
     # Explicit least-privilege secrets (never `secrets: inherit`). Only
     # `WORKER_APP_PRIVATE_KEY` is required; everything else degrades to a
     # documented no-op when unset. Tracker credentials are wired only to
