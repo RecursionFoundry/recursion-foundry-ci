@@ -1319,6 +1319,9 @@ def test_admission_checks_shared_by_every_mode(
         return is_pr_admitted(pr, cfg, "org/repo").reason
 
     assert reason(_admission_pr("ai-pr", "wip")) == "excluded_label:wip"
+    assert reason(_admission_pr("ai-pr", "WIP")) == "excluded_label:wip"
+    upper = replace(config, pr_admission=replace(policy, exclude_labels=("WIP",)))
+    assert reason(_admission_pr("ai-pr", "wip"), upper) == "excluded_label:WIP"
     assert (
         reason(_admission_pr("ai-pr", author="CI-Reviewer[bot]"))
         == "author_is_reviewer:CI-Reviewer[bot]"

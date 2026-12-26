@@ -285,3 +285,4 @@ def test_list_open_pull_requests_without_label_uses_pulls_and_paginates(
     assert [item["number"] for item in items] == [1, 2]
     assert seen[0].startswith("https://api.github.com/repos/org/repo/pulls?")
     assert "labels=" not in seen[0]
+    assert "sort=created&direction=asc" in seen[0]

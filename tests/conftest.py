@@ -60,6 +60,7 @@ class FakeGitHubClient:
     removed_labels: list[tuple[str, int, str]] = field(default_factory=list)
     workflow_run_queries: list[tuple[str | None, str | None]] = field(default_factory=list)
     pr_list_labels: list[str | None] = field(default_factory=list)
+    pr_fetches: list[int] = field(default_factory=list)
 
     def _maybe_fail(self, method: str) -> None:
         if method in self.errors:
@@ -82,6 +83,7 @@ class FakeGitHubClient:
 
     def get_pull_request(self, repo: str, pr_number: int) -> dict[str, Any]:
         self._maybe_fail("get_pull_request")
+        self.pr_fetches.append(pr_number)
         if pr_number in self.pr_errors:
             raise self.pr_errors[pr_number]
         if pr_number not in self.prs:

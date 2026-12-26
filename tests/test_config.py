@@ -793,9 +793,25 @@ def test_pr_admission_defaults_and_round_trip() -> None:
         ({"include_drafts": "yes"}, "must be a boolean"),
         ({"exclude_labels": "wip"}, "must be a list of strings"),
         ({"exclude_labels": ["wip", "ai-pr"]}, "loop-state labels.*: ai-pr"),
+        ({"exclude_labels": ["Needs-Human"]}, "loop-state labels.*: Needs-Human"),
+        ({"exclude_labels": ["workflow-changes"]}, "would disable the needs-human escalation"),
+        ({"exclude_labels": ["Workflow-Changes"]}, "would disable the needs-human escalation"),
         ({"authors": ["Copilot"]}, r"Unknown key\(s\) in \[pr_admission\]: authors"),
     ],
 )
 def test_pr_admission_invalid_values_rejected(section: dict[str, object], message: str) -> None:
     with pytest.raises(ConfigError, match=message):
         parse_config(_admission(**section))
+
+
+@pytest.mark.parametrize(
+    "bots",
+    [
+        {"worker_login": "one-bot[bot]", "reviewer_login": "One-Bot[bot]"},
+        # Collides with the default reviewer login.
+        {"worker_login": "ci-reviewer[bot]"},
+    ],
+)
+def test_identical_worker_and_reviewer_logins_rejected(bots: dict[str, str]) -> None:
+    with pytest.raises(ConfigError, match="must differ.*separate GitHub App for the reviewer"):
+        parse_config({"checks": {"required": ["Guardrails"]}, "bots": bots})

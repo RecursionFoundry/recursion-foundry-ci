@@ -447,6 +447,13 @@ def parse_config(data: dict[str, Any]) -> Config:
         ),
     )
 
+    if bots.worker_login.lower() == bots.reviewer_login.lower():
+        raise ConfigError(
+            f"[bots].worker_login and [bots].reviewer_login must differ, both are "
+            f"{bots.worker_login!r}: GitHub forbids approving your own PR, so every PR the "
+            "worker opens would be rejected. Use a separate GitHub App for the reviewer"
+        )
+
     labels_raw = _expect_section(data, "labels")
     _check_unknown_keys(
         labels_raw,
@@ -521,14 +528,21 @@ def parse_config(data: dict[str, Any]) -> Config:
             '[pr_admission].allowed_authors is only valid when mode = "authors", '
             f"got mode = {pr_admission.mode!r}"
         )
-    # The loop sets these labels itself, so excluding one would silently stall
-    # every PR as soon as it reached that state.
-    excluded_loop_labels = [lbl for lbl in pr_admission.exclude_labels if lbl in labels.loop_labels]
-    if excluded_loop_labels:
-        raise ConfigError(
-            "[pr_admission].exclude_labels must not contain loop-state labels from [labels]: "
-            f"{', '.join(excluded_loop_labels)}"
-        )
+    # The loop sets its own labels, so excluding one would silently stall every PR
+    # that reached that state.
+    loop_labels = {lbl.lower() for lbl in labels.loop_labels}
+    for label in pr_admission.exclude_labels:
+        if label.lower() in loop_labels:
+            raise ConfigError(
+                "[pr_admission].exclude_labels must not contain loop-state labels from "
+                f"[labels]: {label}"
+            )
+        if label.lower() == labels.workflow_changes.lower():
+            raise ConfigError(
+                "[pr_admission].exclude_labels must not contain [labels].workflow_changes "
+                f"({label}): it already blocks the PR, and excluding it would disable the "
+                "needs-human escalation"
+            )
 
     checks_raw = _expect_section(data, "checks")
     _check_unknown_keys(

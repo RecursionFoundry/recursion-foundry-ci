@@ -1441,3 +1441,28 @@ def test_watchdog_malformed_listing_items_count_as_fetch_errors(
     report = run_watchdog_scan(fake_client, "org/repo", _capped(sample_config, 1), now=NOW)
     assert (report.scanned, report.fetch_errors) == (4, 3)
     assert report.flagged_prs == (1,)
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_fetches"),
+    # Label mode lists through the Issues API, where forks are not detectable yet.
+    [("label", [4, 5]), ("same_repo", [5])],
+)
+def test_watchdog_fetches_only_prs_that_pass_the_listing_filter(
+    fake_client: FakeGitHubClient,
+    sample_config: Config,
+    mode: str,
+    expected_fetches: list[int],
+) -> None:
+    fake_client.prs = {
+        1: _open_pr(1, "ai-pr", "needs-human"),
+        2: _open_pr(2, "ai-pr", "ai-review-pending"),
+        3: _open_pr(3, "ai-pr", draft=True),
+        4: _open_pr(4, "ai-pr", head_repo="attacker/repo"),
+        5: _open_pr(5, "ai-pr"),
+    }
+    report = run_watchdog_scan(
+        fake_client, "org/repo", _capped(sample_config, 25, mode=mode), now=NOW
+    )
+    assert fake_client.pr_fetches == expected_fetches
+    assert report.flagged_prs == (5,)

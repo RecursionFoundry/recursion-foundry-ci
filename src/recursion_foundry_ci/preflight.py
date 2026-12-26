@@ -232,8 +232,10 @@ def is_pr_admitted(
     if author and author.lower() == config.bots.reviewer_login.lower():
         # GitHub forbids approving your own PR, so the loop could never finish.
         return PrAdmission(False, f"author_is_reviewer:{author}")
+    # GitHub label names are case-insensitive; a missed match would admit the PR.
+    lowered_labels = {lbl.lower() for lbl in labels}
     for label in policy.exclude_labels:
-        if label in labels:
+        if label.lower() in lowered_labels:
             return PrAdmission(False, f"excluded_label:{label}")
 
     if policy.mode == "same_repo" or config.labels.ai_pr in labels:

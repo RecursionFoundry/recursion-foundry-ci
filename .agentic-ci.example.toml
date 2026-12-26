@@ -34,7 +34,8 @@ mode = "label"
 # "claude[bot]", "devin-ai-integration[bot]", "chatgpt-codex-connector[bot]", "cursor[bot]".
 allowed_authors = []
 include_drafts = false
-# A PR with any of these labels is rejected in every mode, even if it has ai_pr.
+# A PR with any of these labels (case-insensitive) is rejected in every mode, even
+# if it has ai_pr. The loop's own labels and workflow_changes are not allowed here.
 exclude_labels = []
 
 [checks]
