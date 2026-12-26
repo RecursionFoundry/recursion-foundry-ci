@@ -38,10 +38,10 @@ concurrency:
 jobs:
   watchdog:
     name: Scan for dead-ended review loops (W6)
-    uses: RecursionFoundry/recursion-foundry-ci/.github/workflows/reusable-ai-review-watchdog.yml@cf9bffc264a9640f3810dcb253b7852d9230ba3a # re-pin to the latest release SHA
+    uses: RecursionFoundry/recursion-foundry-ci/.github/workflows/reusable-ai-review-watchdog.yml@5b764165a799b14e15890f5c44f1ff9b4e6bc5df # re-pin to the latest release SHA
     with:
       control-plane-repository: RecursionFoundry/recursion-foundry-ci
-      control-plane-ref: cf9bffc264a9640f3810dcb253b7852d9230ba3a # keep in sync with the uses: SHA above
+      control-plane-ref: 5b764165a799b14e15890f5c44f1ff9b4e6bc5df # keep in sync with the uses: SHA above
       # schedule -> live; manual dispatch -> the dry_run input (default true).
       dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
     # Cap the reusable workflow's GITHUB_TOKEN (downgrade-only): at least what
