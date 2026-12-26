@@ -384,6 +384,32 @@ def test_watchdog_scan_no_verdict_stranding_signature(
     assert report.flagged_prs == (30,)
 
 
+def test_watchdog_scan_survives_active_pr_without_verdict(
+    fake_client: FakeGitHubClient,
+    sample_config: Config,
+) -> None:
+    """A fresh PR (recent activity, no verdict yet) is not stuck, and must not
+    abort the scan before other stuck PRs are evaluated."""
+    for number in (30, 31):
+        fake_client.prs[number] = _stuck_pr(number)
+        fake_client.reviews[number] = []
+        fake_client.workflow_runs_by_sha[f"sha-{number}"] = []
+        fake_client.workflow_runs_by_branch[f"agent/issue-{number}"] = []
+        fake_client.check_runs[f"sha-{number}"] = []
+        fake_client.issue_events[number] = []
+        fake_client.comments[number] = []
+    fake_client.workflow_runs_by_sha["sha-30"] = [{"name": "CI", "status": "in_progress"}]
+
+    report = run_watchdog_scan(fake_client, "org/repo", sample_config, dry_run=True, now=NOW)
+
+    active = next(c for c in report.candidates if c.pr_number == 30)
+    assert active.stuck is False
+    assert active.reason.startswith("recent_activity:")
+    assert active.latest_verdict_state == ""
+    assert active.latest_verdict_id is None
+    assert report.flagged_prs == (31,)
+
+
 def test_watchdog_scan_fails_loudly_on_mutation_errors(
     fake_client: FakeGitHubClient,
     sample_config: Config,

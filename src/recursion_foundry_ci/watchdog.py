@@ -366,9 +366,9 @@ def evaluate_watchdog_candidate(
             ),
             head_sha=head_sha,
             labels=labels,
-            latest_verdict_state=verdict.state,
-            latest_verdict_at=verdict.submitted_at,
-            latest_verdict_id=verdict.review_id,
+            latest_verdict_state=verdict.state if verdict else "",
+            latest_verdict_at=verdict.submitted_at if verdict else "",
+            latest_verdict_id=verdict.review_id if verdict else None,
             linked_issue_id=linked_issue_id,
         )
 
