@@ -218,7 +218,7 @@ Copy `.agentic-ci.example.toml` to `.agentic-ci.toml` at your repository root an
 | `[limits]` | `ci_fix_retries` | `2` | Max W5 automated CI-fix attempts per PR |
 | `[limits]` | `review_round_limit` | `7` | Max bot `CHANGES_REQUESTED` rounds before human escalation |
 | `[limits]` | `watchdog_grace_minutes` | `180` | Silence threshold before W6 flags a stuck loop |
-| `[limits]` | `watchdog_max_prs` | `25` | Max PRs inspected per W6 tick, oldest first. PRs that are not admitted or already carry an active/terminal loop label do not count |
+| `[limits]` | `watchdog_max_prs` | `25` | Max PRs inspected per W6 tick, oldest first. PRs that are not admitted, already carry an active/terminal loop label, or whose latest bot verdict is an approval do not count |
 | `[security]` | `protected_paths` | `["^.github/", "^.opencode/", "^.agentic-ci.toml$"]` | Regexes blocked from autonomous modification (checked on `filename` and `previous_filename`) |
 | `[agent]` | `runtime` | `"opencode"` | Agent runtime identifier |
 | `[agent]` | `model` | `""` | Optional model override string |
@@ -227,7 +227,7 @@ Copy `.agentic-ci.example.toml` to `.agentic-ci.toml` at your repository root an
 | `[hitl]` | `question_timeout_seconds` | `5400` | Blocking reply timeout for `hitl-ask` (supported by `slack`, `telegram`) |
 | `[hitl]` | `slack_allowed_user_ids` | `[]` | Optional Slack sender allowlist (member IDs like `U012AB3CD`) enforced by the `slack` backend. When empty, `ask()` prints a stderr warning and any channel member can answer — set it for shared channels |
 | `[hitl]` | `telegram_allowed_user_ids` | `[]` | Optional Telegram sender allowlist (integer Telegram user IDs) enforced by the `telegram` backend. When empty, any user replying in the configured chat can answer |
-| `[tracker]` | `backend` | `"github"` | Issue-tracker adapter backing the `tracker-*` subcommands and multi-trigger issue intake: `github`, `linear`, or `jira` |
+| `[tracker]` | `backend` | `"github"` | Issue-tracker adapter backing the `tracker-*` subcommands and multi-trigger issue intake: `github`, `linear`, or `jira`. Leaving out `[tracker]` selects `github`, which needs no Linear or Jira credentials and never runs the W6 orphan sweep |
 | `[tracker]` | `mirror_pr_lifecycle` | `false` | REC-79: when `false` (the default), routine PR-lifecycle mirroring is delegated to the native Linear/Jira GitHub integrations — W1 skips the `state_in_progress` claim move, the `state_in_review` review move and its "opened PR" handoff comment, and W4's `approved` mirror returns `noop="mirror_disabled"` — while intake (`ready_for_work` removal + `ai_pr` label) and **all** `needs-human` escalations stay active. The lifecycle `state_*` names are still parsed (dormant) so existing configs do not break |
 | `[linear]` | `team_key` | `""` | Linear team key (e.g. `"REC"`, must match `^[A-Z][A-Z0-9_-]*$`). **Required** when `[tracker].backend = "linear"` |
 | `[linear]` | `api_url` | `"https://api.linear.app/graphql"` | Linear GraphQL endpoint (must use `https://`) |

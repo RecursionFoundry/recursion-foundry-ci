@@ -1407,6 +1407,22 @@ def test_watchdog_older_ineligible_prs_do_not_starve_stuck_pr(
     assert report.flagged_prs == (50,)
 
 
+def test_watchdog_older_approved_prs_do_not_starve_stuck_pr(
+    fake_client: FakeGitHubClient,
+    sample_config: Config,
+) -> None:
+    """An approval without the ai-approved label is only visible after fetching reviews."""
+    fake_client.prs = {n: _open_pr(n, "ai-pr") for n in range(1, 5)}
+    for number in (1, 2, 3):
+        approval = {**_cr_reviews()[0], "state": "APPROVED"}
+        fake_client.reviews[number] = [approval]
+
+    config = _capped(sample_config, 2)
+    report = run_watchdog_scan(fake_client, "org/repo", config, dry_run=True, now=NOW)
+
+    assert report.flagged_prs == (4,)
+
+
 def test_watchdog_cap_keeps_oldest_admitted_prs(
     fake_client: FakeGitHubClient, sample_config: Config, monkeypatch: pytest.MonkeyPatch
 ) -> None:

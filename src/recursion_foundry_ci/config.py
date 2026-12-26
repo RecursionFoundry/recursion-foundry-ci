@@ -528,6 +528,12 @@ def parse_config(data: dict[str, Any]) -> Config:
             '[pr_admission].allowed_authors is only valid when mode = "authors", '
             f"got mode = {pr_admission.mode!r}"
         )
+    if bots.reviewer_login.lower() in {a.lower() for a in pr_admission.allowed_authors}:
+        raise ConfigError(
+            "[pr_admission].allowed_authors must not contain [bots].reviewer_login "
+            f"({bots.reviewer_login}): GitHub forbids approving your own PR, so its PRs are "
+            "never admitted"
+        )
     # The loop sets its own labels, so excluding one would silently stall every PR
     # that reached that state.
     loop_labels = {lbl.lower() for lbl in labels.loop_labels}

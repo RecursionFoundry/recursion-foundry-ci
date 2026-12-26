@@ -456,7 +456,8 @@ def run_watchdog_scan(
     """Scan open admitted PRs via `client`, apply flag-only actions if `not dry_run`.
 
     At most `limits.watchdog_max_prs` PRs are inspected, oldest first. PRs that are
-    not admitted or already carry an active/terminal loop label do not count.
+    not admitted, already carry an active/terminal loop label, or whose latest bot
+    verdict is not CHANGES_REQUESTED do not count.
 
     When `tracker_client` is provided (Linear or Jira backend), each stuck candidate's
     needs-human outcome is mirrored to the linked tracker issue after the
@@ -504,9 +505,9 @@ def run_watchdog_scan(
         if is_pr_admitted(item, config, repo, check_fork="head" in item).admitted:
             pending.append(pr_number)
 
-    # Only PRs that still qualify after the full fetch (or fail to fetch) use up
-    # `watchdog_max_prs`; otherwise old PRs that never leave the list, such as
-    # labelled forks, would permanently starve newer stuck ones.
+    # Only PRs that still qualify after the full fetch and verdict check (or fail to
+    # fetch) use up `watchdog_max_prs`; otherwise old PRs that never leave the list,
+    # such as labelled forks or approved PRs, would permanently starve newer stuck ones.
     inspected = 0
     for pr_number in sorted(pending):
         if inspected >= config.limits.watchdog_max_prs:
@@ -562,6 +563,7 @@ def run_watchdog_scan(
             reviews = client.list_pr_reviews(repo, pr_number)
             verdict = latest_substantive_verdict(reviews, config.bots.reviewer_login)
             if verdict is not None and verdict.state != "CHANGES_REQUESTED":
+                inspected -= 1
                 candidates.append(
                     WatchdogCandidateEvaluation(
                         pr_number=pr_number,

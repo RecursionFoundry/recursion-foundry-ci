@@ -790,6 +790,10 @@ def test_pr_admission_defaults_and_round_trip() -> None:
             'only valid when mode = "authors"',
         ),
         ({"mode": "authors", "allowed_authors": [" "]}, "must be a non-empty string"),
+        (
+            {"mode": "authors", "allowed_authors": ["Copilot", "CI-Reviewer[bot]"]},
+            r"must not contain \[bots\]\.reviewer_login",
+        ),
         ({"include_drafts": "yes"}, "must be a boolean"),
         ({"exclude_labels": "wip"}, "must be a list of strings"),
         ({"exclude_labels": ["wip", "ai-pr"]}, "loop-state labels.*: ai-pr"),
