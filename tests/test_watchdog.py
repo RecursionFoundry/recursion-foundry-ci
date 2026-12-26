@@ -7,7 +7,13 @@ from datetime import UTC, datetime
 
 import pytest
 
-from recursion_foundry_ci.config import Config, JiraConfig, LinearConfig, TrackerConfig
+from recursion_foundry_ci.config import (
+    Config,
+    JiraConfig,
+    LinearConfig,
+    PrAdmissionConfig,
+    TrackerConfig,
+)
 from recursion_foundry_ci.github import GitHubAPIError
 from recursion_foundry_ci.linear import LinearAPIError
 from recursion_foundry_ci.markers import (
@@ -15,6 +21,7 @@ from recursion_foundry_ci.markers import (
     MARKER_MIRROR_REQUEUED,
     MARKER_WATCHDOG_FLAGGED,
 )
+from recursion_foundry_ci.preflight import check_pr_preflight
 from recursion_foundry_ci.tracker import TrackerAPIError
 from recursion_foundry_ci.watchdog import (
     WatchdogAllFetchesFailedError,
@@ -34,7 +41,11 @@ def _stuck_pr(pr_number: int = 10, state: str = "OPEN") -> dict[str, object]:
     return {
         "number": pr_number,
         "state": state,
-        "head": {"ref": f"agent/issue-{pr_number}", "sha": f"sha-{pr_number}"},
+        "head": {
+            "ref": f"agent/issue-{pr_number}",
+            "sha": f"sha-{pr_number}",
+            "repo": {"full_name": "org/repo"},
+        },
         "labels": [{"name": "ai-pr"}],
     }
 
@@ -66,6 +77,7 @@ def test_watchdog_detects_stuck_signature_ignoring_commented_hygiene_and_upperca
     sample_config: Config,
 ) -> None:
     ev = evaluate_watchdog_candidate(
+        repo="org/repo",
         pr_number=10,
         branch="agent/issue-10",
         pr_data=_stuck_pr(10, state="OPEN"),
@@ -92,6 +104,7 @@ def test_watchdog_surfaces_merge_conflict_in_flag_comment(sample_config: Config)
     # REST payload shape: mergeable=false + mergeable_state="dirty".
     rest_pr = {**_stuck_pr(10), "mergeable": False, "mergeable_state": "dirty"}
     ev_rest = evaluate_watchdog_candidate(
+        repo="org/repo",
         pr_number=10,
         branch="agent/issue-10",
         pr_data=rest_pr,
@@ -116,11 +129,13 @@ def test_watchdog_surfaces_merge_conflict_in_flag_comment(sample_config: Config)
         "state": "OPEN",
         "headRefOid": "sha-10",
         "headRefName": "agent/issue-10",
+        "head": {"repo": {"full_name": "org/repo"}},
         "labels": [{"name": "ai-pr"}],
         "mergeable": "CONFLICTING",
         "mergeableState": "DIRTY",
     }
     ev_gql = evaluate_watchdog_candidate(
+        repo="org/repo",
         pr_number=10,
         branch="agent/issue-10",
         pr_data=gql_pr,
@@ -136,6 +151,7 @@ def test_watchdog_surfaces_merge_conflict_in_flag_comment(sample_config: Config)
 
     gql_mergeable_only = {k: v for k, v in gql_pr.items() if k != "mergeableState"}
     ev_gql_only = evaluate_watchdog_candidate(
+        repo="org/repo",
         pr_number=10,
         branch="agent/issue-10",
         pr_data=gql_mergeable_only,
@@ -153,6 +169,7 @@ def test_watchdog_surfaces_merge_conflict_in_flag_comment(sample_config: Config)
     # conflict — detection never escalates on unknown data.
     unknown_pr = {**_stuck_pr(10), "mergeable": None, "mergeable_state": "unknown"}
     ev_unknown = evaluate_watchdog_candidate(
+        repo="org/repo",
         pr_number=10,
         branch="agent/issue-10",
         pr_data=unknown_pr,
@@ -169,6 +186,7 @@ def test_watchdog_surfaces_merge_conflict_in_flag_comment(sample_config: Config)
     # Mergeable head: the legacy comment body stays byte-identical (no
     # conflict line inserted).
     ev_plain = evaluate_watchdog_candidate(
+        repo="org/repo",
         pr_number=10,
         branch="agent/issue-10",
         pr_data=_stuck_pr(10),
@@ -202,11 +220,10 @@ def test_watchdog_scan_surfaces_merge_conflict_in_hitl_and_tracker_mirror(
 
     pr_data = {
         **_stuck_pr(10),
-        "head": {"ref": "agent/issue-REC-10", "sha": "sha-10"},
+        "head": {"ref": "agent/issue-REC-10", "sha": "sha-10", "repo": {"full_name": "org/repo"}},
         "mergeable": False,
         "mergeable_state": "dirty",
     }
-    fake_client.open_prs = [pr_data]
     fake_client.prs[10] = pr_data
     fake_client.reviews[10] = _cr_reviews(OLD_TS)
 
@@ -234,6 +251,7 @@ def test_watchdog_blocks_on_recent_check_runs_w5_proxy_and_label_events(
 ) -> None:
     # Recent check run -> proxy for W5 workflow_run still acting
     ev_check = evaluate_watchdog_candidate(
+        repo="org/repo",
         pr_number=10,
         branch="agent/issue-10",
         pr_data=_stuck_pr(10),
@@ -250,6 +268,7 @@ def test_watchdog_blocks_on_recent_check_runs_w5_proxy_and_label_events(
 
     # Recent loop-label event -> active
     ev_lbl = evaluate_watchdog_candidate(
+        repo="org/repo",
         pr_number=10,
         branch="agent/issue-10",
         pr_data=_stuck_pr(10),
@@ -270,6 +289,7 @@ def test_watchdog_blocks_on_recent_check_runs_w5_proxy_and_label_events(
 def test_watchdog_idempotency_and_reflag_after_new_bot_review(sample_config: Config) -> None:
     # Already flagged AFTER latest review -> ensure label only, do NOT re-notify
     ev_idem = evaluate_watchdog_candidate(
+        repo="org/repo",
         pr_number=10,
         branch="agent/issue-10",
         pr_data=_stuck_pr(10),
@@ -294,6 +314,7 @@ def test_watchdog_idempotency_and_reflag_after_new_bot_review(sample_config: Con
 
     # New bot review arrived AFTER previous flag -> re-notify!
     ev_reflag = evaluate_watchdog_candidate(
+        repo="org/repo",
         pr_number=10,
         branch="agent/issue-10",
         pr_data=_stuck_pr(10),
@@ -452,7 +473,11 @@ def _stuck_pr_linear(pr_number: int, ident: str = "REC-42") -> dict[str, object]
     return {
         "number": pr_number,
         "state": "OPEN",
-        "head": {"ref": f"agent/issue-{ident}", "sha": f"sha-{pr_number}"},
+        "head": {
+            "ref": f"agent/issue-{ident}",
+            "sha": f"sha-{pr_number}",
+            "repo": {"full_name": "org/repo"},
+        },
         "labels": [{"name": "ai-pr"}],
     }
 
@@ -584,7 +609,11 @@ def test_watchdog_linear_sync_skipped_without_linked_issue(
     config = _linear_config(sample_config)
     tracker = FakeIssueTrackerClient()
     pr = dict(_stuck_pr_linear(11))
-    pr["head"] = {"ref": "maintainer/manual-fix", "sha": "sha-11"}  # type: ignore[assignment]
+    pr["head"] = {
+        "ref": "maintainer/manual-fix",
+        "sha": "sha-11",
+        "repo": {"full_name": "org/repo"},
+    }  # type: ignore[assignment]
     fake_client.prs[11] = pr  # type: ignore[arg-type]
     fake_client.reviews[11] = _cr_reviews(OLD_TS)
     fake_client.workflow_runs_by_sha["sha-11"] = []
@@ -1041,7 +1070,11 @@ def test_watchdog_scan_jira_unmatched_branch_keeps_link_none(
     config = _jira_config(sample_config)
     tracker = FakeIssueTrackerClient()
     pr = dict(_stuck_pr_linear(11))
-    pr["head"] = {"ref": "maintainer/manual-fix", "sha": "sha-11"}  # type: ignore[assignment]
+    pr["head"] = {
+        "ref": "maintainer/manual-fix",
+        "sha": "sha-11",
+        "repo": {"full_name": "org/repo"},
+    }  # type: ignore[assignment]
     fake_client.prs[11] = pr  # type: ignore[arg-type]
     fake_client.reviews[11] = _cr_reviews(OLD_TS)
     fake_client.workflow_runs_by_sha["sha-11"] = []
@@ -1218,3 +1251,234 @@ def test_orphan_sweep_jira_dry_run_reports_without_mutations(
     assert tracker.removed_labels == []
     assert tracker.posted_comments == []
     assert tracker.state_transitions == []
+
+
+# ---------------------------------------------------------------------------
+# [pr_admission] policy and scan cap (REC-99)
+# ---------------------------------------------------------------------------
+
+
+def _open_pr(
+    number: int,
+    *labels: str,
+    author: str = "octocat",
+    draft: bool = False,
+    head_repo: str | None = "org/repo",
+) -> dict[str, object]:
+    return {
+        "number": number,
+        "state": "open",
+        "draft": draft,
+        "user": {"login": author},
+        "labels": [{"name": label} for label in labels],
+        "head": {
+            "ref": f"feature/{number}",
+            "sha": f"sha-{number}",
+            "repo": {"full_name": head_repo} if head_repo else None,
+        },
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+    }
+
+
+def _capped(config: Config, cap: int, **admission: object) -> Config:
+    return replace(
+        config,
+        limits=replace(config.limits, watchdog_max_prs=cap),
+        pr_admission=PrAdmissionConfig(**admission),  # type: ignore[arg-type]
+    )
+
+
+@pytest.mark.parametrize("allow_fork_prs", [False, True])
+@pytest.mark.parametrize(
+    "policy",
+    [
+        PrAdmissionConfig(),
+        PrAdmissionConfig(include_drafts=True, exclude_labels=("wip",)),
+        PrAdmissionConfig(mode="authors", allowed_authors=("Copilot",), exclude_labels=("wip",)),
+        PrAdmissionConfig(mode="same_repo", exclude_labels=("wip",)),
+        PrAdmissionConfig(mode="same_repo", include_drafts=True),
+    ],
+)
+def test_preflight_and_watchdog_agree_on_admission(
+    fake_client: FakeGitHubClient,
+    sample_config: Config,
+    policy: PrAdmissionConfig,
+    allow_fork_prs: bool,
+) -> None:
+    config = replace(
+        sample_config,
+        repo=replace(sample_config.repo, allow_fork_prs=allow_fork_prs),
+        pr_admission=policy,
+    )
+    prs = [
+        _open_pr(1, "ai-pr"),
+        _open_pr(2),
+        _open_pr(3, author="copilot"),
+        _open_pr(4, "ai-pr", draft=True),
+        _open_pr(5, "ai-pr", "wip"),
+        _open_pr(6, "ai-pr", author="ci-reviewer[bot]"),
+        _open_pr(7, "ai-pr", head_repo="attacker/repo"),
+        _open_pr(8, "ai-pr", head_repo=None),
+        _open_pr(9, author="Copilot", draft=True),
+    ]
+    fake_client.prs = {int(str(pr["number"])): pr for pr in prs}
+
+    preflight = {n: check_pr_preflight(fake_client, "org/repo", n, config) for n in fake_client.prs}
+    admitted = {n for n, res in preflight.items() if res.proceed}
+    assert 1 in admitted
+
+    report = run_watchdog_scan(fake_client, "org/repo", config, dry_run=True, now=NOW)
+    assert set(report.flagged_prs) == admitted
+
+    for number, pr in fake_client.prs.items():
+        evaluation = evaluate_watchdog_candidate(
+            repo="org/repo",
+            pr_number=number,
+            branch=f"feature/{number}",
+            pr_data=pr,
+            reviews=[],
+            workflow_runs=[],
+            check_runs=[],
+            issue_events=[],
+            comments=[],
+            config=config,
+            now=NOW,
+        )
+        assert evaluation.stuck is (number in admitted)
+        if not evaluation.stuck:
+            assert evaluation.reason == f"not_admitted:{preflight[number].reason}"
+
+
+@pytest.mark.parametrize(
+    ("admission", "expected_label"),
+    [
+        ({}, "ai-pr"),
+        ({"mode": "authors", "allowed_authors": ("Copilot",)}, None),
+        ({"mode": "same_repo"}, None),
+    ],
+)
+def test_watchdog_lists_by_label_only_in_label_mode(
+    fake_client: FakeGitHubClient,
+    sample_config: Config,
+    admission: dict[str, object],
+    expected_label: str | None,
+) -> None:
+    run_watchdog_scan(fake_client, "org/repo", _capped(sample_config, 25, **admission), now=NOW)
+    assert fake_client.pr_list_labels == [expected_label]
+
+
+def test_watchdog_same_repo_finds_stuck_pr_behind_newer_non_admitted_prs(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    fake_client.prs[1] = _open_pr(1)
+    for number in range(2, 12):
+        fake_client.prs[number] = _open_pr(number, draft=True)
+    report = run_watchdog_scan(
+        fake_client, "org/repo", _capped(sample_config, 3, mode="same_repo"), now=NOW
+    )
+    assert report.flagged_prs == (1,)
+    assert report.scanned == 1
+
+
+@pytest.mark.parametrize("mode", ["label", "same_repo"])
+@pytest.mark.parametrize(
+    "blocker",
+    [
+        {"labels": ("ai-pr", "needs-human")},
+        {"labels": ("ai-pr", "ai-approved")},
+        {"labels": ("ai-pr",), "head_repo": "attacker/repo"},
+        {"labels": ("ai-pr",), "draft": True},
+    ],
+)
+def test_watchdog_older_ineligible_prs_do_not_starve_stuck_pr(
+    fake_client: FakeGitHubClient,
+    sample_config: Config,
+    mode: str,
+    blocker: dict[str, object],
+) -> None:
+    kwargs = dict(blocker)
+    labels = kwargs.pop("labels")
+    for number in range(1, 11):
+        fake_client.prs[number] = _open_pr(number, *labels, **kwargs)  # type: ignore[misc,arg-type]
+    fake_client.prs[50] = _open_pr(50, "ai-pr")
+    report = run_watchdog_scan(
+        fake_client, "org/repo", _capped(sample_config, 3, mode=mode), now=NOW
+    )
+    assert report.flagged_prs == (50,)
+
+
+def test_watchdog_older_approved_prs_do_not_starve_stuck_pr(
+    fake_client: FakeGitHubClient,
+    sample_config: Config,
+) -> None:
+    """An approval without the ai-approved label is only visible after fetching reviews."""
+    fake_client.prs = {n: _open_pr(n, "ai-pr") for n in range(1, 5)}
+    for number in (1, 2, 3):
+        approval = {**_cr_reviews()[0], "state": "APPROVED"}
+        fake_client.reviews[number] = [approval]
+
+    config = _capped(sample_config, 2)
+    report = run_watchdog_scan(fake_client, "org/repo", config, dry_run=True, now=NOW)
+
+    assert report.flagged_prs == (4,)
+
+
+def test_watchdog_cap_keeps_oldest_admitted_prs(
+    fake_client: FakeGitHubClient, sample_config: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_client.prs = {n: _open_pr(n, "ai-pr") for n in range(1, 7)}
+    listing = list(reversed(fake_client.list_open_pull_requests("org/repo", label="ai-pr")))
+    monkeypatch.setattr(fake_client, "list_open_pull_requests", lambda *_a, **_k: listing)
+    report = run_watchdog_scan(fake_client, "org/repo", _capped(sample_config, 2), now=NOW)
+    assert report.flagged_prs == (1, 2)
+
+
+def test_watchdog_rechecks_admission_on_the_full_payload(
+    fake_client: FakeGitHubClient, sample_config: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A PR converted to draft after the listing is not flagged."""
+    fake_client.prs[1] = _open_pr(1, "ai-pr")
+    listing = fake_client.list_open_pull_requests("org/repo", label="ai-pr")
+    monkeypatch.setattr(fake_client, "list_open_pull_requests", lambda *_a, **_k: listing)
+    fake_client.prs[1] = _open_pr(1, "ai-pr", draft=True)
+    report = run_watchdog_scan(fake_client, "org/repo", sample_config, dry_run=False, now=NOW)
+    assert [c.reason for c in report.candidates] == ["not_admitted:pr_is_draft"]
+    assert fake_client.added_labels == []
+
+
+def test_watchdog_malformed_listing_items_count_as_fetch_errors(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    fake_client.malformed_pr_items = [{"number": "abc"}, {"labels": []}, None]
+    with pytest.raises(WatchdogAllFetchesFailedError, match="3/3"):
+        run_watchdog_scan(fake_client, "org/repo", sample_config, now=NOW)
+
+    fake_client.prs[1] = _open_pr(1, "ai-pr")
+    report = run_watchdog_scan(fake_client, "org/repo", _capped(sample_config, 1), now=NOW)
+    assert (report.scanned, report.fetch_errors) == (4, 3)
+    assert report.flagged_prs == (1,)
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_fetches"),
+    # Label mode lists through the Issues API, where forks are not detectable yet.
+    [("label", [4, 5]), ("same_repo", [5])],
+)
+def test_watchdog_fetches_only_prs_that_pass_the_listing_filter(
+    fake_client: FakeGitHubClient,
+    sample_config: Config,
+    mode: str,
+    expected_fetches: list[int],
+) -> None:
+    fake_client.prs = {
+        1: _open_pr(1, "ai-pr", "needs-human"),
+        2: _open_pr(2, "ai-pr", "ai-review-pending"),
+        3: _open_pr(3, "ai-pr", draft=True),
+        4: _open_pr(4, "ai-pr", head_repo="attacker/repo"),
+        5: _open_pr(5, "ai-pr"),
+    }
+    report = run_watchdog_scan(
+        fake_client, "org/repo", _capped(sample_config, 25, mode=mode), now=NOW
+    )
+    assert fake_client.pr_fetches == expected_fetches
+    assert report.flagged_prs == (5,)

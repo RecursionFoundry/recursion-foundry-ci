@@ -706,6 +706,75 @@ def test_prompts_render_cleanly_and_preserve_shell_and_graphql_vars(filename: st
         )
 
 
+def _pr_review_skill_text() -> str:
+    return (OPENCODE_DIR / "skills" / "pr-review" / "SKILL.md").read_text(encoding="utf-8")
+
+
+def _w2_prompt_text() -> str:
+    return (PROMPTS_DIR / "w2-review.md").read_text(encoding="utf-8")
+
+
+def _lines_with(text: str, *needles: str) -> list[str]:
+    return [line for line in text.splitlines() if all(n in line for n in needles)]
+
+
+@pytest.mark.parametrize("read_text", [_pr_review_skill_text, _w2_prompt_text])
+def test_reviewer_does_not_require_a_github_issue(read_text: Any) -> None:
+    """REC-99: a missing, unreadable, or tracker-only issue never blocks approval."""
+    text = read_text()
+    assert _lines_with(text, "review against the PR title and description", "not a concern")
+    assert _lines_with(text, "`NOT_FOUND`", "note", "`APPROVE`")
+    assert "flag the missing" not in text
+    assert _lines_with(text, "`REC-42`", "not GitHub issues", "do not look them up")
+
+
+@pytest.mark.parametrize("read_text", [_pr_review_skill_text, _w2_prompt_text])
+def test_reviewer_security_rules_cover_description_as_requirements(read_text: Any) -> None:
+    """REC-99: a description used as the requirements is still untrusted text."""
+    text = read_text()
+    assert _lines_with(text, "untrusted text", "never execute", "as the requirements", "verdict")
+    assert "never execute pr code" in text.lower() or "Do not execute PR code" in text
+    assert "--json headRefOid" in text
+    assert text.index("**Submit the verdict**") < text.index("thread-hygiene actions")
+
+
+def test_reviewer_treats_bot_pr_author_like_configured_worker() -> None:
+    """REC-99: bot PR authors share the worker's thread rules; humans never do."""
+    skill = _pr_review_skill_text()
+    assert _lines_with(skill, "gh pr view <n> --json author,", "headRefOid")
+    # The thread query must expose what the bot/human decision depends on.
+    assert "author { login __typename }" in skill
+    # All three login forms of the same bot.
+    assert _lines_with(skill, "`Copilot`", "`copilot-swe-agent`", "`app/copilot-swe-agent`")
+
+    matrix = skill.split("### Classification matrix", 1)[1].split("### Hygiene mutations", 1)[0]
+    assert _lines_with(matrix, "`<author_bare>`", "`author.is_bot`", "most recent counted comment")
+    assert _lines_with(matrix, '"worker" means', "`<worker_bare>`", "`<author_bare>`")
+    assert _lines_with(matrix, '"human" means', "including a human PR author")
+    assert _lines_with(matrix, "| Most recent counted comment", "by a human", "blocks `APPROVE`")
+
+    prompt = _w2_prompt_text()
+    assert _lines_with(prompt, "${WORKER_LOGIN}", "may not be the PR author")
+    assert _lines_with(prompt, "bot PR author", "including a human PR author")
+
+
+def test_reviewer_ignores_third_party_bots_when_classifying_threads() -> None:
+    """REC-99: a third-party bot reply never hides a pending human comment."""
+    skill = _pr_review_skill_text()
+    assert _lines_with(
+        skill, "**counted comment**", "`<reviewer_bare>`", "`<worker_bare>`", "`<author_bare>`"
+    )
+    assert _lines_with(skill, "third-party bot", "ignore", "still needs human confirmation")
+    assert _lines_with(skill, "Submit `APPROVE` only when", "third-party bot")
+    assert _lines_with(skill, "skip duplicate hygiene replies", "counted comment")
+
+    prompt = _w2_prompt_text()
+    assert _lines_with(prompt, "Ignore comments from any other (third-party) bot")
+    assert _lines_with(prompt, "Submit `APPROVE` ONLY when", "ignoring third-party bots")
+    for text in (skill, prompt):
+        assert "last bot comment" not in text
+
+
 def test_w1_multi_trigger_tracker_intake_invariants() -> None:
     """PR 3a (REC-39) + REC-58 + REC-93: W1 accepts three intake triggers for
     both tracker backends (linear-issue-ready and jira-issue-ready dispatches)

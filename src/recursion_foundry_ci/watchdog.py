@@ -19,7 +19,11 @@ from recursion_foundry_ci.markers import (
     latest_marker_timestamp,
 )
 from recursion_foundry_ci.mirroring import mirror_tracker_outcome, resolve_tracker_state_config
-from recursion_foundry_ci.preflight import extract_label_names, extract_linked_issue_id
+from recursion_foundry_ci.preflight import (
+    extract_label_names,
+    extract_linked_issue_id,
+    is_pr_admitted,
+)
 from recursion_foundry_ci.recovery import LINEAR_ISSUE_ID_RE
 from recursion_foundry_ci.reviews import latest_substantive_verdict, parse_iso8601_utc
 from recursion_foundry_ci.tracker import (
@@ -250,8 +254,23 @@ def format_watchdog_comment(
     )
 
 
+def _has_loop_state_label(labels: Sequence[str], config: Config) -> bool:
+    return any(lbl in labels for lbl in config.labels.active_or_terminal_loop_labels)
+
+
+def _not_scannable_reason(pr_data: dict[str, Any], config: Config, repo: str) -> str:
+    """Why W6 must ignore this open PR, or "" when it may be stuck."""
+    admission = is_pr_admitted(pr_data, config, repo)
+    if not admission.admitted:
+        return f"not_admitted:{admission.reason}"
+    if _has_loop_state_label(extract_label_names(pr_data), config):
+        return "labels_not_stuck_signature"
+    return ""
+
+
 def evaluate_watchdog_candidate(
     *,
+    repo: str,
     pr_number: int,
     branch: str,
     pr_data: dict[str, Any],
@@ -301,14 +320,12 @@ def evaluate_watchdog_candidate(
     head = pr_data.get("head") if isinstance(pr_data.get("head"), dict) else {}
     head_sha = str(pr_data.get("headRefOid") or head.get("sha") or "")
     labels = extract_label_names(pr_data)
-    label_set = set(labels)
     # REC-88: pure payload derivation (no API call, no failure path) — only
     # the flag comment wording depends on it.
     mergeable_conflicting = _pr_merge_conflict(pr_data)
 
-    if config.labels.ai_pr not in label_set or any(
-        lbl in label_set for lbl in config.labels.active_or_terminal_loop_labels
-    ):
+    skip_reason = _not_scannable_reason(pr_data, config, repo)
+    if skip_reason:
         return WatchdogCandidateEvaluation(
             pr_number=pr_number,
             branch=branch,
@@ -316,7 +333,7 @@ def evaluate_watchdog_candidate(
             should_ensure_label=False,
             should_notify=False,
             reflag=False,
-            reason="labels_not_stuck_signature",
+            reason=skip_reason,
             head_sha=head_sha,
             labels=labels,
             linked_issue_id=linked_issue_id,
@@ -436,7 +453,11 @@ def run_watchdog_scan(
     notify_callback: Any | None = None,
     tracker_client: IssueTrackerClient | None = None,
 ) -> WatchdogScanReport:
-    """Scan open `ai-pr` PRs via `client`, apply flag-only actions if `not dry_run`.
+    """Scan open admitted PRs via `client`, apply flag-only actions if `not dry_run`.
+
+    At most `limits.watchdog_max_prs` PRs are inspected, oldest first. PRs that are
+    not admitted, already carry an active/terminal loop label, or whose latest bot
+    verdict is not CHANGES_REQUESTED do not count.
 
     When `tracker_client` is provided (Linear or Jira backend), each stuck candidate's
     needs-human outcome is mirrored to the linked tracker issue after the
@@ -449,18 +470,19 @@ def run_watchdog_scan(
     cutoff = current_time - timedelta(minutes=config.limits.watchdog_grace_minutes)
     cutoff_iso = cutoff.strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    open_prs = client.list_open_pull_requests(
+    # Server-side filtering is only possible when the label is the sole way in.
+    listing = client.list_open_pull_requests(
         repo,
-        label=config.labels.ai_pr,
-        limit=config.limits.watchdog_max_prs,
+        label=config.labels.ai_pr if config.pr_admission.mode == "label" else None,
     )
 
     candidates: list[WatchdogCandidateEvaluation] = []
     fetch_errors = 0
     mutation_errors = 0
+    pending: list[int] = []
 
-    for item in open_prs:
-        raw_number = item.get("number")
+    for item in listing:
+        raw_number = item.get("number") if isinstance(item, dict) else None
         try:
             pr_number = int(raw_number)  # type: ignore[arg-type]
         except (TypeError, ValueError):
@@ -478,22 +500,33 @@ def run_watchdog_scan(
                 )
             )
             continue
-        head = item.get("head") if isinstance(item.get("head"), dict) else {}
-        branch = str(item.get("headRefName") or head.get("ref") or "")
+        if _has_loop_state_label(extract_label_names(item), config):
+            continue
+        if is_pr_admitted(item, config, repo, check_fork="head" in item).admitted:
+            pending.append(pr_number)
+
+    # Only PRs that still qualify after the full fetch and verdict check (or fail to
+    # fetch) use up `watchdog_max_prs`; otherwise old PRs that never leave the list,
+    # such as labelled forks or approved PRs, would permanently starve newer stuck ones.
+    inspected = 0
+    for pr_number in sorted(pending):
+        if inspected >= config.limits.watchdog_max_prs:
+            break
+        inspected += 1
+        branch = ""
 
         try:
             pr_data = client.get_pull_request(repo, pr_number)
             pr_head = pr_data.get("head") if isinstance(pr_data.get("head"), dict) else {}
             head_sha = str(pr_data.get("headRefOid") or pr_head.get("sha") or "")
-            if not branch:
-                branch = str(pr_data.get("headRefName") or pr_head.get("ref") or "")
+            branch = str(pr_data.get("headRefName") or pr_head.get("ref") or "")
 
             state = str(pr_data.get("state") or "")
             labels = extract_label_names(pr_data)
-            label_set = set(labels)
 
             # Cheap short-circuits before fetching reviews/runs/checks/events/comments.
             if state.strip().lower() != "open":
+                inspected -= 1
                 candidates.append(
                     WatchdogCandidateEvaluation(
                         pr_number=pr_number,
@@ -509,9 +542,9 @@ def run_watchdog_scan(
                 )
                 continue
 
-            if config.labels.ai_pr not in label_set or any(
-                lbl in label_set for lbl in config.labels.active_or_terminal_loop_labels
-            ):
+            skip_reason = _not_scannable_reason(pr_data, config, repo)
+            if skip_reason:
+                inspected -= 1
                 candidates.append(
                     WatchdogCandidateEvaluation(
                         pr_number=pr_number,
@@ -520,7 +553,7 @@ def run_watchdog_scan(
                         should_ensure_label=False,
                         should_notify=False,
                         reflag=False,
-                        reason="labels_not_stuck_signature",
+                        reason=skip_reason,
                         head_sha=head_sha,
                         labels=labels,
                     )
@@ -530,6 +563,7 @@ def run_watchdog_scan(
             reviews = client.list_pr_reviews(repo, pr_number)
             verdict = latest_substantive_verdict(reviews, config.bots.reviewer_login)
             if verdict is not None and verdict.state != "CHANGES_REQUESTED":
+                inspected -= 1
                 candidates.append(
                     WatchdogCandidateEvaluation(
                         pr_number=pr_number,
@@ -557,6 +591,7 @@ def run_watchdog_scan(
             comments = client.list_issue_comments(repo, pr_number)
 
             evaluation = evaluate_watchdog_candidate(
+                repo=repo,
                 pr_number=pr_number,
                 branch=branch,
                 pr_data=pr_data,
@@ -658,7 +693,7 @@ def run_watchdog_scan(
                 )
             )
 
-    scanned = len(open_prs)
+    scanned = len(candidates)
     if scanned > 0 and fetch_errors == scanned:
         raise WatchdogAllFetchesFailedError(
             f"Every candidate PR fetch failed ({fetch_errors}/{scanned}) — "

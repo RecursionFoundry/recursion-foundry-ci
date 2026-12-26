@@ -45,6 +45,9 @@ class FakeGitHubClient:
     issue_events: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
     graphql_responses: list[dict[str, Any]] = field(default_factory=list)
 
+    # Extra raw entries returned by `list_open_pull_requests` ahead of `prs`.
+    malformed_pr_items: list[Any] = field(default_factory=list)
+
     # Error injection maps: method_name -> exception or callable returning exception
     errors: dict[str, Exception] = field(default_factory=dict)
     pr_errors: dict[int, Exception] = field(default_factory=dict)
@@ -56,6 +59,8 @@ class FakeGitHubClient:
     added_labels: list[tuple[str, int, list[str]]] = field(default_factory=list)
     removed_labels: list[tuple[str, int, str]] = field(default_factory=list)
     workflow_run_queries: list[tuple[str | None, str | None]] = field(default_factory=list)
+    pr_list_labels: list[str | None] = field(default_factory=list)
+    pr_fetches: list[int] = field(default_factory=list)
 
     def _maybe_fail(self, method: str) -> None:
         if method in self.errors:
@@ -78,6 +83,7 @@ class FakeGitHubClient:
 
     def get_pull_request(self, repo: str, pr_number: int) -> dict[str, Any]:
         self._maybe_fail("get_pull_request")
+        self.pr_fetches.append(pr_number)
         if pr_number in self.pr_errors:
             raise self.pr_errors[pr_number]
         if pr_number not in self.prs:
@@ -120,10 +126,10 @@ class FakeGitHubClient:
         repo: str,
         *,
         label: str | None = None,
-        limit: int | None = None,
     ) -> list[dict[str, Any]]:
         self._maybe_fail("list_open_pull_requests")
-        items: list[dict[str, Any]] = []
+        self.pr_list_labels.append(label)
+        items: list[dict[str, Any]] = list(self.malformed_pr_items)
         for num in sorted(self.prs.keys()):
             pr = self.prs[num]
             # Include even if caller wants to test live state re-check via a separate `prs` list;
@@ -138,8 +144,11 @@ class FakeGitHubClient:
                 ]
                 if label not in lbls:
                     continue
+                # Label filtering goes through the Issues API, which has no head/base.
+                pr = {k: v for k, v in pr.items() if k not in ("head", "base")}
+                pr["pull_request"] = {}
             items.append(pr)
-        return items[:limit] if limit is not None else items
+        return items
 
     def list_issue_comments(self, repo: str, issue_number: int) -> list[dict[str, Any]]:
         self._maybe_fail("list_issue_comments")

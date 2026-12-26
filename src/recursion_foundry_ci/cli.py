@@ -465,7 +465,7 @@ def _build_parser() -> argparse.ArgumentParser:
     # 10. watchdog-scan
     p_wd = sub.add_parser(
         "watchdog-scan",
-        help="Run W6 flag-only idempotent watchdog scan over open ai-pr PRs.",
+        help="Run W6 flag-only idempotent watchdog scan over open admitted PRs.",
     )
     p_wd.add_argument("--repo", default=None, help="Repository owner/name.")
     p_wd.add_argument(
@@ -904,6 +904,7 @@ def run_cli(
                     "label_approved": config.labels.approved,
                     "label_needs_human": config.labels.needs_human,
                     "label_workflow_changes": config.labels.workflow_changes,
+                    "pr_admission_mode": config.pr_admission.mode,
                     # Tracker wiring consumed by the Phase-3 Linear intake and
                     # mirroring workflows (no-op gates when backend is the
                     # default "github").
