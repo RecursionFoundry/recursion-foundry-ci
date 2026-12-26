@@ -78,6 +78,12 @@ class PrPreflightResult:
         }
 
 
+@dataclass(frozen=True)
+class PrAdmission:
+    admitted: bool
+    reason: str
+
+
 def extract_label_names(obj: dict[str, Any]) -> tuple[str, ...]:
     """Extract label names from a GitHub issue or PR payload."""
     raw = obj.get("labels") or []
@@ -192,6 +198,51 @@ def _repo_full_name(ref_obj: dict[str, Any] | None) -> str:
         if isinstance(full_name, str):
             return full_name.strip().lower()
     return ""
+
+
+def is_fork_pr(pr: dict[str, Any], repo: str) -> bool:
+    """True when a REST PR's head is outside its base repo; a deleted head repo counts as a fork."""
+    head_repo = _repo_full_name(pr.get("head"))
+    base_repo = _repo_full_name(pr.get("base")) or repo.strip().lower()
+    return (not head_repo) or (head_repo != base_repo)
+
+
+def is_pr_admitted(
+    pr: dict[str, Any],
+    config: Config,
+    repo: str,
+    *,
+    check_fork: bool = True,
+) -> PrAdmission:
+    """Apply the `[pr_admission]` policy to a REST PR payload (no API calls).
+
+    Pass `check_fork=False` only to pre-filter Issues API payloads, which carry
+    no `head`; the fork check must then be repeated on the full PR payload.
+    """
+    policy = config.pr_admission
+    labels = extract_label_names(pr)
+    user = pr.get("user")
+    login = user.get("login") if isinstance(user, dict) else None
+    author = login.strip() if isinstance(login, str) else ""
+
+    if pr.get("draft") is True and not policy.include_drafts:
+        return PrAdmission(False, "pr_is_draft")
+    if check_fork and not config.repo.allow_fork_prs and is_fork_pr(pr, repo):
+        return PrAdmission(False, "fork_pr_disallowed")
+    if author and author.lower() == config.bots.reviewer_login.lower():
+        # GitHub forbids approving your own PR, so the loop could never finish.
+        return PrAdmission(False, f"author_is_reviewer:{author}")
+    for label in policy.exclude_labels:
+        if label in labels:
+            return PrAdmission(False, f"excluded_label:{label}")
+
+    if policy.mode == "same_repo" or config.labels.ai_pr in labels:
+        return PrAdmission(True, "ok")
+    if policy.mode == "authors":
+        if author and author.lower() in {a.lower() for a in policy.allowed_authors}:
+            return PrAdmission(True, "ok")
+        return PrAdmission(False, f"author_not_allowed:{author or 'unknown'}")
+    return PrAdmission(False, f"missing_label:{config.labels.ai_pr}")
 
 
 def check_issue_preflight(
@@ -342,13 +393,13 @@ def check_pr_preflight(
     require_ai_pr: bool = False,
     tracker_client: IssueTrackerClient | None = None,
 ) -> PrPreflightResult:
-    """Live-API PR guard covering fork-PR rejection, terminal labels, and workflow-changes.
+    """Live-API PR guard covering admission, terminal labels, and workflow-changes.
 
-    Checks:
-    1. Same-repo fork-PR gate (`head.repo.full_name == base.repo.full_name`) unless
-       `config.repo.allow_fork_prs` is True. Missing `head.repo` (deleted fork) is
-       treated as a fork and rejected fail-closed.
-    2. Optional `ai_pr` membership check when `require_ai_pr=True`.
+    Checks, after requiring an open PR:
+    1. `[pr_admission]` policy (`is_pr_admitted`): drafts, forks, reviewer-authored
+       PRs, excluded labels, and the admission mode — returns `blocked=True`,
+       `escalate=False`, before any linked-issue lookup.
+    2. `ai_pr` membership in every mode when `require_ai_pr=True`.
     3. Terminal/blocking labels (`needs_human`, `approved`) — returns `blocked=True`,
        `escalate=False` (silent skip).
     4. `workflow_changes` on the PR OR on the linked issue parsed from
@@ -379,45 +430,23 @@ def check_pr_preflight(
             reason=f"pr_not_open:{pr_state}",
             labels=labels,
         )
-    if pr.get("draft") is True:
-        return PrPreflightResult(
-            pr_number=pr_number,
-            proceed=False,
-            blocked=True,
-            escalate=False,
-            reason="pr_is_draft",
-            labels=labels,
-        )
 
     head = pr.get("head") if isinstance(pr.get("head"), dict) else {}
-    base = pr.get("base") if isinstance(pr.get("base"), dict) else {}
     head_ref = str(head.get("ref") or "")
     head_sha = str(head.get("sha") or "")
 
-    head_repo = _repo_full_name(head)
-    base_repo = _repo_full_name(base) or repo.strip().lower()
-    is_fork = (not head_repo) or (head_repo != base_repo)
+    is_fork = is_fork_pr(pr, repo)
 
-    if is_fork and not config.repo.allow_fork_prs:
+    admission = is_pr_admitted(pr, config, repo)
+    if admission.admitted and require_ai_pr and config.labels.ai_pr not in label_set:
+        admission = PrAdmission(False, f"missing_label:{config.labels.ai_pr}")
+    if not admission.admitted:
         return PrPreflightResult(
             pr_number=pr_number,
             proceed=False,
             blocked=True,
             escalate=False,
-            reason="fork_pr_disallowed",
-            labels=labels,
-            head_ref=head_ref,
-            head_sha=head_sha,
-            is_fork=True,
-        )
-
-    if require_ai_pr and config.labels.ai_pr not in label_set:
-        return PrPreflightResult(
-            pr_number=pr_number,
-            proceed=False,
-            blocked=True,
-            escalate=False,
-            reason=f"missing_label:{config.labels.ai_pr}",
+            reason=admission.reason,
             labels=labels,
             head_ref=head_ref,
             head_sha=head_sha,

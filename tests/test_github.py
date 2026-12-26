@@ -242,3 +242,46 @@ def test_self_referential_pagination_link_fails_closed(
 def test_empty_token_rejected() -> None:
     with pytest.raises(GitHubAPIError, match="token is required"):
         UrllibGitHubClient(token="   ")
+
+
+def test_list_open_pull_requests_by_label_drops_plain_issues(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[str] = []
+    malformed = {"number": None, "pull_request": {}}
+
+    def fake_open(req: Any) -> _FakeResponse:
+        seen.append(req.full_url)
+        return _FakeResponse([{"number": 1}, {"number": 2, "pull_request": {}}, malformed, None])
+
+    client = UrllibGitHubClient(token="test-token")
+    monkeypatch.setattr(client, "_open", fake_open)
+    # Malformed entries stay, so the watchdog can report them.
+    assert client.list_open_pull_requests("org/repo", label="ai-pr") == [
+        {"number": 2, "pull_request": {}},
+        malformed,
+        None,
+    ]
+    assert seen[0].startswith("https://api.github.com/repos/org/repo/issues?")
+    assert "labels=ai-pr" in seen[0]
+    assert "sort=created&direction=asc" in seen[0]
+
+
+def test_list_open_pull_requests_without_label_uses_pulls_and_paginates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[str] = []
+
+    def fake_open(req: Any) -> _FakeResponse:
+        seen.append(req.full_url)
+        if len(seen) == 1:
+            link = '<https://api.github.com/repos/org/repo/pulls?page=2>; rel="next"'
+            return _FakeResponse([{"number": 1}], headers={"Link": link})
+        return _FakeResponse([{"number": 2}])
+
+    client = UrllibGitHubClient(token="test-token")
+    monkeypatch.setattr(client, "_open", fake_open)
+    items = client.list_open_pull_requests("org/repo")
+    assert [item["number"] for item in items] == [1, 2]
+    assert seen[0].startswith("https://api.github.com/repos/org/repo/pulls?")
+    assert "labels=" not in seen[0]

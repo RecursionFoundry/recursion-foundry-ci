@@ -14,6 +14,7 @@ from typing import Any
 DEFAULT_CONFIG_FILENAME = ".agentic-ci.toml"
 VALID_HITL_BACKENDS = frozenset({"github_comment", "slack", "telegram", "webhook", "noop"})
 VALID_TRACKER_BACKENDS = frozenset({"github", "linear", "jira"})
+VALID_PR_ADMISSION_MODES = frozenset({"label", "authors", "same_repo"})
 # Jira state *categories* (the coarse Jira Cloud tri-state whose JQL mapping is
 # configurable per workspace). Intake eligibility narrows to these; lowercase
 # canonical keys only.
@@ -86,6 +87,17 @@ class LabelsConfig:
             self.needs_human,
             self.approved,
         )
+
+
+@dataclass(frozen=True)
+class PrAdmissionConfig:
+    """Which open PRs may enter the W2-W6 loop."""
+
+    mode: str = "label"
+    # REST `user.login` values, compared case-insensitively.
+    allowed_authors: tuple[str, ...] = ()
+    include_drafts: bool = False
+    exclude_labels: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -198,6 +210,7 @@ class Config:
     repo: RepoConfig = field(default_factory=RepoConfig)
     bots: BotsConfig = field(default_factory=BotsConfig)
     labels: LabelsConfig = field(default_factory=LabelsConfig)
+    pr_admission: PrAdmissionConfig = field(default_factory=PrAdmissionConfig)
     checks: ChecksConfig = field(default_factory=ChecksConfig)
     limits: LimitsConfig = field(default_factory=LimitsConfig)
     security: SecurityConfig = field(default_factory=SecurityConfig)
@@ -212,6 +225,8 @@ class Config:
         raw = asdict(self)
         # Convert tuples to lists for clean JSON output.
         raw["labels"]["container_labels"] = list(self.labels.container_labels)
+        raw["pr_admission"]["allowed_authors"] = list(self.pr_admission.allowed_authors)
+        raw["pr_admission"]["exclude_labels"] = list(self.pr_admission.exclude_labels)
         raw["checks"]["required"] = list(self.checks.required)
         raw["checks"]["green_conclusions"] = list(self.checks.green_conclusions)
         raw["security"]["protected_paths"] = list(self.security.protected_paths)
@@ -392,6 +407,7 @@ def parse_config(data: dict[str, Any]) -> Config:
         "repo",
         "bots",
         "labels",
+        "pr_admission",
         "checks",
         "limits",
         "security",
@@ -478,6 +494,41 @@ def parse_config(data: dict[str, Any]) -> Config:
                 f"[labels].{label_field} must not contain a comma (the GitHub "
                 f"issues-label API filter is comma-separated), got {label_value!r}"
             )
+
+    admission_raw = _expect_section(data, "pr_admission")
+    _check_unknown_keys(
+        admission_raw,
+        {"mode", "allowed_authors", "include_drafts", "exclude_labels"},
+        "pr_admission",
+    )
+    pr_admission = PrAdmissionConfig(
+        mode=_expect_str(admission_raw, "mode", "label", "pr_admission"),
+        allowed_authors=_expect_str_list(admission_raw, "allowed_authors", (), "pr_admission"),
+        include_drafts=_expect_bool(admission_raw, "include_drafts", False, "pr_admission"),
+        exclude_labels=_expect_str_list(admission_raw, "exclude_labels", (), "pr_admission"),
+    )
+    if pr_admission.mode not in VALID_PR_ADMISSION_MODES:
+        valid = ", ".join(sorted(VALID_PR_ADMISSION_MODES))
+        raise ConfigError(
+            f"[pr_admission].mode must be one of ({valid}), got {pr_admission.mode!r}"
+        )
+    if pr_admission.mode == "authors" and not pr_admission.allowed_authors:
+        raise ConfigError(
+            '[pr_admission].allowed_authors must list at least one login when mode = "authors"'
+        )
+    if pr_admission.mode != "authors" and pr_admission.allowed_authors:
+        raise ConfigError(
+            '[pr_admission].allowed_authors is only valid when mode = "authors", '
+            f"got mode = {pr_admission.mode!r}"
+        )
+    # The loop sets these labels itself, so excluding one would silently stall
+    # every PR as soon as it reached that state.
+    excluded_loop_labels = [lbl for lbl in pr_admission.exclude_labels if lbl in labels.loop_labels]
+    if excluded_loop_labels:
+        raise ConfigError(
+            "[pr_admission].exclude_labels must not contain loop-state labels from [labels]: "
+            f"{', '.join(excluded_loop_labels)}"
+        )
 
     checks_raw = _expect_section(data, "checks")
     _check_unknown_keys(
@@ -787,6 +838,7 @@ def parse_config(data: dict[str, Any]) -> Config:
         repo=repo,
         bots=bots,
         labels=labels,
+        pr_admission=pr_admission,
         checks=checks,
         limits=limits,
         security=security,

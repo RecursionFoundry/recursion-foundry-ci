@@ -61,7 +61,6 @@ class GitHubClient(Protocol):
         repo: str,
         *,
         label: str | None = None,
-        limit: int | None = None,
     ) -> list[dict[str, Any]]: ...
 
     def list_issue_comments(self, repo: str, issue_number: int) -> list[dict[str, Any]]: ...
@@ -345,26 +344,17 @@ class UrllibGitHubClient:
         repo: str,
         *,
         label: str | None = None,
-        limit: int | None = None,
     ) -> list[dict[str, Any]]:
-        if label:
-            # Issues API supports server-side label filtering AND honors
-            # max_items during pagination, so the watchdog listing is bounded by
-            # `limit` items instead of fetching every open PR in the repo (with
-            # a plain cap, a repo with more open PRs than the page budget would
-            # fail the watchdog permanently). Callers that need the head ref
-            # (watchdog) re-fetch each candidate PR individually.
-            return self._paginate_list(
-                f"repos/{repo}/issues",
-                params={"state": "open", "labels": label, "per_page": 100},
-                max_items=limit,
-            )
+        # Oldest first, so a PR opened mid-pagination cannot shift later pages
+        # and return the same PR twice.
+        params = {"state": "open", "sort": "created", "direction": "asc", "per_page": 100}
+        if not label:
+            return self._paginate_list(f"repos/{repo}/pulls", params=params)
 
-        return self._paginate_list(
-            f"repos/{repo}/pulls",
-            params={"state": "open", "per_page": 100},
-            max_items=limit,
-        )
+        # Only the Issues API filters by label server-side. Its payload has no
+        # `head`, and it also returns plain issues, which are dropped here.
+        items = self._paginate_list(f"repos/{repo}/issues", params={**params, "labels": label})
+        return [item for item in items if not isinstance(item, dict) or "pull_request" in item]
 
     def list_issue_comments(self, repo: str, issue_number: int) -> list[dict[str, Any]]:
         return self._paginate_list(f"repos/{repo}/issues/{issue_number}/comments")

@@ -307,7 +307,11 @@ def _seed_stuck_pr(gh: FakeGitHubClient, pr_number: int, ident: str = "PROJ-43")
     gh.prs[pr_number] = {
         "number": pr_number,
         "state": "OPEN",
-        "head": {"ref": f"agent/issue-{ident}", "sha": f"sha-{pr_number}"},
+        "head": {
+            "ref": f"agent/issue-{ident}",
+            "sha": f"sha-{pr_number}",
+            "repo": {"full_name": "org/repo"},
+        },
         "labels": [{"name": "ai-pr"}],
     }
     gh.reviews[pr_number] = [

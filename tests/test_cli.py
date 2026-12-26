@@ -2741,7 +2741,7 @@ def test_cli_jira_watchdog_scan_orphan_sweep_and_failures(
     fake_client.prs[88] = {
         "number": 88,
         "state": "OPEN",
-        "head": {"ref": "agent/PROJ-42", "sha": "sha-88"},
+        "head": {"ref": "agent/PROJ-42", "sha": "sha-88", "repo": {"full_name": "org/repo"}},
         "labels": [{"name": "ai-pr"}],
     }
     fake_client.reviews[88] = _cr_reviews("2026-10-10T06:00:00Z")
@@ -2831,3 +2831,106 @@ def test_cli_jira_tracker_api_errors_fail_closed_exit_1(
         assert code == 1, (argv, err)
         assert "ERROR:" in err, argv
         assert "Traceback" not in err, argv
+
+
+def test_cli_validate_config_emits_pr_admission(tmp_path: Path) -> None:
+    cfg = tmp_path / "admission.toml"
+    cfg.write_text(
+        '[checks]\nrequired = ["Guardrails"]\n'
+        '[pr_admission]\nmode = "authors"\nallowed_authors = ["Copilot"]\n',
+        encoding="utf-8",
+    )
+    gh_out = tmp_path / "out.txt"
+    code, stdout, stderr = _invoke(
+        ["--config", str(cfg), "--github-output", str(gh_out), "validate-config"]
+    )
+    assert code == 0, stderr
+    assert json.loads(stdout)["config"]["pr_admission"]["allowed_authors"] == ["Copilot"]
+    assert "pr_admission_mode=authors\n" in gh_out.read_text(encoding="utf-8")
+
+
+def test_cli_pr_commands_need_no_tracker_section_or_credentials(
+    fake_client: FakeGitHubClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """REC-99: without `[tracker]`, PR workflows run with no tracker at all."""
+    import recursion_foundry_ci.cli as cli_mod
+
+    for name in ("LINEAR_API_KEY", "JIRA_EMAIL", "JIRA_API_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+
+    calls: list[str] = []
+    monkeypatch.setattr(cli_mod, "run_orphan_sweep", lambda *_a, **_k: calls.append("sweep"))
+    monkeypatch.setattr(cli_mod, "create_issue_tracker", lambda *_a, **_k: calls.append("tracker"))
+
+    cfg = tmp_path / "no-tracker.toml"
+    cfg.write_text('[checks]\nrequired = ["Guardrails"]\n', encoding="utf-8")
+    fake_client.prs[5] = {
+        "number": 5,
+        "state": "open",
+        "labels": [{"name": "ai-pr"}],
+        # Looks like a Linear/Jira branch, but no tracker is configured.
+        "head": {"ref": "agent/issue-REC-42", "sha": "sha-5", "repo": {"full_name": "org/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+    }
+
+    code, out, err = _invoke(
+        ["--config", str(cfg), "preflight-pr", "--repo", "org/repo", "--pr", "5"],
+        client=fake_client,
+    )
+    assert code == 0, err
+    assert json.loads(out)["proceed"] is True
+
+    code, out, err = _invoke(
+        ["--config", str(cfg), "watchdog-scan", "--repo", "org/repo"], client=fake_client
+    )
+    assert code == 0, err
+    report = json.loads(out)
+    assert report["flagged_prs"] == [5]
+    assert report["orphan_sweep"] is None
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"draft": True},
+        {"labels": [{"name": "ai-approved"}]},
+        {"labels": [{"name": "ai-pr"}, {"name": "ai-approved"}, {"name": "wip"}]},
+    ],
+)
+def test_cli_ci_gate_never_processes_non_admitted_pr(
+    fake_client: FakeGitHubClient, tmp_path: Path, overrides: dict[str, object]
+) -> None:
+    """The stale-`ai-approved` override must not rescue a PR rejected by admission."""
+    cfg = tmp_path / "gate.toml"
+    cfg.write_text(
+        '[checks]\nrequired = ["Guardrails"]\n[pr_admission]\nexclude_labels = ["wip"]\n',
+        encoding="utf-8",
+    )
+    fake_client.prs[5] = {
+        "number": 5,
+        "state": "open",
+        "labels": [{"name": "ai-pr"}, {"name": "ai-approved"}],
+        "head": {"ref": "feature/x", "sha": "sha-new", "repo": {"full_name": "org/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+        **overrides,
+    }
+    fake_client.commits["sha-new"] = {"commit": {"committer": {"date": "2026-10-01T02:00:00Z"}}}
+
+    code, out, err = _invoke(
+        ["--config", str(cfg), "preflight-pr", "--repo", "org/repo", "--pr", "5"],
+        client=fake_client,
+    )
+    assert code == 0, err
+    preflight = json.loads(out)
+    args = ["--config", str(cfg), "decide-ci-gate", "--repo", "org/repo", "--pr", "5"]
+    args += ["--run-sha", "sha-new", "--preflight-proceed", str(preflight["proceed"]).lower()]
+    args += ["--preflight-reason", preflight["reason"]]
+    args += ["--preflight-head-sha", preflight["head_sha"]]
+    args += ["--preflight-labels", json.dumps(preflight["labels"])]
+    code, out, err = _invoke(args, client=fake_client)
+    assert code == 0, err
+    gate = json.loads(out)
+    assert gate["stale_run"] is False
+    assert gate["approved_stale"] is True
+    assert gate["process_ci"] is False
