@@ -748,14 +748,31 @@ def test_reviewer_treats_bot_pr_author_like_configured_worker() -> None:
     assert _lines_with(skill, "`Copilot`", "`copilot-swe-agent`", "`app/copilot-swe-agent`")
 
     matrix = skill.split("### Classification matrix", 1)[1].split("### Hygiene mutations", 1)[0]
-    assert _lines_with(matrix, "`<author_bare>`", "`author.is_bot`", "most recent commenter")
+    assert _lines_with(matrix, "`<author_bare>`", "`author.is_bot`", "most recent counted comment")
     assert _lines_with(matrix, '"worker" means', "`<worker_bare>`", "`<author_bare>`")
     assert _lines_with(matrix, '"human" means', "including a human PR author")
-    assert _lines_with(matrix, "Human commented after last bot comment", "blocks `APPROVE`")
+    assert _lines_with(matrix, "| Most recent counted comment", "by a human", "blocks `APPROVE`")
 
     prompt = _w2_prompt_text()
     assert _lines_with(prompt, "${WORKER_LOGIN}", "may not be the PR author")
     assert _lines_with(prompt, "bot PR author", "including a human PR author")
+
+
+def test_reviewer_ignores_third_party_bots_when_classifying_threads() -> None:
+    """REC-99: a third-party bot reply never hides a pending human comment."""
+    skill = _pr_review_skill_text()
+    assert _lines_with(
+        skill, "**counted comment**", "`<reviewer_bare>`", "`<worker_bare>`", "`<author_bare>`"
+    )
+    assert _lines_with(skill, "third-party bot", "ignore", "still needs human confirmation")
+    assert _lines_with(skill, "Submit `APPROVE` only when", "third-party bot")
+    assert _lines_with(skill, "skip duplicate hygiene replies", "counted comment")
+
+    prompt = _w2_prompt_text()
+    assert _lines_with(prompt, "Ignore comments from any other (third-party) bot")
+    assert _lines_with(prompt, "Submit `APPROVE` ONLY when", "ignoring third-party bots")
+    for text in (skill, prompt):
+        assert "last bot comment" not in text
 
 
 def test_w1_multi_trigger_tracker_intake_invariants() -> None:
