@@ -26,6 +26,7 @@ from recursion_foundry_ci.preflight import (
     check_issue_preflight,
     check_pr_preflight,
     extract_label_names,
+    is_pr_admitted,
 )
 from recursion_foundry_ci.prompts import (
     PromptRenderError,
@@ -393,6 +394,15 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=0,
         help="Primary reviewer process exit code (0 enables free Tier 1 in-job retry).",
+    )
+    p_nv.add_argument(
+        "--after-review-id",
+        default=None,
+        help=(
+            "Count only verdicts newer than this review id (`latest_verdict_id` from "
+            "review-state, read before the reviewer started; 0 if there was none). "
+            "Empty means that read failed, so no verdict counts."
+        ),
     )
     p_nv.add_argument(
         "--in-job-retry-attempted",
@@ -1054,6 +1064,7 @@ def run_cli(
                 "bot_changes_requested_rounds": bot_rounds,
                 "round_limit_reached": bot_rounds >= config.limits.review_round_limit,
                 "latest_substantive_verdict": verdict.to_dict() if verdict else None,
+                "latest_verdict_id": verdict.review_id if verdict else 0,
                 "approval_fresh": approval_fresh,
                 "approved_label_stale": approved_label_stale,
                 "head_committed_at": head_committed_at,
@@ -1097,14 +1108,35 @@ def run_cli(
             return 0
 
         if args.command == "decide-no-verdict":
+            baseline: str | None = args.after_review_id
+            if baseline and not (baseline.isascii() and baseline.isdigit()):
+                raise ValueError(f"--after-review-id must be a review id, got {baseline!r}")
             repo = _resolve_repo(args.repo)
             gh = get_client()
             reviews = gh.list_pr_reviews(repo, args.pr)
             comments = gh.list_issue_comments(repo, args.pr)
-            verdict_present = has_verdict_for_sha(
-                reviews, config.bots.reviewer_login, args.head_sha
+            # An empty baseline means the reviewer never started (fail-closed).
+            verdict_present = baseline != "" and has_verdict_for_sha(
+                reviews,
+                config.bots.reviewer_login,
+                args.head_sha,
+                after_review_id=int(baseline) if baseline else None,
             )
+            blocked_by = ""
+            if not verdict_present:
+                pr_obj = gh.get_pull_request(repo, args.pr)
+                live_labels = extract_label_names(pr_obj)
+                admission = is_pr_admitted(pr_obj, config, repo)
+                if str(pr_obj.get("state") or "").lower() != "open":
+                    blocked_by = "not_open"
+                elif config.labels.needs_human in live_labels:
+                    blocked_by = f"labeled:{config.labels.needs_human}"
+                elif config.labels.approved in live_labels:
+                    blocked_by = f"labeled:{config.labels.approved}"
+                elif not admission.admitted:
+                    blocked_by = f"not_admitted:{admission.reason}"
             decision = decide_no_verdict_recovery(
+                blocked_by=blocked_by,
                 has_verdict=verdict_present,
                 primary_exit_code=args.primary_exit_code,
                 in_job_retry_attempted=args.in_job_retry_attempted,

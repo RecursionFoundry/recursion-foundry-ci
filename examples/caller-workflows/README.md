@@ -14,7 +14,7 @@ for the full adoption and upgrade story.
 | Directory | Workflows | For |
 | --- | --- | --- |
 | [`full/`](full/) | W1, poller, W2, W3, W4, W5, W6 | Repositories adopting the complete issue → reviewed-PR loop with Linear/Jira/GitHub-Issues intake. |
-| [`standalone-review/`](standalone-review/) | W2, W3, W4, W5, W6 | Repositories that only want the verification & review harness on PRs opened by **any** agent (no W1, no tracker intake, no scheduled poller). A minimal review-only install is **W2 + W6**, where W6 accepts approved PRs without `ai-approved` (add W4 for SHA-exact `ai-approved` stamping — it requires the Worker App key for the `ai-approved` label stamp, REC-87). |
+| [`standalone-review/`](standalone-review/) | W2, W3, W4, W5, W6 | Repositories that only want the verification & review harness on PRs opened by **any** agent (no W1, no tracker intake, no scheduled poller). A minimal review-only install is **W2 + W6**, where W6 accepts approved PRs without `ai-approved` and leaves PRs with requested changes to their author (add W4 for SHA-exact `ai-approved` stamping — it requires the Worker App key for the `ai-approved` label stamp, REC-87). |
 
 ## Adoption checklist
 

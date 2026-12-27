@@ -286,6 +286,10 @@ jobs:
         run: |
           set -euo pipefail
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_requested }}" --method DELETE 2>/dev/null || true
+          # Also drop a pending label left by an earlier run. Re-adding a label
+          # that is already on creates no event, and W6 has no other sign of a
+          # manually dispatched review, so it would flag the PR mid-review.
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_pending }}" --method DELETE 2>/dev/null || true
 
       # REC-88 Option A (fail-closed escalation): an unmergeable PR can never
       # be reviewed. Consume the trigger label, escalate to needs-human
@@ -401,6 +405,34 @@ jobs:
           ref: ${{ steps.preflight.outputs.head_sha }}
           path: _pr_worktree
           persist-credentials: false
+
+      # A re-review of an unchanged commit already has a verdict on that commit.
+      # Record the newest one before the agent starts, so the recovery steps only
+      # accept a verdict from this run. If this step fails, the output is empty
+      # and no verdict counts.
+      - name: Record the latest verdict before this review
+        id: baseline
+        if: steps.preflight.outputs.proceed == 'true' && steps.wait-ci.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ steps.ctx.outputs.pr_number }}
+          HEAD_SHA: ${{ steps.preflight.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if rf-ci --config "$RF_CI_CONFIG" --github-output "$GITHUB_OUTPUT" \
+              review-state --repo "$GH_REPO" --pr "$PR_NUMBER" --head-sha "$HEAD_SHA"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            sleep 10
+          done
+          if ! grep -q '^latest_verdict_id=' "$GITHUB_OUTPUT"; then
+            echo "::error::rf-ci is older than this workflow: set control-plane-ref to the same SHA as the reusable workflow." >&2
+            exit 1
+          fi
 
       - name: Mark review in progress
         if: steps.preflight.outputs.proceed == 'true' && steps.wait-ci.outcome == 'success'
@@ -521,6 +553,7 @@ jobs:
           PR_NUMBER: ${{ steps.ctx.outputs.pr_number }}
           HEAD_SHA: ${{ steps.preflight.outputs.head_sha }}
           PRIMARY_OUTCOME: ${{ steps.reviewer.outcome }}
+          BASELINE_REVIEW_ID: ${{ steps.baseline.outputs.latest_verdict_id }}
         run: |
           set -euo pipefail
           EXIT_CODE=1
@@ -532,7 +565,8 @@ jobs:
             --repo "$GH_REPO" \
             --pr "$PR_NUMBER" \
             --head-sha "$HEAD_SHA" \
-            --primary-exit-code "$EXIT_CODE"
+            --primary-exit-code "$EXIT_CODE" \
+            --after-review-id "$BASELINE_REVIEW_ID"
 
       # Tier 1 free in-job retry when primary reviewer exited 0 without posting a verdict.
       - name: Run reviewer agent (Tier 1 in-job retry)
@@ -660,6 +694,7 @@ jobs:
           PR_NUMBER: ${{ steps.ctx.outputs.pr_number }}
           HEAD_SHA: ${{ steps.preflight.outputs.head_sha }}
           PRIMARY_OUTCOME: ${{ steps.reviewer.outcome }}
+          BASELINE_REVIEW_ID: ${{ steps.baseline.outputs.latest_verdict_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           # REC-41 outcome mirroring (see the workflow-changes escalation).
           LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
@@ -685,6 +720,7 @@ jobs:
             --pr "$PR_NUMBER"
             --head-sha "$HEAD_SHA"
             --primary-exit-code "$EXIT_CODE"
+            --after-review-id "$BASELINE_REVIEW_ID"
             --in-job-retry-attempted)
           if [ -n "$RETRY_TOKEN" ]; then
             CMD+=(--retry-token-available)
@@ -694,10 +730,10 @@ jobs:
           ACTION="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["action"])' <<< "$DECISION_JSON")"
           NEXT_ATTEMPT="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["next_attempt"])' <<< "$DECISION_JSON")"
           MAX_RETRIES="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["max_retries"])' <<< "$DECISION_JSON")"
-          ALREADY_ESCALATED="$(python3 -c 'import json,sys; print(str(json.load(sys.stdin)["already_escalated"]).lower())' <<< "$DECISION_JSON")"
+          REASON="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["reason"])' <<< "$DECISION_JSON")"
           MARKER="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["marker"])' <<< "$DECISION_JSON")"
 
-          if [ "$ACTION" = "none" ]; then
+          if [ "$REASON" = "verdict_present" ]; then
             echo "Substantive verdict confirmed for ${HEAD_SHA}."
             exit 0
           fi
@@ -705,17 +741,21 @@ jobs:
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_pending }}" --method DELETE 2>/dev/null || true
 
           case "$ACTION" in
+            none)
+              echo "No live verdict for ${HEAD_SHA}, but the PR left the review loop (${REASON}); nothing to retry."
+              ;;
+
             escalate)
               gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_needs_human }}"
-              if [ "$ALREADY_ESCALATED" != "true" ]; then
-                gh pr comment "$PR_NUMBER" --body "${MARKER}
+              # A PR that still has needs-human never gets here, so this is a new
+              # escalation even if an earlier one was already announced.
+              gh pr comment "$PR_NUMBER" --body "${MARKER}
           Automated review produced no verdict for \`${HEAD_SHA}\` after ${MAX_RETRIES} retries. Please take over review manually.
 
           Run: ${RUN_URL}"
-                rf-ci --config "$RF_CI_CONFIG" hitl-notify \
-                  "PR #${PR_NUMBER}: automated review produced no verdict after ${MAX_RETRIES} retries. Human takeover required." \
-                  --repo "$GH_REPO" --issue "$PR_NUMBER" || true
-              fi
+              rf-ci --config "$RF_CI_CONFIG" hitl-notify \
+                "PR #${PR_NUMBER}: automated review produced no verdict after ${MAX_RETRIES} retries. Human takeover required." \
+                --repo "$GH_REPO" --issue "$PR_NUMBER" || true
               rf-ci --config "$RF_CI_CONFIG" tracker-mirror-outcome \
                 --issue "$LINKED_ISSUE_ID" --outcome needs-human \
                 --pr "$PR_NUMBER" --pr-url "$PR_URL" \

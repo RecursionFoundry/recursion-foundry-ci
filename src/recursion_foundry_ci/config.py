@@ -82,10 +82,10 @@ class LabelsConfig:
     def watchdog_skip_labels(self) -> tuple[str, ...]:
         """Loop labels that always make W6 skip a PR.
 
-        W6 also checks PRs labelled `approved` (an approval must still back it) or
-        `review_pending` (it stays behind when W4 never runs).
+        The others can be left behind: `approved` without an approval backing it,
+        `review_pending` when W3 or W4 never runs, `review_requested` when W2 dies early.
         """
-        return (self.review_requested, self.needs_human)
+        return (self.needs_human,)
 
 
 @dataclass(frozen=True)

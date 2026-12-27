@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from recursion_foundry_ci.cli import run_cli, write_github_outputs
+from recursion_foundry_ci.config import load_config
 from recursion_foundry_ci.jira import JiraAPIError, JiraAuthError, JiraNotFoundError
 from recursion_foundry_ci.linear import LinearAPIError, LinearNotFoundError
 from recursion_foundry_ci.markers import MARKER_DEFERRED_WORKFLOWS
@@ -2935,3 +2936,87 @@ def test_cli_ci_gate_never_processes_non_admitted_pr(
     assert gate["stale_run"] is False
     assert gate["approved_stale"] is True
     assert gate["process_ci"] is False
+
+
+@pytest.mark.parametrize("old_state", ["CHANGES_REQUESTED", "APPROVED"])
+def test_re_review_of_same_commit_needs_a_new_verdict(tmp_path: Path, old_state: str) -> None:
+    """REC-111: a re-review that dies is retried and escalated like a first review."""
+    cfg = Path(__file__).parent.parent / ".agentic-ci.toml"
+    reviewer = load_config(cfg).bots.reviewer_login
+
+    def review(review_id: int, state: str) -> dict[str, object]:
+        return {
+            "id": review_id,
+            "user": {"login": reviewer},
+            "state": state,
+            "commit_id": "sha-7",
+            "submitted_at": f"2026-10-01T10:00:{review_id % 60:02d}Z",
+        }
+
+    gh = FakeGitHubClient()
+    repo_ref = {"repo": {"full_name": "org/repo"}}
+    gh.prs[7] = pr = {
+        "number": 7,
+        "state": "open",
+        "head": {"sha": "sha-7", **repo_ref},
+        "base": repo_ref,
+        "labels": [{"name": "ai-pr"}],
+    }
+
+    def run(command: str, *args: str) -> dict[str, object]:
+        argv = ["--config", str(cfg), command, "--repo", "org/repo", "--pr", "7", *args]
+        code, out, err = _invoke(argv, client=gh)
+        assert code == 0, err
+        return json.loads(out)
+
+    def decide(baseline: object, *args: str) -> object:
+        extra = ("--head-sha", "sha-7", "--after-review-id", str(baseline), *args)
+        return run("decide-no-verdict", *extra)["action"]
+
+    assert run("review-state", "--head-sha", "sha-7")["latest_verdict_id"] == 0
+    gh.reviews[7] = [review(10, old_state)]
+    baseline = run("review-state", "--head-sha", "sha-7")["latest_verdict_id"]
+    assert baseline == 10
+
+    retried = ("--primary-exit-code", "1", "--in-job-retry-attempted", "--retry-token-available")
+    assert decide(baseline) == "in_job_retry"
+    assert decide(baseline, *retried) == "retrigger"
+    gh.comments[7] = [
+        {"body": "<!-- ai-review-attempt -->", "user": {"login": "github-actions[bot]"}}
+    ] * 2
+    assert decide(baseline, *retried) == "escalate"
+
+    # W2 reads the baseline from the step output, where "0" and "" differ.
+    output = tmp_path / "out"
+    gh.reviews[7] = []
+    argv = ["--config", str(cfg), "--github-output", str(output), "review-state"]
+    assert _invoke([*argv, "--repo", "org/repo", "--pr", "7"], client=gh)[0] == 0
+    assert "latest_verdict_id=0" in output.read_text(encoding="utf-8").splitlines()
+    gh.reviews[7] = [review(10, old_state)]
+
+    # The baseline step failed, so the reviewer never ran.
+    assert decide("", *retried) == "escalate"
+
+    for new_state in ("CHANGES_REQUESTED", "APPROVED"):
+        gh.reviews[7] = [review(10, old_state), review(11, new_state)]
+        assert decide(baseline) == "none"
+
+    # W4 dismissed the new approval because someone parked or approved the PR meanwhile.
+    gh.reviews[7] = [review(10, old_state), review(11, "DISMISSED")]
+    assert decide(baseline) == "in_job_retry"
+    for change, reason in (
+        ({"labels": [{"name": "ai-pr"}, {"name": "needs-human"}]}, "labeled:needs-human"),
+        ({"labels": [{"name": "ai-pr"}, {"name": "ai-approved"}]}, "labeled:ai-approved"),
+        ({"labels": []}, "not_admitted:"),
+        ({"draft": True}, "not_admitted:pr_is_draft"),
+        ({"state": "closed"}, "not_open"),
+    ):
+        gh.prs[7] = {**pr, **change}
+        args = ("--head-sha", "sha-7", "--after-review-id", str(baseline), *retried)
+        decision = run("decide-no-verdict", *args)
+        assert decision["action"] == "none"
+        assert str(decision["reason"]).startswith(reason)
+
+    argv = ["--config", str(cfg), "decide-no-verdict", "--repo", "org/repo", "--pr", "7"]
+    argv += ["--head-sha", "sha-7", "--after-review-id", "x"]
+    assert _invoke(argv, client=gh)[0] == 1

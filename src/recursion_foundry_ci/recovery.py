@@ -220,15 +220,21 @@ def decide_no_verdict_recovery(
     comments: Sequence[dict[str, Any]],
     max_retries: int,
     retry_token_available: bool,
+    blocked_by: str = "",
 ) -> NoVerdictDecision:
     """W2 two-tier no-verdict recovery decision.
+
+    `blocked_by` says why the PR left the loop during the run (closed, no longer
+    admitted, or labelled `needs_human` or `approved`). W4 then dismisses the new
+    approval, which must not look like a dead review; W2's preflight would reject a
+    re-triggered run anyway.
 
     Tier 1 (free, no marker consumed):
       If `not has_verdict`, `primary_exit_code == 0`, and `not in_job_retry_attempted`,
       perform one in-job retry (handles silent stream drops where the agent exits 0).
 
     Tier 2 (whole-run label re-trigger, capped at `max_retries` via marker comments):
-      - If `prior_attempts >= max_retries` -> `escalate` (respecting `already_escalated`).
+      - If `prior_attempts >= max_retries` -> `escalate`.
       - Else if `not retry_token_available` -> `fail_no_token` (do NOT consume retry budget!).
       - Else -> `retrigger` (posts `<!-- ai-review-attempt -->`, re-adds trigger label).
 
@@ -241,10 +247,10 @@ def decide_no_verdict_recovery(
         count_marker(comments, MARKER_REVIEW_ESCALATED, author_login=ORCHESTRATION_LOGIN) > 0
     )
 
-    if has_verdict:
+    if has_verdict or blocked_by:
         return NoVerdictDecision(
             action="none",
-            reason="verdict_present",
+            reason="verdict_present" if has_verdict else blocked_by,
             prior_attempts=prior_attempts,
             next_attempt=prior_attempts,
             max_retries=max_retries,
