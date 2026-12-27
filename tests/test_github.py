@@ -292,25 +292,35 @@ def test_is_workflow_active(monkeypatch: pytest.MonkeyPatch) -> None:
     client = UrllibGitHubClient(token="test-token")
     seen: list[str] = []
 
-    def respond(result: _FakeResponse | int) -> None:
+    def respond(state: _FakeResponse | int, content: _FakeResponse | int = 500) -> None:
         def fake_open(req: Any) -> _FakeResponse:
-            seen.append(req.full_url)
+            seen.append(req.full_url.removeprefix("https://api.github.com/repos/org/repo/"))
+            result = content if "/contents/" in req.full_url else state
             if isinstance(result, int):
                 raise urllib.error.HTTPError(req.full_url, result, "err", {}, io.BytesIO(b""))
             return result
 
         monkeypatch.setattr(client, "_open", fake_open)
 
-    for result, expected in (
-        (_FakeResponse({"state": "active"}), True),
-        (_FakeResponse({"state": "disabled_manually"}), False),
-        (404, False),
+    active = _FakeResponse({"state": "active"})
+    workflow_url = "actions/workflows/pr-approved.yml"
+    contents_url = "contents/.github/workflows/pr-approved.yml"
+    for responses, expected, urls in (
+        ((active, _FakeResponse({"type": "file"})), True, [workflow_url, contents_url]),
+        # Only ever ran from a PR branch: active, but not on the default branch.
+        ((active, 404), False, [workflow_url, contents_url]),
+        ((_FakeResponse({"state": "disabled_manually"}),), False, [workflow_url]),
+        ((404,), False, [workflow_url]),
     ):
-        respond(result)
+        seen.clear()
+        respond(*responses)
         assert client.is_workflow_active("org/repo", "pr-approved.yml") is expected
-    assert set(seen) == {"https://api.github.com/repos/org/repo/actions/workflows/pr-approved.yml"}
+        assert seen == urls
 
     for failure in (403, 500, _FakeResponse([])):
         respond(failure)
+        with pytest.raises(GitHubAPIError):
+            client.is_workflow_active("org/repo", "pr-approved.yml")
+        respond(active, failure)
         with pytest.raises(GitHubAPIError):
             client.is_workflow_active("org/repo", "pr-approved.yml")

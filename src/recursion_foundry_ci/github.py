@@ -434,7 +434,7 @@ class UrllibGitHubClient:
         return data["workflow_runs"]
 
     def is_workflow_active(self, repo: str, filename: str) -> bool:
-        """False when the workflow does not exist (404) or is disabled."""
+        """False when the workflow is missing, disabled, or not on the default branch."""
         data, _, status = self._request(
             "GET",
             f"repos/{repo}/actions/workflows/{_encode_path_segment(filename)}",
@@ -444,7 +444,16 @@ class UrllibGitHubClient:
             return False
         if not isinstance(data, dict):
             raise GitHubAPIError(f"Unexpected workflow response for {repo} {filename}")
-        return data.get("state") == "active"
+        if data.get("state") != "active":
+            return False
+        # A workflow that only ever ran from a PR branch is also reported as active.
+        path = f"repos/{repo}/contents/.github/workflows/{_encode_path_segment(filename)}"
+        content, _, status = self._request("GET", path, allow_404=True)
+        if status == 404:
+            return False
+        if not isinstance(content, dict):
+            raise GitHubAPIError(f"Unexpected contents response for {repo} {filename}")
+        return True
 
     def list_issue_events(
         self,

@@ -48,6 +48,9 @@ STUCK_UNBACKED_APPROVED_LABEL = "stuck_unbacked_approved_label"
 # installed, so an approved PR without `ai-approved` is not flagged.
 W4_WORKFLOW_FILE = "pr-approved.yml"
 
+# Starts the line that only approval-problem flag comments contain.
+PROBLEM_LINE_PREFIX = "- Problem: "
+
 
 class WatchdogAllFetchesFailedError(RuntimeError):
     """Raised when every candidate PR fetch failed so the backstop never fails silently."""
@@ -248,8 +251,8 @@ def _approval_problem(
         )
     if signature == STUCK_APPROVAL_NOT_LABELLED:
         return (
-            f"The current head is approved, but `{approved}` was never applied: "
-            "the approval gate (W4) did not run or did not finish."
+            f"The current head is approved, but `{approved}` is missing: "
+            "the approval gate (W4) did not run or finish, or the label was removed."
         )
     if signature == STUCK_UNBACKED_APPROVED_LABEL:
         return (
@@ -286,7 +289,7 @@ def format_watchdog_comment(
     if config.labels.approved in evaluation.labels:
         blocking += f" and `{config.labels.approved}`"
     problem_lines = (
-        f"- Problem: {evaluation.approval_problem}\n"
+        f"{PROBLEM_LINE_PREFIX}{evaluation.approval_problem}\n"
         f"- To restart the review: remove {blocking}, "
         f"then add `{config.labels.review_requested}` (remove it first if already present).\n"
         if evaluation.approval_problem
@@ -440,7 +443,7 @@ def evaluate_watchdog_candidate(
     #   2. No live verdict (W2 wait-timeout, fail_no_token, or job timeout).
     #   3. The approval is for an older commit (W5 never re-requested review).
     #   4. W4 is installed and the head is approved but not labelled (W4 never
-    #      ran or didn't finish).
+    #      ran or didn't finish, or the label was removed).
     #   5. `ai-approved` is present but the latest verdict is not an approval.
     signature = _stuck_signature(verdict, labels, head_sha, config, w4_installed=w4_installed)
     if _is_review_pending(signature, labels, config):
@@ -484,7 +487,13 @@ def evaluate_watchdog_candidate(
         and _is_after_cutoff(verdict.submitted_at, cutoff)
     )
 
-    if runs_active or checks_active or events_active or approval_active:
+    # A push or dismissal leaves no trace in the other signals until CI registers.
+    problem = _approval_problem(signature, verdict, head_sha, config)
+    update_active = bool(problem) and _is_after_cutoff(
+        pr_data.get("updatedAt") or pr_data.get("updated_at"), cutoff
+    )
+
+    if runs_active or checks_active or events_active or approval_active or update_active:
         return WatchdogCandidateEvaluation(
             pr_number=pr_number,
             branch=branch,
@@ -496,6 +505,7 @@ def evaluate_watchdog_candidate(
                 f"recent_activity:runs={runs_active},"
                 f"checks={checks_active},label_events={events_active}"
                 f"{',approval=True' if approval_active else ''}"
+                f"{',pr_updated=True' if update_active else ''}"
             ),
             head_sha=head_sha,
             labels=labels,
@@ -507,6 +517,9 @@ def evaluate_watchdog_candidate(
 
     # Watchdog flag markers are posted by the workflow's `GITHUB_TOKEN`; count only
     # markers authored by that identity so a spoofed comment can never silence W6.
+    if not problem:
+        # An earlier approval flag does not explain a stalled fix or a missing verdict.
+        comments = [c for c in comments if PROBLEM_LINE_PREFIX not in str(c.get("body") or "")]
     flag_count = count_marker(comments, MARKER_WATCHDOG_FLAGGED, author_login=ORCHESTRATION_LOGIN)
     last_flag_ts = (
         latest_marker_timestamp(comments, MARKER_WATCHDOG_FLAGGED, author_login=ORCHESTRATION_LOGIN)
@@ -529,7 +542,6 @@ def evaluate_watchdog_candidate(
             reflag = True
 
     # An older flag for another reason (or head) does not explain this problem.
-    problem = _approval_problem(signature, verdict, head_sha, config)
     if problem and flag_count > 0:
         same_problem = [c for c in comments if problem in str(c.get("body") or "")]
         if not count_marker(
