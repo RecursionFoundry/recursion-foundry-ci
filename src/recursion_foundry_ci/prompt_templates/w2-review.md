@@ -24,14 +24,16 @@ Review the current head commit ONLY:
 
 ## Thread hygiene (mandatory every run)
 
-Read the PR metadata (including author), diff, linked issue (if any), existing reviews, and all GraphQL `reviewThreads` (paginated) per the `pr-review` skill. Adjudicate prior bot-authored threads (`THUMBS_UP` for fixed/moot threads and agreed worker pushback; in-thread reply for partial agreement, disagreement, or human confirmation). Treat replies from a bot PR author like replies from the configured worker; replies from humans, including a human PR author, need human confirmation. Ignore comments from any other (third-party) bot when classifying a thread. Never call `resolveReviewThread`.
+Read the PR metadata (including author), diff, linked issue (if any), existing reviews, and all GraphQL `reviewThreads` (paginated) per the `pr-review` skill. Adjudicate the prior threads you started (`THUMBS_UP` for fixed/moot threads and agreed worker pushback; in-thread reply for partial agreement, disagreement, or human confirmation). Treat replies from a bot PR author like replies from the configured worker. Leave out threads started by any other bot, but still weigh their points when you review the code, and treat an unaddressed human objection in one as a remaining concern.
+
+A human comment (including one by a human PR author) in a thread you started stays open until a later human comment in the same thread accepts the outcome or withdraws the concern. That confirmation must come from the person who raised it or from someone with write access; no bot comment, reaction, code change, or resolved thread replaces it. The confirmation itself is not an open comment. Ask once per open human comment, as the skill describes. Never call `resolveReviewThread`.
 
 Follow this exact order of operations:
 
-1. **Snapshot** all prior bot-authored threads BEFORE submitting your verdict.
+1. **Snapshot** all prior threads BEFORE submitting your verdict.
 2. **Submit the verdict** (`APPROVE` or `REQUEST_CHANGES`, atomically with this round's new inline `threads[]` via GraphQL `addPullRequestReview` or `gh pr review` if there are zero inline comments).
 3. Apply thread-hygiene actions (`THUMBS_UP` reactions and in-thread replies) **ONLY to the step-1 snapshot** — never to threads created by this round's review.
 
 Submitting the verdict first guarantees an unambiguous substantive verdict on `${HEAD_SHA}` before any follow-up reply mutations run.
 
-Submit `APPROVE` ONLY when you have zero remaining concerns (including nits), every step-1 snapshot thread has been adjudicated, and no thread is awaiting human confirmation. If the most recent comment on a bot-rooted thread, ignoring third-party bots, is by a human, ask them to confirm and submit `REQUEST_CHANGES` noting the pending thread.
+Submit `APPROVE` ONLY when you have zero remaining concerns (including nits), you have decided the action for every step-1 snapshot thread started by you or a human, and no thread you started has an open human comment. If one does, submit `REQUEST_CHANGES`, link the thread in the review body and say what is still needed, even if you already asked for confirmation or a bot has replied since.

@@ -748,31 +748,102 @@ def test_reviewer_treats_bot_pr_author_like_configured_worker() -> None:
     assert _lines_with(skill, "`Copilot`", "`copilot-swe-agent`", "`app/copilot-swe-agent`")
 
     matrix = skill.split("### Classification matrix", 1)[1].split("### Hygiene mutations", 1)[0]
-    assert _lines_with(matrix, "`<author_bare>`", "`author.is_bot`", "most recent counted comment")
+    assert _lines_with(matrix, "`<author_bare>`", "`author.is_bot`")
     assert _lines_with(matrix, '"worker" means', "`<worker_bare>`", "`<author_bare>`")
     assert _lines_with(matrix, '"human" means', "including a human PR author")
-    assert _lines_with(matrix, "| Most recent counted comment", "by a human", "blocks `APPROVE`")
 
     prompt = _w2_prompt_text()
     assert _lines_with(prompt, "${WORKER_LOGIN}", "may not be the PR author")
-    assert _lines_with(prompt, "bot PR author", "including a human PR author")
+    assert _lines_with(prompt, "bot PR author", "like replies from the configured worker")
+    assert _lines_with(prompt, "human comment", "by a human PR author", "stays open")
 
 
-def test_reviewer_ignores_third_party_bots_when_classifying_threads() -> None:
-    """REC-99: a third-party bot reply never hides a pending human comment."""
+def test_reviewer_keeps_human_comments_open_until_confirmed() -> None:
+    """REC-108: only a qualified human confirmation settles a human's comment."""
     skill = _pr_review_skill_text()
+    rules = skill.split("#### Open human comments", 1)[1].split("#### Matrix", 1)[0]
+    assert _lines_with(rules, "**open** until", "Who commented last does not matter")
+    assert _lines_with(rules, "first human comment in a thread always starts open")
     assert _lines_with(
-        skill, "**counted comment**", "`<reviewer_bare>`", "`<worker_bare>`", "`<author_bare>`"
+        rules, "**What confirms:**", "in the same thread", "new objection", "a condition"
     )
-    assert _lines_with(skill, "third-party bot", "ignore", "still needs human confirmation")
-    assert _lines_with(skill, "Submit `APPROVE` only when", "third-party bot")
-    assert _lines_with(skill, "skip duplicate hygiene replies", "counted comment")
+    assert _lines_with(
+        rules, "**Who can confirm:**", "for their own earlier comments", "write access"
+    )
+    assert _lines_with(rules, "Anyone else accepting", "clears nothing")
+    never = _lines_with(rules, "**What never confirms:**")[0]
+    for item in ("any bot", "the worker", "a reaction", "a code change", "top-level PR comment"):
+        assert item in never
+    assert "`isResolved`" in never and "`isOutdated`" in never
+    assert _lines_with(rules, "**What it settles:**", "not your finding")
+    assert _lines_with(rules, "Only `admin` or `write` counts", "lookup fails", "no write access")
+    assert "collaborators/<login>/permission" in rules
+
+    # The open-comment row must win over every row that could settle the thread.
+    matrix = skill.split("#### Matrix", 1)[1].split("### Hygiene mutations", 1)[0]
+    assert "The first matching row wins." in matrix
+    rows = [line for line in matrix.splitlines() if line.startswith("| ")][1:]
+    assert "any open human comment" in rows[0]
+    assert "submit `REQUEST_CHANGES`" in rows[0] and "**Blocks `APPROVE`**" in rows[0]
+    assert "no `THUMBS_UP`" in rows[0] and "your current view" in rows[0]
+    # A reply starts no workflow, so the human must be told how to restart the review.
+    assert "add `ai-review-requested`" in rows[0]
+
+    assert any("finding still stands and no pushback remains" in row for row in rows)
+    assert any("Human-authored thread, not addressed" in row for row in rows)
+    # W3 only reads the reviewer's own comments, so the body must name the thread.
+    assert _lines_with(matrix, "leads to `REQUEST_CHANGES`", "link it in the review body")
+
+    assert _lines_with(skill, "once per open human comment", "still blocks `APPROVE`")
+    assert _lines_with(skill, "Submit `APPROVE` only when", "open human comment")
 
     prompt = _w2_prompt_text()
-    assert _lines_with(prompt, "Ignore comments from any other (third-party) bot")
-    assert _lines_with(prompt, "Submit `APPROVE` ONLY when", "ignoring third-party bots")
-    for text in (skill, prompt):
-        assert "last bot comment" not in text
+    assert _lines_with(
+        prompt, "stays open until", "in the same thread", "who raised it", "write access"
+    )
+    assert _lines_with(prompt, "no bot comment, reaction, code change", "Ask once")
+    assert _lines_with(
+        prompt,
+        "Submit `APPROVE` ONLY when",
+        "open human comment",
+        "`REQUEST_CHANGES`",
+        "already asked",
+    )
+
+
+def test_worker_parks_pr_that_only_waits_for_human_confirmation() -> None:
+    """REC-108: otherwise the no-op recovery re-requests review until the round limit."""
+    text = (PROMPTS_DIR / "w3-address-feedback.md").read_text(encoding="utf-8")
+    bot_rules = text.split("(automated reviewer):**", 1)[1].split("is a human reviewer:**", 1)[0]
+    assert _lines_with(
+        bot_rules,
+        "awaiting human confirmation",
+        "no code change requested in it is still outstanding",
+        "--add-label needs-human",
+        "add `ai-review-requested`",
+    )
+    assert _lines_with(text, "Do not reply to a comment that only asks a human for confirmation")
+
+
+def test_reviewer_leaves_out_threads_started_by_other_bots() -> None:
+    """REC-108: an unrelated bot's thread is weighed, never a gate on approval."""
+    skill = _pr_review_skill_text()
+    assert _lines_with(
+        skill, "**Started by any other bot**", "never blocks `APPROVE`", "human objection"
+    )
+    assert _lines_with(skill, "Submit `APPROVE` only when", "started by you or a human")
+
+    prompt = _w2_prompt_text()
+    assert _lines_with(prompt, "Leave out threads started by any other bot", "human objection")
+    assert _lines_with(prompt, "Submit `APPROVE` ONLY when", "started by you or a human")
+
+
+@pytest.mark.parametrize("read_text", [_pr_review_skill_text, _w2_prompt_text])
+def test_reviewer_never_classifies_threads_by_last_commenter(read_text: Any) -> None:
+    """REC-108: "who commented last" let a bot reply settle a human's objection."""
+    text = read_text().lower()
+    for stale in ("most recent comment", "counted comment", "last bot comment", "bot-rooted"):
+        assert stale not in text
 
 
 def test_w1_multi_trigger_tracker_intake_invariants() -> None:
