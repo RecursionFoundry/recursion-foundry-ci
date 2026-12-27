@@ -554,6 +554,37 @@ jobs:
             "PR #${PR_NUMBER}: no-op bot review round stalled because required checks are not green. Human attention required." \
             --repo "$GH_REPO" --issue "$PR_NUMBER" || true
 
+      # The worker can add the needs-human label itself (e.g. to park a PR that
+      # only waits for a human's confirmation). It has no tracker credentials,
+      # so the notification and the tracker mirror run here. Preflight required
+      # the label to be absent, so it was added during this run.
+      - name: Notify human when the PR was marked needs-human during a no-op round
+        if: steps.noop.outputs.reason == format('labeled:{0}', steps.cfg.outputs.label_needs_human)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          # REC-41 outcome mirroring (see the workflow-changes escalation).
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+          LINKED_ISSUE_ID: ${{ steps.preflight.outputs.linked_issue_id }}
+          RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          HITL_WEBHOOK_URL: ${{ secrets.HITL_WEBHOOK_URL }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          set -euo pipefail
+          rf-ci --config "$RF_CI_CONFIG" tracker-mirror-outcome \
+            --issue "$LINKED_ISSUE_ID" --outcome needs-human \
+            --pr "$PR_NUMBER" --pr-url "$PR_URL" \
+            --reason "Marked needs-human while W3 was addressing feedback; see the PR comments" >/dev/null || true
+          rf-ci --config "$RF_CI_CONFIG" hitl-notify \
+            "PR #${PR_NUMBER} was marked needs-human while W3 was addressing feedback. See the PR comments for what is needed." \
+            --repo "$GH_REPO" --issue "$PR_NUMBER" || true
+
       - name: Notify human on worker failure
         if: >-
           failure() &&

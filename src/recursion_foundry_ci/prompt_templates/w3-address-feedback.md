@@ -50,6 +50,7 @@ git push origin "${BRANCH}"
 - **If `${REVIEWER}` equals `${REVIEWER_LOGIN}` (automated reviewer):**
   - Address feedback by making code/test changes and pushing to `${BRANCH}`. Do NOT add `ai-review-requested` directly — CI orchestration (W5) triggers re-review after required checks pass.
   - If the round is complete with bookkeeping-only actions (PR-body edits, comments, follow-up issues) and zero code changes, do NOT push an empty commit; W3 orchestration handles no-op bot-round recovery automatically.
+  - If you pushed nothing this round, the only remaining items are threads awaiting human confirmation, and no code change requested in them is still outstanding, only a human can settle them, and another review round would just repeat the request. First re-fetch the threads, the PR labels, and the triggering review's `submitted_at`. If a human has commented in one since that review was submitted, or `ai-review-requested` or `ai-review-pending` is set, change no labels: the PR needs another review, not parking. Otherwise add `needs-human` (`gh pr edit ${PR_NUMBER} --add-label needs-human`) and post a PR comment that links each thread and says: confirm in the thread, then someone who can edit labels should remove `needs-human` (from the linked issue too, if set there) and add `ai-review-requested` (remove it first if already present).
   - If genuinely blocked on a tradeoff requiring human input:
     1. Post an audit-trail comment: `gh pr comment ${PR_NUMBER} --body "Question: <question>"`
     2. Run: `rf-ci hitl-ask "Your concise question" --repo "${REPO}" --issue "${PR_NUMBER}"`
@@ -69,6 +70,8 @@ Push all fix commits FIRST, then respond directly on review threads so the revie
 Process UNRESOLVED threads only. A comment authored by `${REVIEWER}` needs a response when either:
 - its `pull_request_review_id` equals `${REVIEW_ID}`, OR
 - it was posted after `${WORKER_LOGIN}`'s most recent reply in that thread.
+
+Do not reply to a comment that only asks a human for confirmation; you cannot confirm for them.
 
 For each comment needing a response:
 1. **Agree and fixed:** add a `+1` reaction (`gh api "repos/${REPO}/pulls/comments/<comment_id>/reactions" -f content='+1'`), and reply in-thread referencing the pushed commit SHA if the fix location is not obvious.
