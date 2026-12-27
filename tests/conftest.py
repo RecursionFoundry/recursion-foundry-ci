@@ -43,6 +43,8 @@ class FakeGitHubClient:
     workflow_runs_by_sha: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     workflow_runs_by_branch: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     issue_events: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
+    # Installed workflow filename -> state; a missing filename is a 404.
+    workflows: dict[str, str] = field(default_factory=lambda: {"pr-approved.yml": "active"})
     graphql_responses: list[dict[str, Any]] = field(default_factory=list)
 
     # Extra raw entries returned by `list_open_pull_requests` ahead of `prs`.
@@ -61,6 +63,7 @@ class FakeGitHubClient:
     workflow_run_queries: list[tuple[str | None, str | None]] = field(default_factory=list)
     pr_list_labels: list[str | None] = field(default_factory=list)
     pr_fetches: list[int] = field(default_factory=list)
+    workflow_lookups: list[str] = field(default_factory=list)
 
     def _maybe_fail(self, method: str) -> None:
         if method in self.errors:
@@ -210,6 +213,11 @@ class FakeGitHubClient:
         if branch is not None:
             return list(self.workflow_runs_by_branch.get(branch, []))[:per_page]
         return []
+
+    def is_workflow_active(self, repo: str, filename: str) -> bool:
+        self.workflow_lookups.append(filename)
+        self._maybe_fail("is_workflow_active")
+        return self.workflows.get(filename) == "active"
 
     def list_issue_events(
         self,

@@ -92,6 +92,8 @@ class GitHubClient(Protocol):
         per_page: int = 30,
     ) -> list[dict[str, Any]]: ...
 
+    def is_workflow_active(self, repo: str, filename: str) -> bool: ...
+
     def list_issue_events(
         self,
         repo: str,
@@ -430,6 +432,19 @@ class UrllibGitHubClient:
         if not isinstance(data, dict) or not isinstance(data.get("workflow_runs"), list):
             raise GitHubAPIError(f"Unexpected workflow runs response for {repo}")
         return data["workflow_runs"]
+
+    def is_workflow_active(self, repo: str, filename: str) -> bool:
+        """False when the workflow does not exist (404) or is disabled."""
+        data, _, status = self._request(
+            "GET",
+            f"repos/{repo}/actions/workflows/{_encode_path_segment(filename)}",
+            allow_404=True,
+        )
+        if status == 404:
+            return False
+        if not isinstance(data, dict):
+            raise GitHubAPIError(f"Unexpected workflow response for {repo} {filename}")
+        return data.get("state") == "active"
 
     def list_issue_events(
         self,

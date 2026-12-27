@@ -286,3 +286,31 @@ def test_list_open_pull_requests_without_label_uses_pulls_and_paginates(
     assert seen[0].startswith("https://api.github.com/repos/org/repo/pulls?")
     assert "labels=" not in seen[0]
     assert "sort=created&direction=asc" in seen[0]
+
+
+def test_is_workflow_active(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = UrllibGitHubClient(token="test-token")
+    seen: list[str] = []
+
+    def respond(result: _FakeResponse | int) -> None:
+        def fake_open(req: Any) -> _FakeResponse:
+            seen.append(req.full_url)
+            if isinstance(result, int):
+                raise urllib.error.HTTPError(req.full_url, result, "err", {}, io.BytesIO(b""))
+            return result
+
+        monkeypatch.setattr(client, "_open", fake_open)
+
+    for result, expected in (
+        (_FakeResponse({"state": "active"}), True),
+        (_FakeResponse({"state": "disabled_manually"}), False),
+        (404, False),
+    ):
+        respond(result)
+        assert client.is_workflow_active("org/repo", "pr-approved.yml") is expected
+    assert set(seen) == {"https://api.github.com/repos/org/repo/actions/workflows/pr-approved.yml"}
+
+    for failure in (403, 500, _FakeResponse([])):
+        respond(failure)
+        with pytest.raises(GitHubAPIError):
+            client.is_workflow_active("org/repo", "pr-approved.yml")
