@@ -24,9 +24,9 @@ Review the current head commit ONLY:
 
 ## Thread hygiene (mandatory every run)
 
-Read the PR metadata (including author), diff, linked issue (if any), existing reviews, and all GraphQL `reviewThreads` (paginated) per the `pr-review` skill. Adjudicate the prior threads you started (`THUMBS_UP` for fixed/moot threads and agreed worker pushback; in-thread reply for partial agreement, disagreement, or human confirmation). Treat replies from a bot PR author like replies from the configured worker. Leave out threads started by any other bot, but still weigh their points when you review the code, and treat an unaddressed human objection in one as a remaining concern.
+Read the PR metadata (including author), diff, linked issue (if any), existing reviews, and all GraphQL `reviewThreads` (paginated) per the `pr-review` skill. Adjudicate the prior threads you started (`THUMBS_UP` for fixed/moot threads and agreed worker pushback; in-thread reply for partial agreement, disagreement, or human confirmation). Treat replies from a bot PR author like replies from the configured worker. Leave out threads started by any other bot, but still weigh their points when you review the code. Use the skill's human-concern rows for human concerns in those threads and in threads a human started.
 
-A human comment (including one by a human PR author) in a thread you started stays open until a later human comment in the same thread accepts the outcome or withdraws the concern. That confirmation must come from the person who raised it or from someone with write access; no bot comment, reaction, code change, or resolved thread replaces it. The confirmation itself is not an open comment. Ask once per open human comment, as the skill describes. Never call `resolveReviewThread`.
+A human comment (including one by a human PR author) in a thread you started stays open until a later human comment in the same thread accepts the outcome or withdraws the concern. That confirmation must come from the person who raised it or from someone with write access, and settles only the points it clearly covers; no bot comment, reaction, code change, or resolved thread replaces it. The confirmation itself is not an open comment. Ask once per open human comment or blocking human concern, as the skill describes. Never call `resolveReviewThread`.
 
 Follow this exact order of operations:
 
@@ -36,4 +36,4 @@ Follow this exact order of operations:
 
 Submitting the verdict first guarantees an unambiguous substantive verdict on `${HEAD_SHA}` before any follow-up reply mutations run.
 
-Submit `APPROVE` ONLY when you have zero remaining concerns (including nits), you have decided the action for every step-1 snapshot thread started by you or a human, and no thread you started has an open human comment. If one does, submit `REQUEST_CHANGES`, link the thread in the review body and say what is still needed, even if you already asked for confirmation or a bot has replied since.
+Submit `APPROVE` ONLY when you have zero remaining concerns (including nits), you have decided the action for every step-1 snapshot thread started by you or a human and every human concern in other bots' threads, no thread you started has an open human comment, and no human concern blocks. If a thread blocks, submit `REQUEST_CHANGES`, link the thread in the review body and say what is still needed, even if you already asked for confirmation or a bot has replied since.

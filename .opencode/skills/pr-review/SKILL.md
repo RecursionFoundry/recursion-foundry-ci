@@ -79,6 +79,8 @@ When addressing review feedback in a manual worker session:
 | A `gh pr review --comment` per thread | One **single** `gh pr comment <n>` top-level round summary listing what was addressed; top-level issue comments trigger no review workflows |
 | Scattered inline replies across the session | If inline replies are genuinely needed (disagreement or human confirmation, per the classification matrix in *Thread hygiene on re-reviews*), **batch them into one atomic review submission** (Path B in *Submit the review*) before ending the session |
 
+An agent session using a person's account must not accept or withdraw a concern in a review thread unless that person told it to for that point. The reviewer cannot tell the two apart.
+
 ## Workflow
 
 ### 1. Gather context
@@ -213,7 +215,7 @@ query($owner: String!, $name: String!, $pr: Int!, $endCursor: String) {
               databaseId
               author { login __typename }
               body
-              createdAt
+              publishedAt
               reactions(content: THUMBS_UP, first: 20) { nodes { user { login } } }
             }
           }
@@ -224,7 +226,7 @@ query($owner: String!, $name: String!, $pr: Int!, $endCursor: String) {
 }' | jq -sr '[.[] | .data.repository.pullRequest.reviewThreads.nodes[]]'
 ```
 
-> Pagination note: `reviewThreads` pages are fully traversed via `--paginate`, but each thread's `comments(first: 100)` is a single inner page — a thread whose `totalCount` is over 100 is truncated. That is vanishingly rare in bot-managed threads; if you encounter one, fetch that thread's comments via the REST endpoint (`gh api repos/{owner}/{repo}/pulls/<n>/comments --paginate`, grouped by `in_reply_to_id`) before adjudicating it.
+> Pagination note: `reviewThreads` pages are fully traversed via `--paginate`, but each thread's `comments(first: 100)` is a single inner page — a thread whose `totalCount` is over 100 is truncated. That is vanishingly rare in bot-managed threads; if you encounter one, fetch that thread's comments via the REST endpoint (`gh api repos/{owner}/{repo}/pulls/<n>/comments --paginate`, grouped by `in_reply_to_id`; it has no publish time, so use `submitted_at` of each comment's review) before adjudicating it.
 
 ### Mandatory order of operations (verdict before hygiene)
 
@@ -243,23 +245,29 @@ In this section, "worker" means `<worker_bare>` or `<author_bare>`, and "human" 
 Who started a thread (its root comment) decides whether you adjudicate it:
 
 - **Reviewer-rooted** (`<reviewer_bare>`): adjudicate it with the matrix below.
-- **Human-rooted:** use the human-authored row.
-- **Started by any other bot** (third-party, worker, or bot PR author): leave it out. It needs no `THUMBS_UP` or reply and never blocks `APPROVE` by itself. Still weigh its points when you review the code, and treat an unaddressed human objection in it as a remaining concern.
+- **Human-rooted:** use the human-concern rows.
+- **Started by any other bot** (third-party, worker, or bot PR author): weigh its points when you review the code, but it needs no `THUMBS_UP` or reply and never blocks `APPROVE` by itself. Use the human-concern rows for any human concern in it.
+
+A **human concern** is a human objection, request, or question in a review thread you did not start. "Done, thanks" is not one. Judge each concern separately.
 
 #### Open human comments
 
-Every human comment in a reviewer-rooted thread is **open** until a valid confirmation follows it. The first human comment in a thread always starts open, even if it only agrees with you. Who commented last does not matter. A valid confirmation is not itself open.
+Every human comment in a reviewer-rooted thread is **open** until a valid confirmation follows it. The first human comment in a thread always starts open, even if it only agrees with you. Who commented last does not matter; "later" means a later `publishedAt`. A valid confirmation is not itself open.
 
 - **What confirms:** a later human comment in the same thread that clearly accepts the outcome or withdraws the concern. A question, a new objection, a condition ("fine once X is done"), or an unclear reply does not confirm, and is itself an open comment.
-- **Who can confirm:** the author of the open comment, for their own earlier comments; or anyone with write access, for every earlier human comment in the thread. Anyone else accepting an earlier open comment clears nothing, but does not open a new one either.
+- **Who can confirm:** the author of the open comment, for their own earlier comments; or anyone with write access, for any earlier human comment in the thread. Anyone else accepting an earlier open comment clears nothing, but does not open a new one either.
 - **What never confirms:** a comment by any bot (including you, the worker, or a third-party bot), even one that says a human agreed; a reaction; a code change; a top-level PR comment or review; `isResolved`; `isOutdated`.
-- **What it settles:** only the human comments, not your finding. Once no comment is open, use the other rows, and weigh the human's reasoning like worker pushback. If the finding still stands, it is still a concern.
+- **What it settles:** only the points it clearly covers. A general one ("all good") covers every earlier comment its author may confirm; if the scope is unclear, the other points stay open. It never settles your finding. Once no comment is open, use the other rows, and weigh the human's reasoning like worker pushback. If the finding still stands, it is still a concern.
 
-When someone other than the author of the open comment accepts, check their access. Only `admin` or `write` counts; if the lookup fails, treat them as having no write access:
+When someone other than the author of the open comment accepts, check their access. Only `admin` or `write` counts; if the lookup fails (a 404 included), treat them as having no write access. The one exception is the person who raised or backed a human concern: if their lookup fails, treat them as having write access, so the concern blocks.
 
 ```bash
 gh api "repos/{owner}/{repo}/collaborators/<login>/permission" --jq .permission
 ```
+
+#### Confirmation requests
+
+Reply in the thread with your current view of the point (fixed, conceded, or still standing, with evidence), ask for confirmation there, and say who can confirm. A reply does not start a review, so also say that after confirming, someone who can edit labels should remove `needs-human` (from the linked issue too, if set there) and add `ai-review-requested` (remove it first if already present).
 
 #### Matrix
 
@@ -267,15 +275,16 @@ The first matching row wins.
 
 | Thread state | Action |
 |--------------|--------|
-| Reviewer-rooted, any open human comment | Reply once with your current view of their point (fixed, conceded, or still standing, with evidence) and ask for confirmation in this thread. Say that the person who raised it or anyone with write access can confirm. A reply does not start a review, so also say that after confirming, someone who can edit labels should remove `needs-human` (from the linked issue too, if set there) and add `ai-review-requested` (remove it first if already present); no `THUMBS_UP`; submit `REQUEST_CHANGES`. **Blocks `APPROVE`** until confirmed, even if you already asked or a bot replied since |
+| Reviewer-rooted, any open human comment | Confirmation request, once; no `THUMBS_UP`; submit `REQUEST_CHANGES`. **Blocks `APPROVE`** until confirmed, even if you already asked or a bot replied since |
 | Reviewer-rooted, verified fixed by current commits | `THUMBS_UP` (`addReaction`) on root comment (or the worker reply documenting the fix) — no reply, no resolve |
 | Reviewer-rooted, moot (verified in code; `isOutdated` is only a hint) | `THUMBS_UP` on root comment — no reply |
 | Reviewer-rooted, worker pushed back and you agree | `THUMBS_UP` on the worker's reply — no extra reply needed |
 | Reviewer-rooted, worker pushed back and you partially agree | In-thread reply explaining what is conceded vs what stands; no `THUMBS_UP`; submit `REQUEST_CHANGES` |
 | Reviewer-rooted, worker pushed back and you disagree | In-thread reply with reasoning; no `THUMBS_UP`; submit `REQUEST_CHANGES` |
 | Reviewer-rooted, finding still stands and no pushback remains | No `THUMBS_UP`, no reply; submit `REQUEST_CHANGES` |
-| Human-authored thread, not addressed | Treat as a remaining concern; submit `REQUEST_CHANGES` |
-| Human-authored thread, appears addressed | Reply noting evidence; never attempt to resolve |
+| Human concern raised or backed by someone with write access, which you disagree with or they say is still not fixed after a fix or reply, and which nobody with write access has since accepted or declined | Confirmation request, once; submit `REQUEST_CHANGES`. **Blocks `APPROVE`** until someone with write access accepts or declines it, even if you believe it is fixed |
+| Human concern that is fixed or answered, withdrawn by its author, declined by someone with write access and not raised again since, or that you checked and found wrong or out of scope | Reply with evidence; never attempt to resolve. Not a concern by itself, but a defect you verified yourself still is |
+| Any other human concern | Treat as a remaining concern; submit `REQUEST_CHANGES` |
 | Worker pushback on top-level PR issue comment | Acknowledge in the review body (token cannot react to issue comments) |
 
 Whenever a prior thread leads to `REQUEST_CHANGES`, link it in the review body and say what is still needed. The worker may not see it otherwise.
@@ -310,8 +319,8 @@ jq -n \
 ### Idempotency & Invariants
 
 - Skip `addReaction` if the fetched thread already includes your `THUMBS_UP` on that comment.
-- Ask for confirmation once per open human comment: skip the request if one of your comments after the newest open human comment already asks. The thread still blocks `APPROVE`.
+- Ask for confirmation once per open human comment or blocking human concern: skip the request if one of your comments after the newest such comment already asks. The thread still blocks `APPROVE`.
 - Skip any other hygiene reply if you already replied after the latest comment by the worker or a human.
 - Never invoke `resolveReviewThread`.
-- Submit `APPROVE` only when zero concerns remain, no reviewer-rooted thread has an open human comment, and you have decided the matrix action for every snapshot thread started by you or a human (carry out the reactions and replies after the verdict). Threads started by other bots do not count.
+- Submit `APPROVE` only when zero concerns remain, no reviewer-rooted thread has an open human comment, no human concern blocks, and you have decided the matrix action for every snapshot thread started by you or a human and every human concern in other bots' threads (carry out the reactions and replies after the verdict).
 - Use tentative, collaborative language ("Should this handle empty input?" rather than "This will crash").
