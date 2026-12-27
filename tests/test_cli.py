@@ -295,7 +295,8 @@ def test_cli_preflight_scan_checks_reviews_recovery_watchdog_prompt_and_hitl(
     assert code == 0, err
     assert json.loads(out)["action"] == "reclaim"
 
-    # watchdog-scan (dry-run)
+    # watchdog-scan (dry-run): W4 has labelled the current-head approval, so it is healthy
+    fake_client.prs[7]["labels"].append({"name": "ai-approved"})
     code, out, err = _invoke(
         ["--config", github_cfg, "watchdog-scan", "--repo", "org/repo", "--dry-run"],
         client=fake_client,

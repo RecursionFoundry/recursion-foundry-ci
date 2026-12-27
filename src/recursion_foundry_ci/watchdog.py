@@ -25,12 +25,31 @@ from recursion_foundry_ci.preflight import (
     is_pr_admitted,
 )
 from recursion_foundry_ci.recovery import LINEAR_ISSUE_ID_RE
-from recursion_foundry_ci.reviews import latest_substantive_verdict, parse_iso8601_utc
+from recursion_foundry_ci.reviews import (
+    ReviewVerdict,
+    latest_substantive_verdict,
+    parse_iso8601_utc,
+    validate_approval_freshness,
+)
 from recursion_foundry_ci.tracker import (
     READY_ISSUES_DEFAULT_LIMIT,
     IssueTrackerClient,
     TrackerAPIError,
 )
+
+STUCK_NO_VERDICT = "stuck_no_verdict"
+# Reported as stuck_new / stuck_reflag / stuck_already_flagged.
+STUCK_CHANGES_REQUESTED = "stuck_changes_requested"
+STUCK_OUTDATED_APPROVAL = "stuck_outdated_approval"
+STUCK_APPROVAL_NOT_LABELLED = "stuck_approval_not_labelled"
+STUCK_UNBACKED_APPROVED_LABEL = "stuck_unbacked_approved_label"
+
+# Coupled to the W4 caller's filename: under another name W4 counts as not
+# installed, so an approved PR without `ai-approved` is not flagged.
+W4_WORKFLOW_FILE = "pr-approved.yml"
+
+# Starts the line that only approval-problem flag comments contain.
+PROBLEM_LINE_PREFIX = "- Problem: "
 
 
 class WatchdogAllFetchesFailedError(RuntimeError):
@@ -70,6 +89,9 @@ class WatchdogCandidateEvaluation:
     # escalation points at the merge conflict itself instead of a suspected
     # webhook/event-delivery outage.
     mergeable_conflicting: bool = False
+    # What is wrong with the approval, for the flag comment and notification;
+    # "" for the CHANGES_REQUESTED and no-verdict signatures.
+    approval_problem: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -216,6 +238,31 @@ def _pr_merge_conflict(pr_data: dict[str, Any]) -> bool:
     return state in {"dirty", "conflicting"}
 
 
+def _approval_problem(
+    signature: str, verdict: ReviewVerdict | None, head_sha: str, config: Config
+) -> str:
+    """One sentence on what is wrong with the approval, or "" for the other signatures."""
+    approved = config.labels.approved
+    if signature == STUCK_OUTDATED_APPROVAL:
+        commit = (verdict.commit_id if verdict else "") or "unknown"
+        return (
+            f"The approval is outdated: it is for commit `{commit}`, "
+            f"but the current head is `{head_sha}`."
+        )
+    if signature == STUCK_APPROVAL_NOT_LABELLED:
+        return (
+            f"The current head is approved, but `{approved}` is missing: "
+            "the approval gate (W4) did not run or finish, or the label was removed."
+        )
+    if signature == STUCK_UNBACKED_APPROVED_LABEL:
+        return (
+            f"The PR is labelled `{approved}` at head `{head_sha}`, but the latest live bot verdict is "
+            f"{verdict.state if verdict else 'missing or dismissed'}, "
+            "so no approval backs the label."
+        )
+    return ""
+
+
 def format_watchdog_comment(
     evaluation: WatchdogCandidateEvaluation,
     config: Config,
@@ -236,10 +283,23 @@ def format_watchdog_comment(
         if evaluation.mergeable_conflicting
         else ""
     )
+    # W2's preflight rejects a PR that still carries either blocking label.
+    # It also blocks on a linked issue carrying needs-human, which W6 mirrors there.
+    blocking = f"`{config.labels.needs_human}` (from the linked issue too, if set there)"
+    if config.labels.approved in evaluation.labels:
+        blocking += f" and `{config.labels.approved}`"
+    problem_lines = (
+        f"{PROBLEM_LINE_PREFIX}{evaluation.approval_problem}\n"
+        f"- To restart the review: remove {blocking}, "
+        f"then add `{config.labels.review_requested}` (remove it first if already present).\n"
+        if evaluation.approval_problem
+        else ""
+    )
     return (
         f"{MARKER_WATCHDOG_FLAGGED}\n"
         "Watchdog (W6): this review loop looks dead-ended. This is a flag-only escalation — "
         "no automated recovery was attempted.\n\n"
+        f"{problem_lines}"
         f"- Latest `{config.bots.reviewer_login}` review: {evaluation.latest_verdict_state} "
         f"(submitted {evaluation.latest_verdict_at or 'unknown'}, "
         f"review id {evaluation.latest_verdict_id or 'unknown'})\n"
@@ -254,8 +314,44 @@ def format_watchdog_comment(
     )
 
 
-def _has_loop_state_label(labels: Sequence[str], config: Config) -> bool:
-    return any(lbl in labels for lbl in config.labels.active_or_terminal_loop_labels)
+def _has_skip_label(labels: Sequence[str], config: Config) -> bool:
+    return any(lbl in labels for lbl in config.labels.watchdog_skip_labels)
+
+
+def _stuck_signature(
+    verdict: ReviewVerdict | None,
+    labels: Sequence[str],
+    head_sha: str,
+    config: Config,
+    *,
+    w4_installed: bool,
+) -> str:
+    """Which stuck signature the latest verdict and `approved` label match, or "" if healthy.
+
+    A match is only stuck once the PR has also been inactive for the grace window.
+    """
+    has_approved_label = config.labels.approved in labels
+    if verdict is not None and verdict.state == "APPROVED":
+        if not validate_approval_freshness(head_sha, verdict.commit_id):
+            return STUCK_OUTDATED_APPROVAL
+        # Without W4 nothing applies the label, so the approval alone is healthy.
+        return "" if has_approved_label or not w4_installed else STUCK_APPROVAL_NOT_LABELLED
+    if has_approved_label:
+        return STUCK_UNBACKED_APPROVED_LABEL
+    if verdict is None:
+        return STUCK_NO_VERDICT
+    return STUCK_CHANGES_REQUESTED if verdict.state == "CHANGES_REQUESTED" else ""
+
+
+def _is_review_pending(signature: str, labels: Sequence[str], config: Config) -> bool:
+    """True when the review-pending label still hides a PR with this signature.
+
+    W2 leaves the label on after a verdict, so it says nothing about an approval.
+    """
+    return config.labels.review_pending in labels and signature in (
+        STUCK_NO_VERDICT,
+        STUCK_CHANGES_REQUESTED,
+    )
 
 
 def _not_scannable_reason(pr_data: dict[str, Any], config: Config, repo: str) -> str:
@@ -263,7 +359,7 @@ def _not_scannable_reason(pr_data: dict[str, Any], config: Config, repo: str) ->
     admission = is_pr_admitted(pr_data, config, repo)
     if not admission.admitted:
         return f"not_admitted:{admission.reason}"
-    if _has_loop_state_label(extract_label_names(pr_data), config):
+    if _has_skip_label(extract_label_names(pr_data), config):
         return "labels_not_stuck_signature"
     return ""
 
@@ -280,6 +376,7 @@ def evaluate_watchdog_candidate(
     issue_events: Sequence[dict[str, Any]],
     comments: Sequence[dict[str, Any]],
     config: Config,
+    w4_installed: bool = True,
     now: datetime | None = None,
 ) -> WatchdogCandidateEvaluation:
     """Pure W6 evaluation for a single candidate PR."""
@@ -341,14 +438,28 @@ def evaluate_watchdog_candidate(
 
     verdict = latest_substantive_verdict(reviews, config.bots.reviewer_login)
 
-    # Two stuck signatures share the same activity/grace gate:
-    #   1. Latest bot verdict is CHANGES_REQUESTED (fix loop stalled), or
-    #   2. NO substantive verdict at all — the first-review stranding case
-    #      (W2 wait-timeout, fail_no_token, or job timeout leave the PR with no
-    #      loop labels and no verdict, invisible to the old signature).
-    # An APPROVED verdict without the ai-approved label is W4's territory (its
-    # failure handler dismisses the approval), so it is not a stuck signature.
-    if verdict is not None and verdict.state != "CHANGES_REQUESTED":
+    # All stuck signatures share the same activity/grace gate:
+    #   1. Latest bot verdict is CHANGES_REQUESTED (fix loop stalled).
+    #   2. No live verdict (W2 wait-timeout, fail_no_token, or job timeout).
+    #   3. The approval is for an older commit (W5 never re-requested review).
+    #   4. W4 is installed and the head is approved but not labelled (W4 never
+    #      ran or didn't finish, or the label was removed).
+    #   5. `ai-approved` is present but the latest verdict is not an approval.
+    signature = _stuck_signature(verdict, labels, head_sha, config, w4_installed=w4_installed)
+    if _is_review_pending(signature, labels, config):
+        return WatchdogCandidateEvaluation(
+            pr_number=pr_number,
+            branch=branch,
+            stuck=False,
+            should_ensure_label=False,
+            should_notify=False,
+            reflag=False,
+            reason="labels_not_stuck_signature",
+            head_sha=head_sha,
+            labels=labels,
+            linked_issue_id=linked_issue_id,
+        )
+    if verdict is not None and not signature:
         return WatchdogCandidateEvaluation(
             pr_number=pr_number,
             branch=branch,
@@ -369,7 +480,20 @@ def evaluate_watchdog_candidate(
     checks_active = _has_active_check_runs(check_runs, cutoff)
     events_active = _has_active_label_events(issue_events, config.labels.loop_labels, cutoff)
 
-    if runs_active or checks_active or events_active:
+    # W4 only starts once the approval is submitted, so give it the grace window too.
+    approval_active = (
+        verdict is not None
+        and verdict.state == "APPROVED"
+        and _is_after_cutoff(verdict.submitted_at, cutoff)
+    )
+
+    # A push or dismissal leaves no trace in the other signals until CI registers.
+    problem = _approval_problem(signature, verdict, head_sha, config)
+    update_active = bool(problem) and _is_after_cutoff(
+        pr_data.get("updatedAt") or pr_data.get("updated_at"), cutoff
+    )
+
+    if runs_active or checks_active or events_active or approval_active or update_active:
         return WatchdogCandidateEvaluation(
             pr_number=pr_number,
             branch=branch,
@@ -380,6 +504,8 @@ def evaluate_watchdog_candidate(
             reason=(
                 f"recent_activity:runs={runs_active},"
                 f"checks={checks_active},label_events={events_active}"
+                f"{',approval=True' if approval_active else ''}"
+                f"{',pr_updated=True' if update_active else ''}"
             ),
             head_sha=head_sha,
             labels=labels,
@@ -391,6 +517,9 @@ def evaluate_watchdog_candidate(
 
     # Watchdog flag markers are posted by the workflow's `GITHUB_TOKEN`; count only
     # markers authored by that identity so a spoofed comment can never silence W6.
+    if not problem:
+        # An earlier approval flag does not explain a stalled fix or a missing verdict.
+        comments = [c for c in comments if PROBLEM_LINE_PREFIX not in str(c.get("body") or "")]
     flag_count = count_marker(comments, MARKER_WATCHDOG_FLAGGED, author_login=ORCHESTRATION_LOGIN)
     last_flag_ts = (
         latest_marker_timestamp(comments, MARKER_WATCHDOG_FLAGGED, author_login=ORCHESTRATION_LOGIN)
@@ -412,7 +541,23 @@ def evaluate_watchdog_candidate(
         elif last_flag_dt < verdict_dt:
             reflag = True
 
+    # An older flag for another reason (or head) does not explain this problem.
+    if problem and flag_count > 0:
+        same_problem = [c for c in comments if problem in str(c.get("body") or "")]
+        if not count_marker(
+            same_problem, MARKER_WATCHDOG_FLAGGED, author_login=ORCHESTRATION_LOGIN
+        ):
+            reflag = True
+
     should_notify = (flag_count == 0) or reflag
+
+    reason = signature
+    if signature == STUCK_CHANGES_REQUESTED:
+        reason = (
+            "stuck_reflag"
+            if reflag
+            else ("stuck_new" if flag_count == 0 else "stuck_already_flagged")
+        )
 
     return WatchdogCandidateEvaluation(
         pr_number=pr_number,
@@ -421,15 +566,7 @@ def evaluate_watchdog_candidate(
         should_ensure_label=True,
         should_notify=should_notify,
         reflag=reflag,
-        reason=(
-            "stuck_no_verdict"
-            if verdict is None
-            else (
-                "stuck_reflag"
-                if reflag
-                else ("stuck_new" if flag_count == 0 else "stuck_already_flagged")
-            )
-        ),
+        reason=reason,
         head_sha=head_sha,
         labels=labels,
         latest_verdict_state=verdict.state if verdict else "",
@@ -440,6 +577,7 @@ def evaluate_watchdog_candidate(
         recent_runs_summary=_format_recent_runs(workflow_runs),
         linked_issue_id=linked_issue_id,
         mergeable_conflicting=mergeable_conflicting,
+        approval_problem=problem,
     )
 
 
@@ -456,8 +594,9 @@ def run_watchdog_scan(
     """Scan open admitted PRs via `client`, apply flag-only actions if `not dry_run`.
 
     At most `limits.watchdog_max_prs` PRs are inspected, oldest first. PRs that are
-    not admitted, already carry an active/terminal loop label, or whose latest bot
-    verdict is not CHANGES_REQUESTED do not count.
+    not admitted, have a review requested or need a human, have a review pending without
+    an approval problem, or have a bot approval of the current head and the `approved`
+    label (not needed without W4) do not count.
 
     When `tracker_client` is provided (Linear or Jira backend), each stuck candidate's
     needs-human outcome is mirrored to the linked tracker issue after the
@@ -480,6 +619,19 @@ def run_watchdog_scan(
     fetch_errors = 0
     mutation_errors = 0
     pending: list[int] = []
+    w4_state: bool | GitHubAPIError | None = None
+
+    def is_w4_installed() -> bool:
+        """Look W4 up at most once per scan; a failed lookup fails every PR that needs it."""
+        nonlocal w4_state
+        if w4_state is None:
+            try:
+                w4_state = client.is_workflow_active(repo, W4_WORKFLOW_FILE)
+            except GitHubAPIError as exc:
+                w4_state = exc
+        if isinstance(w4_state, GitHubAPIError):
+            raise w4_state
+        return w4_state
 
     for item in listing:
         raw_number = item.get("number") if isinstance(item, dict) else None
@@ -500,14 +652,14 @@ def run_watchdog_scan(
                 )
             )
             continue
-        if _has_loop_state_label(extract_label_names(item), config):
+        if _has_skip_label(extract_label_names(item), config):
             continue
         if is_pr_admitted(item, config, repo, check_fork="head" in item).admitted:
             pending.append(pr_number)
 
     # Only PRs that still qualify after the full fetch and verdict check (or fail to
     # fetch) use up `watchdog_max_prs`; otherwise old PRs that never leave the list,
-    # such as labelled forks or approved PRs, would permanently starve newer stuck ones.
+    # such as labelled forks or PRs awaiting merge, would permanently starve newer stuck ones.
     inspected = 0
     for pr_number in sorted(pending):
         if inspected >= config.limits.watchdog_max_prs:
@@ -562,7 +714,25 @@ def run_watchdog_scan(
 
             reviews = client.list_pr_reviews(repo, pr_number)
             verdict = latest_substantive_verdict(reviews, config.bots.reviewer_login)
-            if verdict is not None and verdict.state != "CHANGES_REQUESTED":
+            signature = _stuck_signature(verdict, labels, head_sha, config, w4_installed=True)
+            if _is_review_pending(signature, labels, config):
+                inspected -= 1
+                candidates.append(
+                    WatchdogCandidateEvaluation(
+                        pr_number=pr_number,
+                        branch=branch,
+                        stuck=False,
+                        should_ensure_label=False,
+                        should_notify=False,
+                        reflag=False,
+                        reason="labels_not_stuck_signature",
+                        head_sha=head_sha,
+                        labels=labels,
+                    )
+                )
+                continue
+            w4_installed = signature != STUCK_APPROVAL_NOT_LABELLED or is_w4_installed()
+            if verdict is not None and (not signature or not w4_installed):
                 inspected -= 1
                 candidates.append(
                     WatchdogCandidateEvaluation(
@@ -601,6 +771,7 @@ def run_watchdog_scan(
                 issue_events=issue_events,
                 comments=comments,
                 config=config,
+                w4_installed=w4_installed,
                 now=current_time,
             )
             candidates.append(evaluation)
@@ -633,13 +804,24 @@ def run_watchdog_scan(
                             if evaluation.mergeable_conflicting
                             else ""
                         )
+                        problem_note = (
+                            f" {evaluation.approval_problem}" if evaluation.approval_problem else ""
+                        )
+                        present = [
+                            lbl
+                            for lbl in (config.labels.approved, config.labels.review_pending)
+                            if lbl in evaluation.labels
+                        ]
+                        label_note = "no loop labels"
+                        if present:
+                            label_note += f" except {', '.join(present)}"
                         with contextlib.suppress(Exception):
                             notify_callback(
                                 pr_number,
                                 f"PR #{pr_number}: review-loop watchdog flagged a silent dead-end."
-                                f"{conflict_note} Latest bot verdict "
+                                f"{conflict_note}{problem_note} Latest bot verdict "
                                 f"({evaluation.latest_verdict_state or 'none'} @ "
-                                f"{evaluation.latest_verdict_at or 'unknown'}); no loop labels; "
+                                f"{evaluation.latest_verdict_at or 'unknown'}); {label_note}; "
                                 f"no workflow activity for {config.limits.watchdog_grace_minutes} "
                                 "min. Flag-only — human takeover required.",
                             )

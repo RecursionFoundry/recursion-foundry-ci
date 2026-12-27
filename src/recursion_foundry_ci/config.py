@@ -79,14 +79,13 @@ class LabelsConfig:
         )
 
     @property
-    def active_or_terminal_loop_labels(self) -> tuple[str, ...]:
-        """Labels whose presence means a PR is NOT in the silent-stuck signature."""
-        return (
-            self.review_requested,
-            self.review_pending,
-            self.needs_human,
-            self.approved,
-        )
+    def watchdog_skip_labels(self) -> tuple[str, ...]:
+        """Loop labels that always make W6 skip a PR.
+
+        W6 also checks PRs labelled `approved` (an approval must still back it) or
+        `review_pending` (it stays behind when W4 never runs).
+        """
+        return (self.review_requested, self.needs_human)
 
 
 @dataclass(frozen=True)

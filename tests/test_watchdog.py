@@ -1280,6 +1280,10 @@ def _open_pr(
     }
 
 
+def _review(state: str, commit: str | None = "sha-1", ts: str = OLD_TS) -> dict[str, object]:
+    return {**_cr_reviews(ts)[0], "state": state, "commit_id": commit}
+
+
 def _capped(config: Config, cap: int, **admission: object) -> Config:
     return replace(
         config,
@@ -1385,7 +1389,7 @@ def test_watchdog_same_repo_finds_stuck_pr_behind_newer_non_admitted_prs(
     "blocker",
     [
         {"labels": ("ai-pr", "needs-human")},
-        {"labels": ("ai-pr", "ai-approved")},
+        {"labels": ("ai-pr", "ai-approved", "needs-human")},
         {"labels": ("ai-pr",), "head_repo": "attacker/repo"},
         {"labels": ("ai-pr",), "draft": True},
     ],
@@ -1411,16 +1415,17 @@ def test_watchdog_older_approved_prs_do_not_starve_stuck_pr(
     fake_client: FakeGitHubClient,
     sample_config: Config,
 ) -> None:
-    """An approval without the ai-approved label is only visible after fetching reviews."""
-    fake_client.prs = {n: _open_pr(n, "ai-pr") for n in range(1, 5)}
+    """PRs awaiting merge are only recognisable after fetching reviews."""
+    fake_client.prs = {n: _open_pr(n, "ai-pr", "ai-approved") for n in range(1, 4)}
+    fake_client.prs[4] = _open_pr(4, "ai-pr")
     for number in (1, 2, 3):
-        approval = {**_cr_reviews()[0], "state": "APPROVED"}
-        fake_client.reviews[number] = [approval]
+        fake_client.reviews[number] = [_review("APPROVED", f"sha-{number}")]
 
     config = _capped(sample_config, 2)
     report = run_watchdog_scan(fake_client, "org/repo", config, dry_run=True, now=NOW)
 
     assert report.flagged_prs == (4,)
+    assert [c.reason for c in report.candidates[:3]] == ["latest_verdict:APPROVED"] * 3
 
 
 def test_watchdog_cap_keeps_oldest_admitted_prs(
@@ -1472,7 +1477,7 @@ def test_watchdog_fetches_only_prs_that_pass_the_listing_filter(
 ) -> None:
     fake_client.prs = {
         1: _open_pr(1, "ai-pr", "needs-human"),
-        2: _open_pr(2, "ai-pr", "ai-review-pending"),
+        2: _open_pr(2, "ai-pr", "ai-review-requested"),
         3: _open_pr(3, "ai-pr", draft=True),
         4: _open_pr(4, "ai-pr", head_repo="attacker/repo"),
         5: _open_pr(5, "ai-pr"),
@@ -1482,3 +1487,462 @@ def test_watchdog_fetches_only_prs_that_pass_the_listing_filter(
     )
     assert fake_client.pr_fetches == expected_fetches
     assert report.flagged_prs == (5,)
+
+
+# ---------------------------------------------------------------------------
+# Approvals that no longer match the PR (REC-109)
+# ---------------------------------------------------------------------------
+
+LABELLED = ("ai-pr", "ai-approved")
+PENDING = ("ai-pr", "ai-review-pending")
+OUTDATED = "stuck_outdated_approval"
+NOT_LABELLED = "stuck_approval_not_labelled"
+UNBACKED = "stuck_unbacked_approved_label"
+
+APPROVAL_CASES = [
+    pytest.param(("ai-pr",), [_review("APPROVED", "sha-old")], OUTDATED, id="outdated"),
+    pytest.param(LABELLED, [_review("APPROVED", "sha-old")], OUTDATED, id="outdated-labelled"),
+    pytest.param(LABELLED, [_review("APPROVED", None)], OUTDATED, id="no-commit"),
+    pytest.param(("ai-pr",), [_review("APPROVED")], NOT_LABELLED, id="not-labelled"),
+    pytest.param(LABELLED, [_review("DISMISSED")], UNBACKED, id="dismissed"),
+    pytest.param(LABELLED, [], UNBACKED, id="no-review"),
+    pytest.param(LABELLED, [_review("CHANGES_REQUESTED")], UNBACKED, id="changes-requested"),
+    # W2 leaves ai-review-pending on after its verdict; only W3/W4 remove it.
+    pytest.param(PENDING, [_review("APPROVED")], NOT_LABELLED, id="pending-w4-never-ran"),
+    pytest.param(PENDING, [_review("APPROVED", "sha-old")], OUTDATED, id="pending-outdated"),
+    pytest.param((*LABELLED, "ai-review-pending"), [], UNBACKED, id="pending-unbacked"),
+]
+
+
+@pytest.mark.parametrize(("labels", "reviews", "reason"), APPROVAL_CASES)
+def test_watchdog_flags_approval_mismatch_once(
+    fake_client: FakeGitHubClient,
+    sample_config: Config,
+    labels: tuple[str, ...],
+    reviews: list[dict[str, object]],
+    reason: str,
+) -> None:
+    fake_client.prs[1] = _open_pr(1, *labels)
+    fake_client.reviews[1] = reviews
+    notified: list[str] = []
+
+    def scan() -> tuple[str, bool, bool]:
+        report = run_watchdog_scan(
+            fake_client,
+            "org/repo",
+            sample_config,
+            dry_run=False,
+            now=NOW,
+            notify_callback=lambda _pr, msg: notified.append(msg),
+        )
+        (cand,) = report.candidates
+        return cand.reason, cand.stuck, cand.should_notify
+
+    assert scan() == (reason, True, True)
+    assert fake_client.added_labels == [("org/repo", 1, ["needs-human"])]
+    assert fake_client.removed_labels == []
+
+    body = fake_client.posted_comments[0][2]
+    blocking = "`needs-human` (from the linked issue too, if set there)"
+    if "ai-approved" in labels:
+        blocking += " and `ai-approved`"
+    assert (
+        f"remove {blocking}, then add `ai-review-requested` (remove it first if already present)."
+    ) in body
+    if reason == OUTDATED:
+        approved = reviews[0]["commit_id"] or "unknown"
+        assert f"for commit `{approved}`, but the current head is `sha-1`" in body
+    elif reason == NOT_LABELLED:
+        assert "(W4) did not run or finish, or the label was removed." in body
+    else:
+        live = bool(reviews) and reviews[0]["state"] == "CHANGES_REQUESTED"
+        state = "CHANGES_REQUESTED" if live else "missing or dismissed"
+        assert f"latest live bot verdict is {state}, so no approval backs the label." in body
+    problem = body.split("- Problem: ", 1)[1].splitlines()[0]
+    assert f"silent dead-end. {problem} Latest bot verdict" in notified[0]
+    present = ", ".join(labels[1:])
+    assert f"no loop labels{' except ' + present if present else ''};" in notified[0]
+
+    # Next scan, after the fake records the flag the way GitHub would.
+    fake_client.comments[1] = [
+        {"body": body, "created_at": RECENT_TS, "user": {"login": "github-actions[bot]"}}
+    ]
+    assert scan() == (reason, True, False)
+    assert len(fake_client.posted_comments) == len(notified) == 1
+
+
+@pytest.mark.parametrize(("labels", "reviews", "reason"), APPROVAL_CASES)
+def test_watchdog_approval_mismatch_waits_for_grace_window(
+    fake_client: FakeGitHubClient,
+    sample_config: Config,
+    labels: tuple[str, ...],
+    reviews: list[dict[str, object]],
+    reason: str,
+) -> None:
+    fake_client.prs[1] = _open_pr(1, *labels)
+    fake_client.reviews[1] = reviews
+    fake_client.check_runs["sha-1"] = [{"status": "completed", "completed_at": RECENT_TS}]
+    report = run_watchdog_scan(fake_client, "org/repo", sample_config, now=NOW)
+    assert [c.reason for c in report.candidates] == [
+        "recent_activity:runs=False,checks=True,label_events=False"
+    ]
+
+
+@pytest.mark.parametrize("commit", ["sha-1", "sha-old"])
+def test_watchdog_recent_approval_counts_as_activity(
+    fake_client: FakeGitHubClient, sample_config: Config, commit: str
+) -> None:
+    fake_client.prs[1] = _open_pr(1, "ai-pr")
+    fake_client.reviews[1] = [_review("APPROVED", commit, RECENT_TS)]
+    report = run_watchdog_scan(fake_client, "org/repo", sample_config, now=NOW)
+    assert [(c.stuck, c.reason) for c in report.candidates] == [
+        (False, "recent_activity:runs=False,checks=False,label_events=False,approval=True")
+    ]
+
+
+@pytest.mark.parametrize("label", ["ai-review-requested", "needs-human"])
+def test_watchdog_other_loop_label_still_hides_approved_pr(
+    fake_client: FakeGitHubClient, sample_config: Config, label: str
+) -> None:
+    fake_client.prs[1] = _open_pr(1, *LABELLED, label)
+    fake_client.reviews[1] = [_review("APPROVED", "sha-old")]
+    report = run_watchdog_scan(fake_client, "org/repo", sample_config, now=NOW)
+    assert (report.candidates, fake_client.pr_fetches) == ((), [])
+
+    evaluation = evaluate_watchdog_candidate(
+        repo="org/repo",
+        pr_number=1,
+        branch="feature/1",
+        pr_data=fake_client.prs[1],
+        reviews=fake_client.reviews[1],
+        workflow_runs=[],
+        check_runs=[],
+        issue_events=[],
+        comments=[],
+        config=sample_config,
+        now=NOW,
+    )
+    assert (evaluation.stuck, evaluation.reason) == (False, "labels_not_stuck_signature")
+
+
+@pytest.mark.parametrize("labels", [("ai-pr",), PENDING])
+@pytest.mark.parametrize("workflows", [{}, {"pr-approved.yml": "disabled_manually"}])
+def test_watchdog_without_w4_treats_unlabelled_approval_as_healthy(
+    fake_client: FakeGitHubClient,
+    sample_config: Config,
+    workflows: dict[str, str],
+    labels: tuple[str, ...],
+) -> None:
+    """W2 + W6 is a supported install: approved PRs rest there without `ai-approved`."""
+    fake_client.workflows = workflows
+    fake_client.prs = {n: _open_pr(n, *labels) for n in range(1, 5)}
+    for number in (1, 2, 3):
+        fake_client.reviews[number] = [_review("APPROVED", f"sha-{number}")]
+    fake_client.reviews[4] = [_review("APPROVED", "sha-old")]
+
+    report = run_watchdog_scan(fake_client, "org/repo", _capped(sample_config, 1), now=NOW)
+
+    assert [c.reason for c in report.candidates] == ["latest_verdict:APPROVED"] * 3 + [OUTDATED]
+    assert report.flagged_prs == (4,)
+    assert fake_client.workflow_lookups == ["pr-approved.yml"]
+
+    evaluation = evaluate_watchdog_candidate(
+        repo="org/repo",
+        pr_number=1,
+        branch="feature/1",
+        pr_data=fake_client.prs[1],
+        reviews=fake_client.reviews[1],
+        workflow_runs=[],
+        check_runs=[],
+        issue_events=[],
+        comments=[],
+        config=sample_config,
+        w4_installed=False,
+        now=NOW,
+    )
+    assert (evaluation.stuck, evaluation.reason) == (False, "latest_verdict:APPROVED")
+
+
+def test_watchdog_looks_up_w4_only_when_needed(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    fake_client.prs = {1: _open_pr(1, "ai-pr"), 2: _open_pr(2, *LABELLED), 3: _open_pr(3, "ai-pr")}
+    fake_client.reviews = {
+        1: _cr_reviews(),
+        2: [_review("APPROVED", "sha-2")],
+        3: [_review("APPROVED", "sha-old")],
+    }
+    run_watchdog_scan(fake_client, "org/repo", sample_config, now=NOW)
+    assert fake_client.workflow_lookups == []
+
+    fake_client.prs |= {n: _open_pr(n, "ai-pr") for n in (4, 5)}
+    fake_client.reviews |= {n: [_review("APPROVED", f"sha-{n}")] for n in (4, 5)}
+    report = run_watchdog_scan(fake_client, "org/repo", sample_config, now=NOW)
+    assert [c.reason for c in report.candidates[3:]] == [NOT_LABELLED] * 2
+    assert fake_client.workflow_lookups == ["pr-approved.yml"]
+
+
+def test_watchdog_w4_lookup_failure_is_a_fetch_error(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    fake_client.errors["is_workflow_active"] = GitHubAPIError("403 forbidden", status_code=403)
+    fake_client.prs = {n: _open_pr(n, "ai-pr") for n in (1, 2)}
+    fake_client.reviews = {n: [_review("APPROVED", f"sha-{n}")] for n in (1, 2)}
+    with pytest.raises(WatchdogAllFetchesFailedError, match="2/2"):
+        run_watchdog_scan(fake_client, "org/repo", sample_config, now=NOW)
+    assert fake_client.workflow_lookups == ["pr-approved.yml"]
+
+    fake_client.prs[3] = _open_pr(3, "ai-pr")
+    report = run_watchdog_scan(fake_client, "org/repo", sample_config, now=NOW)
+    assert [c.fetch_error for c in report.candidates] == ["403 forbidden"] * 2 + [None]
+    assert report.flagged_prs == (3,)
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        # Flagged as not labelled; a human labels it, then a push makes it outdated.
+        (
+            ("sha-1", ("ai-pr",), [_review("APPROVED")]),
+            ("sha-2", LABELLED, [_review("APPROVED")]),
+        ),
+        # Outdated, then outdated again at a newer head.
+        (
+            ("sha-2", ("ai-pr",), [_review("APPROVED")]),
+            ("sha-3", ("ai-pr",), [_review("APPROVED")]),
+        ),
+        # Dismissed again at a newer head.
+        (
+            ("sha-1", LABELLED, [_review("DISMISSED")]),
+            ("sha-2", LABELLED, [_review("DISMISSED")]),
+        ),
+        # Flagged for a stalled fix; later approved, dismissed, and left labelled.
+        (
+            ("sha-1", ("ai-pr",), [_review("CHANGES_REQUESTED")]),
+            ("sha-2", LABELLED, [_review("DISMISSED")]),
+        ),
+    ],
+    ids=[
+        "not-labelled-to-outdated",
+        "outdated-at-new-head",
+        "unbacked-at-new-head",
+        "old-flag-to-unbacked",
+    ],
+)
+def test_watchdog_explains_a_new_approval_problem_once(
+    fake_client: FakeGitHubClient,
+    sample_config: Config,
+    before: tuple[str, tuple[str, ...], list[dict[str, object]]],
+    after: tuple[str, tuple[str, ...], list[dict[str, object]]],
+) -> None:
+    def scan(state: tuple[str, tuple[str, ...], list[dict[str, object]]]) -> tuple[bool, bool]:
+        head_sha, labels, reviews = state
+        pr = _open_pr(1, *labels)
+        pr["head"] = {**pr["head"], "sha": head_sha}  # type: ignore[dict-item]
+        fake_client.prs[1] = pr
+        fake_client.reviews[1] = reviews
+        report = run_watchdog_scan(fake_client, "org/repo", sample_config, dry_run=False, now=NOW)
+        # The fake records no author; GitHub would record the workflow token's.
+        for comment in fake_client.comments[1]:
+            comment |= {"user": {"login": "github-actions[bot]"}, "created_at": RECENT_TS}
+        return report.candidates[0].should_notify, report.candidates[0].reflag
+
+    assert scan(before) == (True, False)
+    assert scan(after) == (True, True)
+    assert "- Problem: " in fake_client.posted_comments[1][2]
+    assert scan(after) == (False, False)
+    assert len(fake_client.posted_comments) == 2
+
+
+def test_watchdog_spoofed_problem_comment_does_not_silence_flag(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    fake_client.prs[1] = _open_pr(1, *LABELLED)
+    run_watchdog_scan(fake_client, "org/repo", sample_config, dry_run=False, now=NOW)
+    body = fake_client.posted_comments[0][2]
+    fake_client.comments[1] = [
+        {"body": body, "created_at": RECENT_TS, "user": {"login": "mallory"}},
+        {
+            "body": f"{MARKER_WATCHDOG_FLAGGED}\nolder flag",
+            "created_at": RECENT_TS,
+            "user": {"login": "github-actions[bot]"},
+        },
+    ]
+    report = run_watchdog_scan(fake_client, "org/repo", sample_config, now=NOW)
+    assert report.flagged_prs == (1,)
+
+
+@pytest.mark.parametrize("reviews", [[], _cr_reviews()], ids=["no-verdict", "changes-requested"])
+def test_watchdog_pending_label_still_hides_pr_without_approval(
+    fake_client: FakeGitHubClient, sample_config: Config, reviews: list[dict[str, object]]
+) -> None:
+    fake_client.prs = {1: _open_pr(1, *PENDING), 2: _open_pr(2, *PENDING), 3: _open_pr(3, "ai-pr")}
+    fake_client.reviews = {1: reviews, 2: reviews}
+    report = run_watchdog_scan(fake_client, "org/repo", _capped(sample_config, 1), now=NOW)
+    assert [c.reason for c in report.candidates[:2]] == ["labels_not_stuck_signature"] * 2
+    assert report.flagged_prs == (3,)
+    # Nothing beyond the PR and its reviews is fetched for the hidden PRs.
+    assert {sha for sha, _ in fake_client.workflow_run_queries if sha} == {"sha-3"}
+
+    evaluation = evaluate_watchdog_candidate(
+        repo="org/repo",
+        pr_number=1,
+        branch="feature/1",
+        pr_data=fake_client.prs[1],
+        reviews=reviews,
+        workflow_runs=[],
+        check_runs=[],
+        issue_events=[],
+        comments=[],
+        config=sample_config,
+        now=NOW,
+    )
+    assert (evaluation.stuck, evaluation.reason) == (False, "labels_not_stuck_signature")
+
+
+def test_watchdog_healthy_pending_prs_do_not_starve_stuck_pr(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    fake_client.prs = {n: _open_pr(n, *LABELLED, "ai-review-pending") for n in (1, 2)}
+    fake_client.reviews = {n: [_review("APPROVED", f"sha-{n}")] for n in (1, 2)}
+    fake_client.prs[3] = _open_pr(3, "ai-pr")
+    report = run_watchdog_scan(fake_client, "org/repo", _capped(sample_config, 1), now=NOW)
+    assert [c.reason for c in report.candidates[:2]] == ["latest_verdict:APPROVED"] * 2
+    assert report.flagged_prs == (3,)
+
+
+@pytest.mark.parametrize("commit", ["sha-1", "sha-old"])
+def test_watchdog_leaves_a_running_re_review_alone(
+    fake_client: FakeGitHubClient, sample_config: Config, commit: str
+) -> None:
+    fake_client.prs[1] = _open_pr(1, *PENDING)
+    fake_client.reviews[1] = [_review("APPROVED", commit)]
+    fake_client.issue_events[1] = [
+        {"event": "labeled", "label": {"name": "ai-review-pending"}, "created_at": RECENT_TS}
+    ]
+    report = run_watchdog_scan(fake_client, "org/repo", sample_config, now=NOW)
+    assert [c.reason for c in report.candidates] == [
+        "recent_activity:runs=False,checks=False,label_events=True"
+    ]
+
+
+def test_watchdog_restart_steps_unblock_w2_with_linked_issue(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    config = _linear_config(sample_config)
+    tracker = FakeIssueTrackerClient()
+    tracker.issues["REC-42"] = make_tracker_issue("REC-42", labels=("ai-pr",))
+    pr = _open_pr(1, *LABELLED, "ai-review-pending")
+    pr["head"] = {**pr["head"], "ref": "agent/issue-REC-42"}  # type: ignore[dict-item]
+    fake_client.prs[1] = pr
+    fake_client.reviews[1] = [_review("APPROVED", "sha-old")]
+
+    def w2_preflight(*labels: str) -> tuple[bool, str]:
+        fake_client.prs[1] = {**pr, "labels": [{"name": label} for label in labels]}
+        res = check_pr_preflight(
+            fake_client, "org/repo", 1, config, require_ai_pr=True, tracker_client=tracker
+        )
+        return res.proceed, res.reason
+
+    run_watchdog_scan(
+        fake_client, "org/repo", config, dry_run=False, now=NOW, tracker_client=tracker
+    )
+    body = fake_client.posted_comments[0][2]
+    assert "`needs-human` (from the linked issue too, if set there) and `ai-approved`" in body
+
+    # Steps followed on the PR only: the mirrored label on the issue still blocks W2.
+    restarted = (*PENDING, "ai-review-requested")
+    assert w2_preflight(*restarted) == (False, "linked_issue_blocked:REC-42:needs-human")
+    tracker.remove_label("REC-42", "needs-human")
+    assert w2_preflight(*restarted, "ai-approved") == (False, "blocked_label:ai-approved")
+    # A leftover ai-review-pending does not block it.
+    assert w2_preflight(*restarted) == (True, "ok")
+
+
+@pytest.mark.parametrize("key", ["updated_at", "updatedAt"])
+@pytest.mark.parametrize(("labels", "reviews", "reason"), APPROVAL_CASES)
+def test_watchdog_recent_pr_update_delays_only_approval_flags(
+    fake_client: FakeGitHubClient,
+    sample_config: Config,
+    labels: tuple[str, ...],
+    reviews: list[dict[str, object]],
+    reason: str,
+    key: str,
+) -> None:
+    """A push or dismissal is not flagged before CI has had time to register."""
+    fake_client.prs = {
+        1: {**_open_pr(1, *labels), key: RECENT_TS},
+        2: {**_open_pr(2, *labels), key: OLD_TS},
+        3: {**_open_pr(3, "ai-pr"), key: RECENT_TS},
+        4: {**_open_pr(4, "ai-pr"), key: RECENT_TS},
+    }
+    on_two = [{**r, "commit_id": "sha-2"} if r["commit_id"] == "sha-1" else r for r in reviews]
+    fake_client.reviews = {1: reviews, 2: on_two, 4: _cr_reviews()}
+    report = run_watchdog_scan(fake_client, "org/repo", sample_config, now=NOW)
+    assert [c.reason for c in report.candidates] == [
+        "recent_activity:runs=False,checks=False,label_events=False,pr_updated=True",
+        reason,
+        "stuck_no_verdict",
+        "stuck_new",
+    ]
+
+
+def test_watchdog_recent_changes_requested_is_not_activity(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    fake_client.prs = {1: _open_pr(1, "ai-pr"), 2: _open_pr(2, *LABELLED)}
+    fake_client.reviews = {1: _cr_reviews(RECENT_TS), 2: _cr_reviews(RECENT_TS)}
+    report = run_watchdog_scan(fake_client, "org/repo", sample_config, now=NOW)
+    assert [c.reason for c in report.candidates] == ["stuck_new", UNBACKED]
+
+
+@pytest.mark.parametrize(
+    ("reviews", "reasons"),
+    [
+        ([], ("stuck_no_verdict", "stuck_no_verdict")),
+        ([_review("CHANGES_REQUESTED")], ("stuck_new", "stuck_already_flagged")),
+    ],
+    ids=["no-verdict", "changes-requested"],
+)
+def test_watchdog_approval_flag_does_not_silence_a_later_problem(
+    fake_client: FakeGitHubClient,
+    sample_config: Config,
+    reviews: list[dict[str, object]],
+    reasons: tuple[str, str],
+) -> None:
+    fake_client.prs[1] = _open_pr(1, "ai-pr")
+
+    def scan() -> tuple[str, bool]:
+        report = run_watchdog_scan(fake_client, "org/repo", sample_config, dry_run=False, now=NOW)
+        for comment in fake_client.comments[1]:
+            comment |= {"user": {"login": "github-actions[bot]"}, "created_at": RECENT_TS}
+        return report.candidates[0].reason, report.candidates[0].should_notify
+
+    fake_client.reviews[1] = [_review("APPROVED")]
+    assert scan() == (NOT_LABELLED, True)
+    fake_client.reviews[1] = reviews
+    assert scan() == (reasons[0], True)
+    assert scan() == (reasons[1], False)
+    assert len(fake_client.posted_comments) == 2
+
+
+def test_watchdog_approval_flag_does_not_count_as_last_flag_time(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    """Old flag, newer CHANGES_REQUESTED, then an approval flag: still a reflag."""
+    fake_client.prs[1] = _open_pr(1, "ai-pr")
+    fake_client.reviews[1] = _cr_reviews("2026-10-10T06:00:00Z")
+    fake_client.comments[1] = [
+        {
+            "body": f"{MARKER_WATCHDOG_FLAGGED}\n{text}",
+            "created_at": ts,
+            "user": {"login": "github-actions[bot]"},
+        }
+        for text, ts in (
+            ("old flag", "2026-10-10T05:00:00Z"),
+            ("- Problem: approval", "2026-10-10T07:00:00Z"),
+        )
+    ]
+    (cand,) = run_watchdog_scan(fake_client, "org/repo", sample_config, now=NOW).candidates
+    assert (cand.reason, cand.should_notify) == ("stuck_reflag", True)
+    assert (cand.flag_count, cand.last_flag_at) == (1, "2026-10-10T05:00:00Z")

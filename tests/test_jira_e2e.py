@@ -475,8 +475,9 @@ def test_e2e_jira_full_journey_never_reapplies_ready_label(
     assert last_posted[0] == "PROJ-42"
     assert last_posted[1].startswith(MARKER_MIRROR_NEEDS_HUMAN)
 
-    # --- Stage 8: W6 watchdog flag-only sync. PR 18 carries an APPROVED bot
-    # verdict (W4's territory — never a stuck signature), so only PR 19 flags.
+    # --- Stage 8: W6 watchdog flag-only sync. PR 18 is approved at its
+    # current head and labelled by W4 (healthy), so only PR 19 flags.
+    fake_client.prs[18]["labels"].append({"name": "ai-approved"})
     fake_client.reviews[18] = [
         {
             "id": 400,
