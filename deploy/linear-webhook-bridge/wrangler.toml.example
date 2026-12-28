@@ -1,0 +1,35 @@
+# Copy to wrangler.toml and replace the values under [vars].
+# Secrets do not belong here. Set them with `wrangler secret put`:
+#   LINEAR_WEBHOOK_SECRET, GITHUB_APP_PRIVATE_KEY
+
+name = "linear-webhook-bridge"
+main = "src/index.mjs"
+compatibility_date = "2026-07-30"
+workers_dev = true
+preview_urls = false
+
+[vars]
+# Must match [linear] and [labels] in the target repository's .agentic-ci.toml.
+TEAM_KEY = "REC"
+READY_LABEL = "Ready for work"
+BLOCKING_LABELS = "needs-human,workflow-changes,ai-pr,epic,initiative"
+ALLOWED_STATE_TYPES = "backlog,unstarted"
+
+GITHUB_REPOSITORY = "your-org/your-repo"
+GITHUB_APP_CLIENT_ID = "Iv23liXXXXXXXXXXXXXX"
+GITHUB_APP_INSTALLATION_ID = "12345678"
+
+# Remembers dispatched changes, so that a repeated webhook starts W1 only once.
+[[durable_objects.bindings]]
+name = "DELIVERIES"
+class_name = "DeliveryGuard"
+
+[exports.DeliveryGuard]
+type = "durable-object"
+storage = "sqlite"
+
+# Keep the Worker's own log lines, which hold no issue text. Invocation logs
+# would also store request headers.
+[observability.logs]
+enabled = true
+invocation_logs = false

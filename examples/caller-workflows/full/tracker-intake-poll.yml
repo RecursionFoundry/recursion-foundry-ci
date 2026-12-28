@@ -19,13 +19,15 @@ name: Tracker Intake Poll (W1 scheduler)
 # `concurrency:` is owned here: the reusable workflow must not duplicate it
 # with `cancel-in-progress: true`, or a run would cancel itself.
 #
-# NOTE: hosted-runner `*/15` cron schedules are best-effort (GitHub documents
-# delays of 15+ minutes and occasional dropped ticks) — treat the cadence as
-# "at most every 15 minutes", not as a precise timer.
+# NOTE: cron schedules are best-effort. GitHub delays or drops runs under load,
+# most of all at the start of the hour, so the minutes avoid the quarter-hour
+# peaks. Treat the cadence as "at most every 15 minutes". For prompt intake from
+# Linear, add the webhook bridge (deploy/linear-webhook-bridge/ upstream)
+# and keep this poller as the fallback.
 
 on:
   schedule:
-    - cron: '*/15 * * * *'
+    - cron: '7,22,37,52 * * * *'
   workflow_dispatch:
 
 permissions:

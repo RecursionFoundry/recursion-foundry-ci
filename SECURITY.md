@@ -25,7 +25,7 @@ Please report suspected vulnerabilities privately using **GitHub Private Vulnera
 - Navigate to **Security -> Advisories -> Report a vulnerability** to open a private security advisory directly with the maintainers.
 
 Include:
-- Affected component (`rf-ci` CLI module, workflow `W1`–`W6`, composite action, or `deploy/arc/` reference manifest)
+- Affected component (`rf-ci` CLI module, workflow `W1`–`W6`, composite action, or a reference deployment under `deploy/`)
 - Reproduction steps or proof-of-concept payload (e.g., crafted PR branch, label sequence, prompt injection vector, or workflow trigger)
 - Impact assessment (privilege escalation, workflow recursion, token leakage, protected-path bypass, etc.)
 

@@ -7,13 +7,20 @@ import os
 import re
 import subprocess
 import sys
+import tomllib
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from recursion_foundry_ci.config import DEPENDENCY_BOT_LOGINS, Config, PrAdmissionConfig
+from recursion_foundry_ci.config import (
+    DEPENDENCY_BOT_LOGINS,
+    Config,
+    LabelsConfig,
+    LinearConfig,
+    PrAdmissionConfig,
+)
 from recursion_foundry_ci.preflight import check_pr_preflight
 from recursion_foundry_ci.prompts import PromptRenderError, render_prompt
 from tests.conftest import FakeGitHubClient
@@ -1072,10 +1079,13 @@ def test_poller_scheduled_intake_invariants() -> None:
 
     # 1. Scheduled + manual triggers (owned by the thin caller).
     on = poll_caller[True] if True in poll_caller else poll_caller["on"]
-    assert any(str(entry.get("cron")) == "*/15 * * * *" for entry in (on["schedule"] or [])), (
-        "Poller must run on the 15-minute schedule"
-    )
+    #    The minutes avoid the quarter-hour peaks (REC-67), and the consumer
+    #    template carries the same schedule.
+    assert on["schedule"] == [{"cron": "7,22,37,52 * * * *"}]
     assert "workflow_dispatch" in on
+    example = _load_yaml_if_available(EXAMPLES_CALLER_DIR / "full" / "tracker-intake-poll.yml")
+    example_on = example[True] if True in example else example["on"]
+    assert example_on["schedule"] == on["schedule"]
 
     # 2. Single shared slot per tick with cancel-in-progress (owned by the thin
     #    caller): overlapping scheduled runs would double-count the per-tick
@@ -3102,6 +3112,35 @@ def test_deploy_arc_yaml_manifests_parse_cleanly() -> None:
         assert docs, f"No YAML documents parsed from {path}"
         for doc in docs:
             assert isinstance(doc, dict), f"Expected mapping document in {path}"
+
+
+def test_linear_webhook_bridge_ships_safe_defaults() -> None:
+    """REC-67: the bridge has no npm dependencies, its example config matches the
+    rf-ci defaults and holds no secrets, and CI runs its tests."""
+    bridge = REPO_ROOT / "deploy" / "linear-webhook-bridge"
+    assert not list(bridge.glob("package*.json"))
+    source = (bridge / "src" / "index.mjs").read_text(encoding="utf-8")
+    assert not re.search(r"^import\b|\bimport\(|\brequire\(", source, re.MULTILINE)
+
+    example = tomllib.loads((bridge / "wrangler.toml.example").read_text(encoding="utf-8"))
+    labels, linear = LabelsConfig(), LinearConfig()
+    env = example["vars"]
+    assert env["READY_LABEL"] == labels.ready_for_work
+    assert env["BLOCKING_LABELS"].split(",") == [
+        labels.needs_human,
+        labels.workflow_changes,
+        labels.ai_pr,
+        *labels.container_labels,
+    ]
+    assert env["ALLOWED_STATE_TYPES"].split(",") == list(linear.intake_allowed_state_types)
+    assert not {"LINEAR_WEBHOOK_SECRET", "GITHUB_APP_PRIVATE_KEY"} & set(env)
+
+    ci = _load_yaml_if_available(WORKFLOWS_DIR / "ci.yml")
+    assert any(
+        step.get("run") == "node --test"
+        and step.get("working-directory") == "deploy/linear-webhook-bridge"
+        for step in ci["jobs"]["guardrails-lint"]["steps"]
+    )
 
 
 # ---------------------------------------------------------------------------
