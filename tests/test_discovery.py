@@ -396,7 +396,9 @@ LINEAR_STATES = [
 
 @pytest.mark.parametrize("app", [False, True])
 def test_discover_linear(monkeypatch: pytest.MonkeyPatch, app: bool) -> None:
-    viewer = {"id": USER_ID, "name": "Worker", "email": "worker@example.com", "app": app}
+    # An app token's viewer is the app's own user, which has an address like this one.
+    email = "f00d@oauthapp.linear.app" if app else "worker@example.com"
+    viewer = {"id": USER_ID, "name": "Worker", "email": email, "app": app}
     calls = _fake_linear(monkeypatch, viewer, LINEAR_STATES)
     result = discover_linear(team_key="REC")
 
@@ -405,10 +407,10 @@ def test_discover_linear(monkeypatch: pytest.MonkeyPatch, app: bool) -> None:
         TrackerState("Todo", "unstarted"),
         TrackerState("In Progress", "started"),
     )
-    # The value must match the author that the marker check sees on the worker's comments.
-    comment = {"botActor": {"name": "Worker"}, "user": None} if app else {"user": viewer}
-    assert result.worker_author == _normalize_linear_comment(comment)["user"]["login"]
-    assert result.worker_author == ("Worker" if app else "worker@example.com")
+    # With this value, the marker check recognizes the worker's comments.
+    comment = {"user": viewer, "botActor": None}
+    normalized = _normalize_linear_comment(comment, result.account_id)
+    assert normalized["user"]["login"] == result.account_id
 
     assert calls[1]["variables"]["filter"] == {"team": {"key": {"eq": "REC"}}}
     assert not any("mutation" in call["query"] for call in calls)
@@ -419,7 +421,6 @@ def test_discover_linear(monkeypatch: pytest.MonkeyPatch, app: bool) -> None:
     [
         (None, LINEAR_STATES),
         ({"id": "", "email": "a@example.com"}, LINEAR_STATES),
-        ({"id": USER_ID, "name": "", "app": True}, LINEAR_STATES),
         # An unknown team key yields no states and no error.
         ({"id": USER_ID}, []),
         ({"id": USER_ID}, [{"id": "1", "name": "Todo"}]),
@@ -463,7 +464,7 @@ def test_discover_jira(monkeypatch: pytest.MonkeyPatch) -> None:
     todo, doing = _status("To Do", "new"), _status("In Progress", "indeterminate")
     calls = _fake_jira(monkeypatch, [{"statuses": [todo, doing]}, {"statuses": [todo]}])
     result = _discover_jira()
-    assert result.account_id == result.worker_author == "712020:abc"
+    assert result.account_id == "712020:abc"
     # Issue types share statuses, so each is listed once.
     assert result.states == (
         TrackerState("To Do", "new"),

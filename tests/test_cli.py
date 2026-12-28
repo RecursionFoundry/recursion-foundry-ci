@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import io
 import json
+import re
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from recursion_foundry_ci.cli import run_cli, write_github_outputs
 from recursion_foundry_ci.config import load_config
 from recursion_foundry_ci.jira import JiraAPIError, JiraAuthError, JiraNotFoundError
-from recursion_foundry_ci.linear import LinearAPIError, LinearNotFoundError
+from recursion_foundry_ci.linear import LinearAPIError, LinearNotFoundError, UrllibLinearClient
 from recursion_foundry_ci.markers import MARKER_DEFERRED_WORKFLOWS
 from recursion_foundry_ci.tracker import (
     IssueTrackerClient,
@@ -645,7 +647,11 @@ def _write_github_cfg(tmp_path: Path) -> Path:
 
 
 def _write_linear_cfg(
-    tmp_path: Path, *, team_key: str = "REC", mirror_pr_lifecycle: bool = False
+    tmp_path: Path,
+    *,
+    team_key: str = "REC",
+    mirror_pr_lifecycle: bool = False,
+    worker_author_name: str = "rf-ci-worker",
 ) -> Path:
     cfg = tmp_path / "linear.toml"
     cfg.write_text(
@@ -654,7 +660,7 @@ def _write_linear_cfg(
         '[hitl]\nbackend = "noop"\n'
         '[tracker]\nbackend = "linear"\n'
         f"mirror_pr_lifecycle = {str(mirror_pr_lifecycle).lower()}\n"
-        f'[linear]\nteam_key = "{team_key}"\nworker_author_name = "rf-ci-worker"\n'
+        f'[linear]\nteam_key = "{team_key}"\nworker_author_name = "{worker_author_name}"\n'
         'state_needs_human = "Needs Human"\nstate_in_review = "In Review"\n'
         'state_ready = "Backlog"\n',
         encoding="utf-8",
@@ -929,6 +935,93 @@ def test_cli_linear_preflight_and_decide_pr_body_marker_spoofing(
     assert body_data["reason"] == "deferred_workflows_marker"
     assert body_data["body"].startswith("Part of REC-42.")
     assert "Need human edit" in body_data["body"]
+
+
+WORKER_ID = "5b0c3f0e-8a4d-4c56-9b7e-0d1f2a3b4c5d"
+WORKER_USER = {
+    "id": WORKER_ID,
+    "name": "Wendy Worker",
+    "displayName": "wendy",
+    "email": "wendy@example.com",
+}
+OTHER_USER = {
+    "id": "c7d8e9f0-1a2b-4c3d-8e4f-5a6b7c8d9e0f",
+    "name": "Mallory",
+    "displayName": "mallory",
+    "email": "mallory@example.com",
+}
+# An app that Linear credits as a user, and one that it credits as a bot.
+APP_USER = {
+    "id": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
+    "name": "rf-ci-worker",
+    "displayName": "rf-ci-worker",
+    "email": "f00d@oauthapp.linear.app",
+}
+BOT_ACTOR = {"id": "e1f2a3b4-c5d6-4e7f-8a9b-0c1d2e3f4a5b", "name": "rf-ci-worker"}
+
+
+@pytest.mark.parametrize(
+    ("worker_author_name", "user", "bot_actor", "is_worker"),
+    [
+        (WORKER_ID, WORKER_USER, None, True),
+        (WORKER_ID.upper(), WORKER_USER, None, True),
+        ("wendy@example.com", WORKER_USER, None, True),
+        ("Wendy@example.com", {**WORKER_USER, "email": "wendy@Example.com"}, None, True),
+        (APP_USER["id"], APP_USER, None, True),
+        ("rf-ci-worker", APP_USER, None, False),
+        ("rf-ci-worker", None, BOT_ACTOR, True),
+        # Bot names are case-sensitive: they are free text, not an address or an ID.
+        ("RF-CI-Worker", None, BOT_ACTOR, False),
+        (WORKER_ID, OTHER_USER, None, False),
+        # Members choose their own names.
+        ("rf-ci-worker", {**OTHER_USER, "name": "rf-ci-worker"}, None, False),
+        ("rf-ci-worker", {**OTHER_USER, "displayName": "rf-ci-worker"}, None, False),
+        (WORKER_ID, {**OTHER_USER, "name": WORKER_ID, "displayName": WORKER_ID}, None, False),
+        # A bot is the author even if the comment also names a user.
+        (WORKER_ID, WORKER_USER, {**BOT_ACTOR, "name": "Other App"}, False),
+        # Nobody is recorded, for example because the account was deleted.
+        (WORKER_ID, None, None, False),
+    ],
+)
+def test_cli_decide_pr_body_recognizes_the_linear_worker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    worker_author_name: str,
+    user: dict[str, str] | None,
+    bot_actor: dict[str, str] | None,
+    is_worker: bool,
+) -> None:
+    """REC-119: from the config file to the PR body, through the real Linear client."""
+    comment = {
+        "id": "0f1e2d3c-4b5a-4678-9a0b-1c2d3e4f5a6b",
+        "body": f"{MARKER_DEFERRED_WORKFLOWS}\nEdit ci.yml by hand",
+        "createdAt": "2026-12-01T09:30:00.000Z",
+        "url": "https://linear.app/acme/issue/REC-42#comment-0f1e2d3c",
+        "user": user,
+        "botActor": bot_actor,
+    }
+
+    def fake_open(self: UrllibLinearClient, req: Any) -> io.BytesIO:
+        query = json.loads(req.data)["query"]
+        if "IssueComments" in query:
+            assert re.search(r"user {\s+id\s+email\s+}\s+botActor {\s+id\s+name\s+}", query)
+            page = {"nodes": [comment], "pageInfo": {"hasNextPage": False, "endCursor": None}}
+            issue: dict[str, Any] = {"comments": page}
+        else:
+            issue = {
+                "id": "a1b2c3d4-e5f6-4789-a012-3456789abcde",
+                "identifier": "REC-42",
+                "team": {"key": "REC"},
+                "state": {"name": "In Progress", "type": "started"},
+            }
+        return io.BytesIO(json.dumps({"data": {"issue": issue}}).encode())
+
+    monkeypatch.setenv("LINEAR_API_KEY", "lin_api_test-key")
+    monkeypatch.setattr(UrllibLinearClient, "_open", fake_open)
+    cfg = _write_linear_cfg(tmp_path, worker_author_name=worker_author_name)
+    code, out, err = _invoke(["--config", str(cfg), "decide-pr-body", "--issue", "REC-42"])
+    assert code == 0, err
+    assert json.loads(out)["body"].startswith("Part of" if is_worker else "Closes")
 
 
 def test_cli_tracker_subcommands_end_to_end(

@@ -121,8 +121,6 @@ query IssueComments($id: String!, $after: String) {
         url
         user {
           id
-          name
-          displayName
           email
         }
         botActor {
@@ -177,9 +175,6 @@ _QUERY_VIEWER = """
 query Viewer {
   viewer {
     id
-    name
-    email
-    app
   }
 }
 """
@@ -207,8 +202,6 @@ mutation CommentCreate($input: CommentCreateInput!) {
       url
       user {
         id
-        name
-        displayName
         email
       }
       botActor {
@@ -311,20 +304,20 @@ def _normalize_linear_issue(data: dict[str, Any]) -> TrackerIssue:
     )
 
 
-def _normalize_comment_author(raw: dict[str, Any]) -> str:
+def _normalize_comment_author(raw: dict[str, Any], worker_author: str = "") -> str:
     """Resolve a Linear comment author to one login-shaped string.
 
-    Precedence favors stable identity over mutable display names, because this
-    string is the author identity `markers.py` compares against:
+    `markers.py` compares this string with `worker_author`, the configured
+    `[linear].worker_author_name`, so only stable identities count:
 
-    1. `botActor.name` — OAuth-app comments carry no `user`; the app name is
-       the identity the configured worker posts orchestration markers under.
-    2. `user.email`, then `user.id` — immutable per user.
-    3. `user.name`, then `user.displayName` — MUTABLE display names, last
-       resort only. Any workspace user can set theirs to an arbitrary string
-       (including a bot's name), so they must never be the trusted marker
-       author identity; operators who need a human identity should configure
-       `worker_author_name` as that user's email or id.
+    1. `botActor.name`, if there is one. Linear sets `botActor` to null when it
+       credits a user, so a named bot is the author whatever `user` says.
+    2. `worker_author` itself if it is the user's email or ID in any letter case.
+       The user can be a person or an installed app: Linear gives each app a user.
+    3. Otherwise the user's email, or the ID if there is no email.
+
+    `user.name` and `user.displayName` are never used: members can change theirs
+    to any string, including the worker's name.
     """
     bot_actor = raw.get("botActor")
     if isinstance(bot_actor, dict):
@@ -332,15 +325,16 @@ def _normalize_comment_author(raw: dict[str, Any]) -> str:
         if isinstance(name, str) and name.strip():
             return name.strip()
     user = raw.get("user")
-    if isinstance(user, dict):
-        for key in ("email", "id", "name", "displayName"):
-            value = user.get(key)
-            if isinstance(value, str) and value.strip():
-                return value.strip()
-    return ""
+    if not isinstance(user, dict):
+        return ""
+    values = (user.get("email"), user.get("id"))
+    identities = [value.strip() for value in values if isinstance(value, str) and value.strip()]
+    if worker_author.lower() in (identity.lower() for identity in identities):
+        return worker_author
+    return identities[0] if identities else ""
 
 
-def _normalize_linear_comment(raw: dict[str, Any]) -> dict[str, Any]:
+def _normalize_linear_comment(raw: dict[str, Any], worker_author: str = "") -> dict[str, Any]:
     """Normalize a Linear comment to the GitHub-shaped contract markers.py reads.
 
     `markers.py` reads exactly `comment["user"]["login"]`, `comment["body"]`,
@@ -353,7 +347,7 @@ def _normalize_linear_comment(raw: dict[str, Any]) -> dict[str, Any]:
         # tracker error hierarchy, never escape as a bare TypeError.
         raise LinearAPIError("Linear comment payload must be a JSON object")
     normalized = dict(raw)
-    normalized["user"] = {"login": _normalize_comment_author(raw)}
+    normalized["user"] = {"login": _normalize_comment_author(raw, worker_author)}
     normalized["body"] = str(raw.get("body") or "")
     normalized["created_at"] = str(raw.get("createdAt") or "")
     return normalized
@@ -376,6 +370,7 @@ class UrllibLinearClient:
         api_key: str,
         *,
         team_key: str,
+        worker_author: str = "",
         api_url: str = DEFAULT_LINEAR_API_URL,
         timeout_s: int = DEFAULT_TIMEOUT_S,
         user_agent: str = DEFAULT_USER_AGENT,
@@ -392,6 +387,9 @@ class UrllibLinearClient:
             # resolve workflow states; refuse instead of degrading silently.
             raise LinearAPIError("Linear team_key is required and cannot be empty")
         self._team_key = team_key.strip()
+        # `[linear].worker_author_name`. Without it, comments by a user carry the
+        # email, so a configured user ID would not match.
+        self._worker_author = worker_author
         if not isinstance(api_url, str) or not api_url.lower().startswith("https://"):
             # The API key must never be sent over plaintext transport.
             raise LinearAPIError(f"Linear API URL must use https:// (got {api_url!r})")
@@ -435,6 +433,7 @@ class UrllibLinearClient:
         cls,
         *,
         team_key: str,
+        worker_author: str = "",
         api_url: str | None = None,
         token_env: str = "LINEAR_API_KEY",
     ) -> UrllibLinearClient:
@@ -451,7 +450,9 @@ class UrllibLinearClient:
             or (api_url or "").strip()
             or DEFAULT_LINEAR_API_URL
         )
-        return cls(api_key=token, team_key=team_key, api_url=resolved_url)
+        return cls(
+            api_key=token, team_key=team_key, worker_author=worker_author, api_url=resolved_url
+        )
 
     def _open(self, req: urllib.request.Request) -> Any:
         """Perform the HTTP request via the hardened opener (patchable seam for tests)."""
@@ -824,7 +825,7 @@ class UrllibLinearClient:
                     errors=exc.errors,
                 ) from exc
             raise
-        return [_normalize_linear_comment(raw) for raw in raw_comments]
+        return [_normalize_linear_comment(raw, self._worker_author) for raw in raw_comments]
 
     def post_issue_comment(self, issue_id: str, body: str) -> dict[str, Any]:
         if not isinstance(body, str) or not body.strip():
@@ -840,7 +841,7 @@ class UrllibLinearClient:
         comment = result.get("comment")
         if result.get("success") is not True or not isinstance(comment, dict):
             raise LinearAPIError(f"commentCreate failed for {issue_id.strip()!r}: {result!r}")
-        return _normalize_linear_comment(comment)
+        return _normalize_linear_comment(comment, self._worker_author)
 
     def _load_labels(self) -> None:
         """Populate the per-instance `label name -> id` cache.
@@ -927,22 +928,13 @@ class UrllibLinearClient:
         label_id = self._resolve_label_id(label)
         self._issue_update(issue_id, {"removedLabelIds": [label_id]})
 
-    def viewer_identity(self) -> tuple[str, str]:
-        """Return the API key's `(user UUID, comment author)`.
-
-        The author is what `_normalize_comment_author` yields for comments this key
-        posts, so it is the value `[linear].worker_author_name` is compared with.
-        """
+    def viewer_id(self) -> str:
+        """Return the UUID of the user the API key acts as: a person or an app."""
         viewer = self.graphql(_QUERY_VIEWER).get("viewer")
         user_id = viewer.get("id") if isinstance(viewer, dict) else None
         if not isinstance(user_id, str) or not user_id.strip():
             raise LinearAPIError("Linear viewer response must carry a non-blank id")
-        # Linear credits comments by an application to `botActor`, others to `user`.
-        credited_as = "botActor" if viewer.get("app") is True else "user"
-        author = _normalize_comment_author({credited_as: viewer})
-        if not author:
-            raise LinearAPIError("Linear viewer has no name its comments can be matched by")
-        return user_id.strip(), author
+        return user_id.strip()
 
     def list_workflow_states(self) -> list[tuple[str, str]]:
         """List the team's `(state name, state type)` pairs."""

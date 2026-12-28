@@ -835,15 +835,16 @@ def parse_config(data: dict[str, Any]) -> Config:
     #    `<!-- ai-deferred-workflows -->`) compare against
     #    `[linear].worker_author_name` via exact string match, and authorless
     #    comments normalize to `""` — an empty `worker_author_name` would fail
-    #    open on spoofing. Configure a stable identity (bot/app name, user
-    #    email, or user UUID; never a mutable displayName).
+    #    open on spoofing. The Linear client maps the user's UUID or email onto
+    #    this value. A comment credited to a bot instead of a user matches by the
+    #    bot's name. Names of users never match.
     if tracker.backend == "linear":
         if not linear.team_key:
             raise ConfigError('[linear].team_key is required when [tracker].backend = "linear"')
         if not linear.worker_author_name:
             raise ConfigError(
                 '[linear].worker_author_name is required when [tracker].backend = "linear" '
-                "(configure the bot/app name, user email, or user ID — never a mutable displayName)"
+                "(configure the UUID of the Linear user or app that LINEAR_API_KEY belongs to)"
             )
 
     jira_raw = _expect_section(data, "jira")

@@ -328,6 +328,7 @@ def create_issue_tracker(
             )
         return UrllibLinearClient.from_env(
             team_key=config.linear.team_key,
+            worker_author=config.linear.worker_author_name,
             api_url=config.linear.api_url,
         )
     if backend == "jira":
