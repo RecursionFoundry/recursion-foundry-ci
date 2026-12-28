@@ -30,7 +30,8 @@ class CheckCandidate:
     job_id: str
     # The job has an `if:`, or a `needs:` that can fail. A skipped job reports its check
     # as `skipped`, which `[checks].green_conclusions` accepts by default. So such a
-    # check can be green without having tested anything.
+    # check can be green without having tested anything, or before another run on the
+    # same commit (for `push`, or for a label) has started the job.
     may_be_skipped: bool
 
 
@@ -102,7 +103,8 @@ def discover_ci(repo_root: str | Path, *, default_branch: str = "main") -> CiDis
         except (_Unresolved, UnicodeDecodeError) as exc:
             unresolved.append(UnresolvedItem(path.name, "", str(exc)))
 
-    # Required checks are matched by name only, so one of these could hide the other.
+    # Required checks are matched by name only. So another job could pass before this one
+    # has started, or block the PR with a failure that is not CI's.
     for check in checks:
         files = reporters[check.name]
         if len(files) > 1:
@@ -155,11 +157,6 @@ def _read_workflow(
     except _Unresolved as exc:
         unresolved.append(UnresolvedItem(file, "", str(exc)))
 
-    other_triggers = {event: node for event, node in triggers.items() if event != "pull_request"}
-    try:
-        runs_twice = _may_report_on_prs(other_triggers)
-    except _Unresolved:
-        runs_twice = True
     for job_id, node in _mapping(workflow["jobs"]).items():
         try:
             job = _mapping(node)
@@ -171,11 +168,6 @@ def _read_workflow(
                 raise _Unresolved(
                     "has a matrix, so its check names depend on the matrix values. Require a "
                     "job with `if: always()` that fails unless this one succeeded"
-                )
-            if runs_twice and _EVENT_CONDITION_RE.search(_condition(job)):
-                raise _Unresolved(
-                    "can run for `pull_request` and for another event on the same commit, and its "
-                    "`if:` may skip one of the two. The skipped check can hide a failure of the other"
                 )
             name = _static_name(job["name"]) if "name" in job else job_id
             checks.append(CheckCandidate(name, file, job_id, _may_be_skipped(job)))
@@ -242,20 +234,8 @@ def _require_every_pr(filters: dict[str, _Node], default_branch: str) -> None:
 def _may_be_skipped(job: dict[str, _Node]) -> bool:
     if "if" not in job:
         return "needs" in job
-    return _condition(job) not in ("always()", "${{ always() }}")
-
-
-# An `if:` whose result can depend on the event, such as `github.event_name`,
-# `github.ref_name` or `github['head_ref']`. A YAML alias could stand for any of them.
-_EVENT_CONDITION_RE = re.compile(
-    r"^\*|\bgithub\s*(?:\.\s*|\[\s*['\"]+)(?:event|ref|head_ref|base_ref)", re.IGNORECASE
-)
-
-
-def _condition(job: dict[str, _Node]) -> str:
-    """Return the text of the job's `if:`, or an empty string."""
-    node = job.get("if", _Node(""))
-    return "\n".join([node.inline, *_content(node.children)])
+    condition = "\n".join([job["if"].inline, *_content(job["if"].children)])
+    return condition not in ("always()", "${{ always() }}")
 
 
 def _static_name(node: _Node) -> str:
