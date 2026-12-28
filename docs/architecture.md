@@ -25,41 +25,13 @@ Every complex condition — pagination, timestamp staleness, review-round counti
 
 ### Review-only install (W2, W4 and W6 with only the Reviewer App)
 
-For teams that want automated reviews but no automated fixes. Install W2, W4 and W6, and leave out `WORKER_APP_PRIVATE_KEY`. W1, W3 and W5 need that key.
+For teams that want automated reviews but no automated fixes. Copy [`examples/caller-workflows/review-only/`](../examples/caller-workflows/review-only/), which leaves out `WORKER_APP_PRIVATE_KEY`; the [README](../README.md#quickstart) has the steps. W1, W3 and W5 need that key.
 
-Without W5, nothing requests reviews. Either people add `ai-review-requested`, or the W2 caller turns on `auto-start`:
+What you give up with a single App: GitHub starts no workflow for a label added with `GITHUB_TOKEN`.
 
-```yaml
-on:
-  pull_request_target:
-    types: [opened, reopened, ready_for_review, synchronize, labeled]
-  workflow_dispatch:
-    inputs:
-      pr_number:
-        required: true
-        type: string
-jobs:
-  review:
-    # Keep the whole condition. Without it, adding any label would cancel a running review.
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (
-        github.event.pull_request.head.repo.full_name == github.repository &&
-        (
-          github.event.label.name == 'ai-review-requested' ||
-          (
-            (github.event.action != 'labeled' || github.event.label.name == 'ai-pr') &&
-            (contains(github.event.pull_request.labels.*.name, 'ai-pr') ||
-            (vars.RF_CI_REVIEW_UNLABELED_PRS == 'true' &&
-            github.event.pull_request.user.login != 'dependabot[bot]' &&
-            github.event.pull_request.user.login != 'renovate[bot]'))
-          )
-        )
-      )
-    with:
-      auto-start: true
-      # Keep the other inputs, and `uses`, `permissions`, `concurrency` and `secrets`.
-```
+- W5 cannot request reviews. The W2 caller in this set turns on `auto-start` instead, which also reviews a PR when it is opened, reopened, marked ready, pushed to or labeled `ai-pr`. Its job gate is longer than in the other sets: without the whole condition, adding any label would cancel a running review.
+- W4 can add `ai-approved`, but [no merge workflow starts from it](#ai-approved-label-trigger-rules-downstream-merge-policies).
+- W2 cannot request another review after one without a verdict. It gives the PR `needs-human`.
 
 What to expect:
 
@@ -68,6 +40,32 @@ What to expect:
 - A review without a verdict, also after the retry in the same job, gets `needs-human`. So does a PR with a merge conflict. W2 does not review the PR again until someone removes that label.
 - After `limits.review_round_limit` reviews that requested changes, `auto-start` stops and the PR gets `needs-human`. For one more review, remove that label, then add `ai-review-requested`.
 - W4 dismisses an approval of an older commit. If commits are pushed after `ai-approved` was added, the label stays until the next review starts. W6 flags the PR if none does, but does not remove the label.
+
+### Allow `pull_request_target`
+
+W2 starts on `pull_request_target`. Since December 2, 2026, GitHub [blocks that event by default in public repositories](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target#default-policy-for-pull_request_target). W2 runs then end as `startup_failure`, and the PR shows nothing. Private and internal repositories are not affected, but an organization or enterprise policy can block the event there too.
+
+A repository admin can allow it for the W2 file only, under **Settings → Actions → Policies** or with:
+
+```bash
+gh api repos/{owner}/{repo}/actions/policies --input - <<'JSON'
+{
+  "name": "Allow pull_request_target for W2",
+  "enforcement": "active",
+  "conditions": {
+    "workflow_path": {"include": [".github/workflows/pr-auto-review.yml"], "exclude": []}
+  },
+  "rules": [
+    {
+      "type": "restrict_action_events",
+      "parameters": {"allowed_events": ["pull_request_target", "workflow_dispatch"]}
+    }
+  ]
+}
+JSON
+```
+
+The list holds every event that may start this file, so keep both. Policies add up: if your organization or enterprise blocks the event, a repository policy does not lift that, and an owner has to allow it there. [Section 4 of the threat model](threat-model.md#4-public-oss-pwn-request-prevention) explains why W2 uses the event and what protects it.
 
 ### Manual-session review hygiene (skipped-run fan-out)
 
@@ -133,8 +131,8 @@ tracker client instead of GitHub Issues:
    on a best-effort 15-minute schedule (`7,22,37,52 * * * *`, off the
    quarter-hour peaks; hosted-runner crons can still be delayed or dropped)
    under a shared cancel-in-progress concurrency slot, re-checks open/merged-PR
-   idempotency per candidate before dispatching, and dispatches W1 through a GitHub App token (GitHub silently suppresses
-   `GITHUB_TOKEN` dispatches), capped by the backend-selected
+   idempotency per candidate before dispatching, and dispatches W1 with a Worker
+   App token, capped by the backend-selected
    `tracker_poller_max_dispatch` cap (`[linear].poller_max_dispatch` /
    `[jira].poller_max_dispatch`). A tick on the `github` backend — or with the
    backend's required credentials (`LINEAR_API_KEY` for Linear,
@@ -230,7 +228,7 @@ Each invariant below corresponds to a real failure mode encountered in autonomou
 ### Edge Case 8: Partial-PR `Part of #N` vs. `Closes #N` with Spoofing Protection (W1)
 - **Problem:** If a W1 worker times out, crashes after pushing partial commits, or explicitly defers protected workflow changes (`<!-- ai-deferred-workflows -->`), opening the PR with `Closes #N` would prematurely close the tracking issue upon merge. Conversely, trusting an unauthenticated comment marker would let any external commenter spoof the PR body.
 - **Solution (`decide_pr_body` in `recovery.py`):**
-  - Switches the PR body to `Part of #N` when either (a) a comment **authored strictly by `bots.worker_login`** contains `<!-- ai-deferred-workflows -->` (appending the post-marker disclosure section), OR (b) `worker_outcome != "success"`.
+  - Switches the PR body to `Part of #N` when either (a) a comment **authored strictly by the worker** contains `<!-- ai-deferred-workflows -->` (appending the post-marker disclosure section), OR (b) `worker_outcome != "success"`. The worker is `bots.worker_login` on GitHub, `[linear].worker_author_name` on Linear and `[jira].worker_author_id` on Jira.
   - Only emits `Closes #N` when the worker succeeded completely with no deferred-work marker.
 
 ### Edge Case 9: Composite-Action `vars`/`secrets` Load-Time Guard & Strict Prompt Rendering
@@ -348,12 +346,12 @@ Copy `.agentic-ci.example.toml` to `.agentic-ci.toml` at your repository root an
 > Every mode also rejects forks (unless `[repo].allow_fork_prs = true`) and PRs authored by `[bots].reviewer_login`, because GitHub forbids approving your own PR; this applies in the default `label` mode too, so `[bots].worker_login` and `reviewer_login` must differ. When preflight rejects a PR, W2 and W3 clear its `ai-review-requested` / `ai-review-pending` labels, so after removing an exclude label, add `ai-review-requested` to restart the review. W4 dismisses a bot approval on a PR that left the loop during the review, and ignores one on a PR that was never in it. Both need the W3 or W4 job to start: without `RF_CI_REVIEW_UNLABELED_PRS`, they skip a PR whose `ai-pr` label is removed before the review is submitted. Its approval then stays, without `ai-approved`, and so does `ai-review-pending`. Dismiss and remove them by hand.
 >
 > Before switching to `authors` or `same_repo`:
-> - Set the repository variable `RF_CI_REVIEW_UNLABELED_PRS` to `true`. The W3 and W4 job gates run before the config can be read and skip PRs without `ai_pr` until it is set. W2 fails with an error if it is missing.
+> - Set the repository variable `RF_CI_REVIEW_UNLABELED_PRS` to `true`. The job gates run before the config can be read. Until it is set, W3, W4 and `auto-start` skip PRs without `ai_pr`, and a review requested with `ai-review-requested` fails with an error.
 > - Copy the W2, W3 and W4 callers again if yours come from v0.2.1 or earlier. Those skip every PR without `ai-pr`, and Dependabot updates only their SHA.
 > - Install W3 and W5, unless you want a [review-only install](#review-only-install-w2-w4-and-w6-with-only-the-reviewer-app). W5 starts the reviews. W3 clears `ai-review-pending`, without which W5 requests no second review, and enforces the review round limit, even where it pushes no fixes.
 > - Make sure the required checks run on every admitted PR. W6 flags a PR whose checks never start, for example because of a `branches:` or `paths:` filter.
-> - Open PRs whose CI already finished are not picked up until the next CI run, and W6 flags them after the grace window. Add `ai-review-requested` or an exclude label to them first. The same goes for drafts marked ready unless CI also runs on `ready_for_review`.
-> - If another bot updates your dependencies, such as a self-hosted Renovate, add its login next to `renovate[bot]` in the `if:` of your W3 and W4 callers. `exclude_labels` also keeps its PRs out of the loop, but is only read after W3 and W4 have started.
+> - Open PRs whose CI already finished are not picked up until the next CI run (with `auto-start`, the next push), and W6 flags them after the grace window. Add `ai-review-requested` or an exclude label to them first. Without `auto-start`, the same goes for drafts marked ready unless CI also runs on `ready_for_review`.
+> - If another bot updates your dependencies, such as a self-hosted Renovate, do both: add its login next to `renovate[bot]` in the `if:` of every caller that has it (W3, W4, and W2 with `auto-start`), and let the bot add a label from `exclude_labels` to its PRs. That label keeps them out of the whole loop, but is only read after W3 and W4 have started, and those run the PR's own workflow files. The `if:` alone does not stop W5 from requesting reviews or W6 from flagging the PRs.
 > - W6 makes two or more API calls per admitted PR on every scan, which adds up in a repository with many open PRs.
 >
 > For `allowed_authors`, the Copilot coding agent's REST login is `Copilot`, not `copilot-swe-agent[bot]`; `claude[bot]`, `devin-ai-integration[bot]`, `chatgpt-codex-connector[bot]`, and `cursor[bot]` are correct as written. `rf-ci validate-config --github-output` emits the mode as `pr_admission_mode`. See [`threat-model.md`](threat-model.md) for what each mode trusts.
@@ -382,7 +380,7 @@ Authentication for GitHub API commands reads `GH_TOKEN` (fallback: `GITHUB_TOKEN
 | `scan-protected-paths` | `--pr <N>` **or** `--head <ref> [--base <ref>]` `[--repo owner/name]` | Scans paginated PR files or `base...head` compare diff (including renames). Exit `0` if clean, `2` if violations found, `1` on API error (fail-closed). |
 | `evaluate-checks` | `--ref <sha>` `[--wait]` `[--repo owner/name]` | Evaluates the required checks. If several runs have the same name, see [Duplicate check names](#duplicate-check-names). `--wait` fast-fails on first failure and retries after network and server errors. Exit `0` if `all_green`, `1` if not, `2` if GitHub could not be read. |
 | `review-state` | `--pr <N>` `[--head-sha <sha>]` `[--review-commit-id <sha>]` `[--check-stale-approved]` `[--repo owner/name]` | Returns paginated bot verdict state, `has_verdict_for_head`, `bot_changes_requested_rounds`, `round_limit_reached`, `latest_verdict_id` (including dismissed verdicts; `0` if none), W4 `approval_fresh`, and W5 `approved_label_stale`. |
-| `decide-pr-body` | `--issue <N>` `[--worker-outcome <str>]` `[--repo owner/name]` | Computes W1 PR body (`Part of #N` vs `Closes #N`), authenticating `<!-- ai-deferred-workflows -->` strictly against `bots.worker_login`. |
+| `decide-pr-body` | `--issue <N>` `[--worker-outcome <str>]` `[--repo owner/name]` | Computes W1 PR body (`Part of #N` vs `Closes #N`), authenticating `<!-- ai-deferred-workflows -->` strictly against the worker's identity in the tracker: `bots.worker_login` (GitHub), `[linear].worker_author_name` or `[jira].worker_author_id`. |
 | `decide-no-verdict` | `--pr <N> --head-sha <sha>` `[--primary-exit-code <int>]` `[--after-review-id <id>]` `[--in-job-retry-attempted]` `[--retry-token-available]` `[--no-worker-app]` `[--repo owner/name]` | Computes W2 two-tier recovery action (`none`, `in_job_retry`, `retrigger`, `escalate`, `fail_no_token`). `--after-review-id` ignores verdicts up to that id; if empty, no verdict counts. With `--no-worker-app` it never returns `retrigger` or `fail_no_token`. |
 | `decide-noop-round` | `--pr <N> --before-sha <sha> --reviewer <login>` `[--repo owner/name]` | Computes W3 no-op bot round recovery (`none`, `reclaim`, `stall_escalate`) using live PR head, labels, and check-runs. |
 | `decide-ci-gate` | `--pr <N> --preflight-proceed <bool> --preflight-head-sha <sha> --preflight-labels <json>` `[--run-sha <sha>]` `[--preflight-reason <str>]` `[--preflight-fixes-allowed <bool>]` `[--repo owner/name]` | Computes the W5 gate decision after a completed `workflow_run`: eligibility to act on this run, label flags, and `ai-approved` staleness state. For review-only PRs also `awaiting_fix`: the bot requested changes on this head and no newer review was requested or started. |
@@ -407,7 +405,7 @@ State transitions that need idempotent cross-run memory store machine-readable H
 
 | Marker | Owner | Purpose |
 | --- | --- | --- |
-| `<!-- ai-deferred-workflows -->` | W1 (`bots.worker_login` only) | Forces `Part of #N` and appends deferred-work disclosure to PR body |
+| `<!-- ai-deferred-workflows -->` | W1 (only the worker's identity in the tracker, see `decide-pr-body`) | Forces `Part of #N` and appends deferred-work disclosure to PR body |
 | `<!-- ai-review-attempt -->` | W2 | Tracks Tier 2 no-verdict whole-run re-trigger budget |
 | `<!-- ai-review-escalated -->` | W2 | Prevents duplicate escalation comments after no-verdict budget exhaustion |
 | `<!-- ai-test-fix-attempt -->` | W5 | Tracks automated CI-fix remediation attempts |

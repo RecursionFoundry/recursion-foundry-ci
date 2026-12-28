@@ -226,7 +226,7 @@ jobs:
           # Bare `actionlint` scans .github/workflows only; pass the consumer
           # caller templates (REC-94) explicitly so workflow-expression errors
           # in shipped examples fail CI instead of surfacing in adopters' repos.
-          actionlint examples/caller-workflows/full/*.yml examples/caller-workflows/standalone-review/*.yml
+          actionlint examples/caller-workflows/*/*.yml
           actionlint
           shellcheck -S warning deploy/arc/psa-labels.sh
 

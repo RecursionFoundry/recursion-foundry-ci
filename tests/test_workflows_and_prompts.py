@@ -22,6 +22,7 @@ from recursion_foundry_ci.config import (
     LinearConfig,
     PrAdmissionConfig,
     load_config,
+    parse_config,
 )
 from recursion_foundry_ci.preflight import check_pr_preflight
 from recursion_foundry_ci.prompts import PromptRenderError, render_prompt
@@ -78,6 +79,14 @@ STANDALONE_REVIEW_WORKFLOWS = (
     "ci-review-gate.yml",
     "ai-review-watchdog.yml",
 )
+REVIEW_ONLY_WORKFLOWS = ("pr-auto-review.yml", "pr-approved.yml", "ai-review-watchdog.yml")
+TEMPLATE_SETS = {
+    "full": tuple(CONVERTED_WORKFLOWS),
+    "standalone-review": STANDALONE_REVIEW_WORKFLOWS,
+    "review-only": REVIEW_ONLY_WORKFLOWS,
+}
+# `review-only/` has no Worker App.
+REVIEW_ONLY_UNUSED_SECRETS = frozenset({"WORKER_APP_PRIVATE_KEY"})
 
 
 def _job_delegates_to_reusable(job: Any) -> bool:
@@ -2296,13 +2305,12 @@ def _caller_contract(job: Any) -> dict[str, Any]:
 
 def test_consumer_caller_template_sets_exist_and_parse() -> None:
     """REC-94 / 81e: `examples/caller-workflows/` ships exactly the full set
-    (all 7 converted workflows) and the standalone-review set (W2–W6), each a
-    parseable single-job caller template with no inline steps, plus a README."""
+    (all 7 converted workflows), the standalone-review set (W2–W6) and the
+    review-only set (W2, W4, W6), each a parseable single-job caller template
+    with no inline steps, plus a README."""
     assert (EXAMPLES_CALLER_DIR / "README.md").is_file()
-    for template_set, names in (
-        ("full", tuple(CONVERTED_WORKFLOWS)),
-        ("standalone-review", STANDALONE_REVIEW_WORKFLOWS),
-    ):
+    assert {p.name for p in EXAMPLES_CALLER_DIR.iterdir() if p.is_dir()} == set(TEMPLATE_SETS)
+    for template_set, names in TEMPLATE_SETS.items():
         template_dir = EXAMPLES_CALLER_DIR / template_set
         assert {p.name for p in template_dir.glob("*.yml")} == set(names)
         for name in names:
@@ -2320,15 +2328,13 @@ def test_consumer_caller_templates_pin_upstream_reusable_workflows() -> None:
     `github.sha`/`github.event.repository.default_branch`, which resolve against
     the consumer's repository, not the upstream foundry. Secrets are passed
     explicitly (never `secrets: inherit`) and match the reusable workflow's
-    declared `workflow_call` secrets exactly, covering every required one. All
-    12 templates additionally pin the SAME upstream SHA: a template set is one
+    declared `workflow_call` secrets exactly, covering every required one
+    (`review-only/` leaves out the Worker App key). All
+    templates additionally pin the SAME upstream SHA: a template set is one
     coherent release, and a per-file drift would silently mix revisions."""
     sha_re = re.compile(r"^[0-9a-f]{40}$")
     pinned_shas: dict[str, str] = {}
-    for template_set, names in (
-        ("full", tuple(CONVERTED_WORKFLOWS)),
-        ("standalone-review", STANDALONE_REVIEW_WORKFLOWS),
-    ):
+    for template_set, names in TEMPLATE_SETS.items():
         for name in names:
             doc = _example_template_doc(template_set, name)
             reusable = _load_yaml_if_available(WORKFLOWS_DIR / CONVERTED_WORKFLOWS[name])
@@ -2346,6 +2352,10 @@ def test_consumer_caller_templates_pin_upstream_reusable_workflows() -> None:
             pinned_shas[f"{template_set}/{name}"] = sha
 
             caller_with = job.get("with") or {}
+            # GitHub does not start a run that passes an unknown input or omits a required one.
+            wc_inputs = wc["inputs"]
+            assert set(caller_with) <= set(wc_inputs), f"{template_set}/{name}: inputs"
+            assert {i for i, spec in wc_inputs.items() if spec["required"]} <= set(caller_with)
             assert caller_with.get("control-plane-repository") == UPSTREAM_REPO_SLUG
             assert caller_with.get("control-plane-ref") == sha, (
                 f"{template_set}/{name}: control-plane-ref must equal the "
@@ -2356,14 +2366,15 @@ def test_consumer_caller_templates_pin_upstream_reusable_workflows() -> None:
             assert (doc.get("permissions") or {}).get("contents") == "read"
             job_secrets = job.get("secrets") or {}
             assert "inherit" not in str(job_secrets)
-            assert set(job_secrets) == set(wc_secrets), f"{template_set}/{name}: secrets"
-            for secret_name, spec in wc_secrets.items():
-                assert job_secrets[secret_name] == f"${{{{ secrets.{secret_name} }}}}"
-                if spec["required"]:
-                    assert job_secrets[secret_name]  # required secrets are wired
+            unused = REVIEW_ONLY_UNUSED_SECRETS if template_set == "review-only" else frozenset()
+            assert set(job_secrets) == set(wc_secrets) - unused, f"{template_set}/{name}: secrets"
+            for secret_name, value in job_secrets.items():
+                assert value == f"${{{{ secrets.{secret_name} }}}}"
+            # GitHub does not start a run that omits a required secret either.
+            assert {s for s, spec in wc_secrets.items() if spec["required"]} <= set(job_secrets)
 
     assert len(set(pinned_shas.values())) == 1, (
-        f"all 12 templates must pin the same upstream SHA, got: {pinned_shas}"
+        f"all templates must pin the same upstream SHA, got: {pinned_shas}"
     )
 
 
@@ -2373,14 +2384,24 @@ def test_consumer_caller_templates_mirror_dogfood_caller_contracts() -> None:
     workflow-level `permissions:`/`concurrency:`, job key, and the whole
     caller-owned job contract (`name`, `if:` gate, `permissions:`,
     `concurrency:`, explicit secret set) — differing ONLY in `uses:`/`with:`
-    (cross-repo delegation instead of the same-repo `./` path)."""
-    for template_set, names in (
-        ("full", tuple(CONVERTED_WORKFLOWS)),
-        ("standalone-review", STANDALONE_REVIEW_WORKFLOWS),
-    ):
+    (cross-repo delegation instead of the same-repo `./` path). In
+    `review-only/`, W2 also starts reviews itself, and no file passes the
+    secrets that set does not have."""
+    for template_set, names in TEMPLATE_SETS.items():
         for name in names:
             dogfood = _load_yaml_if_available(WORKFLOWS_DIR / name)
             doc = _example_template_doc(template_set, name)
+            if template_set == "review-only":
+                (d_job,) = dogfood["jobs"].values()
+                for secret in REVIEW_ONLY_UNUSED_SECRETS:
+                    d_job["secrets"].pop(secret, None)
+                if name == "pr-auto-review.yml":
+                    # `test_auto_start_gate` covers these three.
+                    (e_job,) = doc["jobs"].values()
+                    d_job["if"] = e_job["if"]
+                    d_job["with"]["auto-start"] = e_job["with"]["auto-start"]
+                    trigger = _workflow_on(dogfood)["pull_request_target"]
+                    trigger["types"] = _workflow_on(doc)["pull_request_target"]["types"]
 
             assert doc.get("name") == dogfood.get("name")
             assert _workflow_on(doc) == _workflow_on(dogfood)
@@ -2422,7 +2443,7 @@ def test_callers_grant_every_permission_their_reusable_workflow_requests(name: s
     """GitHub does not start a run whose caller grants less (REC-122)."""
     reusable = _load_yaml_if_available(WORKFLOWS_DIR / CONVERTED_WORKFLOWS[name])
     paths = [WORKFLOWS_DIR / name, *sorted(EXAMPLES_CALLER_DIR.glob(f"*/{name}"))]
-    assert len(paths) == (3 if name in STANDALONE_REVIEW_WORKFLOWS else 2)
+    assert len(paths) == 1 + sum(name in names for names in TEMPLATE_SETS.values())
     for path in paths:
         caller = _load_yaml_if_available(path)
         missing = _missing_permissions(caller, reusable)
@@ -3342,8 +3363,7 @@ def _caller_and_reusable_ifs(name: str) -> list[str]:
     docs = [
         _load_yaml_if_available(WORKFLOWS_DIR / name),
         _load_yaml_if_available(WORKFLOWS_DIR / CONVERTED_WORKFLOWS[name]),
-        _example_template_doc("full", name),
-        _example_template_doc("standalone-review", name),
+        *(_example_template_doc(s, name) for s, names in TEMPLATE_SETS.items() if name in names),
     ]
     return [str(job["if"]) for doc in docs for job in doc["jobs"].values()]
 
@@ -3360,6 +3380,7 @@ def test_job_gates_for_prs_without_ai_pr(name: str, event: dict[str, str]) -> No
     """W3 and W4 run the PR's own workflow files with secrets, so an admin must opt in."""
     values: dict[str, Any] = {
         "github.repository": "org/repo",
+        "github.event.action": "labeled" if name == "pr-auto-review.yml" else "submitted",
         "github.event.pull_request.head.repo.full_name": "org/repo",
         "github.event.pull_request.labels.*.name": [],
         "github.event.pull_request.user.login": "octocat",
@@ -4256,20 +4277,13 @@ def test_w2_round_limit_hands_the_pr_to_a_human(tmp_path: Path) -> None:
     assert any("tracker-mirror-outcome" in c and "--outcome needs-human" in c for c in calls)
 
 
-def _documented_auto_start_caller() -> Any:
-    yaml = pytest.importorskip("yaml")
-    text = (REPO_ROOT / "docs" / "architecture.md").read_text(encoding="utf-8")
-    section = text.split("### Review-only install", 1)[1]
-    return yaml.safe_load(section.split("```yaml\n", 1)[1].split("```", 1)[0])
-
-
 def test_auto_start_gate() -> None:
-    """The reusable gate, and the caller gate from the docs, which must agree with it."""
+    """The reusable gate, and the gate of the `review-only/` caller, which must agree with it."""
     reusable = _load_yaml_if_available(WORKFLOWS_DIR / "reusable-pr-auto-review.yml")
     gate = str(_rf_ci_job(reusable)["if"])
-    caller = _documented_auto_start_caller()
+    caller = _example_template_doc("review-only", "pr-auto-review.yml")
     (caller_job,) = caller["jobs"].values()
-    assert caller_job["with"] == {"auto-start": True}
+    assert caller_job["with"]["auto-start"] is True
     auto_input = _workflow_on(reusable)["workflow_call"]["inputs"]["auto-start"]
     assert (auto_input["type"], auto_input["default"]) == ("boolean", False)
 
@@ -4331,3 +4345,58 @@ def test_dogfood_and_example_callers_do_not_auto_start() -> None:
         (job,) = doc["jobs"].values()
         assert "auto-start" not in job["with"]
         assert _workflow_on(doc)["pull_request_target"]["types"] == ["labeled"]
+
+
+@pytest.mark.parametrize(("mode", "labels", "author", "fixes"), ADMITTED_PRS)
+def test_review_only_set_covers_every_admitted_pr(
+    sample_config: Config, mode: str, labels: tuple[str, ...], author: str, fixes: bool
+) -> None:
+    """Without W5, a PR that `[pr_admission]` admits but a job gate skips would just sit there."""
+    values = {
+        **_preflight_values(sample_config, mode, *labels, author=author),
+        "vars.RF_CI_REVIEW_UNLABELED_PRS": "" if mode == "label" else "true",
+        "github.repository": "org/repo",
+        "github.event.pull_request.head.repo.full_name": "org/repo",
+        "github.event.pull_request.user.login": author,
+    }
+    assert values["steps.preflight.outputs.proceed"] == "true"
+    for name, event in (
+        ("pr-auto-review.yml", {"github.event.action": "opened"}),
+        ("pr-auto-review.yml", {"github.event.action": "synchronize"}),
+        ("pr-approved.yml", {"github.event.review.state": "approved"}),
+    ):
+        (job,) = _example_template_doc("review-only", name)["jobs"].values()
+        assert _eval_if(str(job["if"]), {**values, **event}), f"{name}: {event}"
+
+
+def _code_block(path: str, heading: str, start: str, end: str) -> str:
+    section = (REPO_ROOT / path).read_text(encoding="utf-8").split(f"\n{heading}\n", 1)[1]
+    return section.split(start, 1)[1].split(end, 1)[0]
+
+
+def test_documented_actions_policy_allows_what_w2_listens_to() -> None:
+    """An event missing from the policy would no longer start W2."""
+    heading = "### Allow `pull_request_target`"
+    policy = json.loads(_code_block("docs/architecture.md", heading, "<<'JSON'\n", "\nJSON\n"))
+    assert policy["conditions"]["workflow_path"]["include"] == [
+        ".github/workflows/pr-auto-review.yml"
+    ]
+    (rule,) = policy["rules"]
+    for template_set in TEMPLATE_SETS:
+        doc = _example_template_doc(template_set, "pr-auto-review.yml")
+        assert set(rule["parameters"]["allowed_events"]) == set(_workflow_on(doc))
+
+
+def test_readme_quickstart_config_is_valid() -> None:
+    block = _code_block("README.md", "## Quickstart", "```toml\n", "```")
+    config = parse_config(tomllib.loads(block))
+    assert config.checks.required
+    # The defaults the quickstart relies on: only labelled PRs, and no tracker.
+    assert (config.pr_admission.mode, config.tracker.backend) == ("label", "github")
+
+    heading = "### Review PRs Without a Label"
+    admission = _code_block("README.md", heading, "```toml\n", "```")
+    authors = admission.replace('mode = "same_repo"', "").replace("# mode", "mode")
+    authors = authors.replace("# allowed_authors", "allowed_authors")
+    for text, mode in ((admission, "same_repo"), (authors, "authors")):
+        assert parse_config(tomllib.loads(f"{block}\n{text}")).pr_admission.mode == mode
