@@ -326,7 +326,7 @@ def evaluate_checks_live(
         try:
             return client.list_workflow_runs(repo, head_sha=ref, per_page=100)
         except GitHubAPIError as exc:
-            # W2-W5 tokens have no `actions: read`, which private repositories require.
+            # Private repositories require `actions: read`. W2-W5 have it, other tokens may not.
             # If this was a rate limit instead, the next request fails too.
             if exc.status_code not in (403, 404):
                 raise

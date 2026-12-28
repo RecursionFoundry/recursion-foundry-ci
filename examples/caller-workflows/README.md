@@ -53,6 +53,13 @@ Bump the SHA in both places of every caller to upgrade the whole harness:
   two in the Dependabot PR (a one-line edit per workflow).
 - **Renovate** can manage both with a `customManagers` regex matching the
   `reusable-*.yml@<SHA>` / `control-plane-ref: <SHA>` pair.
+- **Upgrading to v0.3.0:** first add `actions: read` to the job `permissions:` of
+  your W2–W5 callers (`pr-auto-review.yml`, `address-feedback.yml`,
+  `pr-approved.yml` and `ci-review-gate.yml`). From v0.3.0 the reusable workflows
+  request it. GitHub does not start a run whose caller grants less than that: the
+  run ends as `startup_failure`, without any job. Dependabot does not add the
+  line. It is safe to add while you still pin an older version. See
+  [what it exposes](../../docs/threat-model.md#what-actions-read-exposes).
 - Re-pin to a **release SHA** (tagged `vX.Y.Z`), never a branch — refs must be
   immutable and auditable.
 
@@ -65,4 +72,5 @@ Bump the SHA in both places of every caller to upgrade the whole harness:
   upstream repository; the public upstream checkouts work with your
   repository's own `GITHUB_TOKEN`.
 - The job `permissions:` blocks are downgrade-only caps on the reusable
-  workflow's `GITHUB_TOKEN`; keep them exactly as shipped.
+  workflow's `GITHUB_TOKEN`; keep them exactly as shipped. If one grants less than
+  the reusable workflow requests, the run does not start.

@@ -1646,7 +1646,7 @@ def test_w6_watchdog_conversion_invariants() -> None:
 
 
 def test_w2_pr_auto_review_conversion_invariants() -> None:
-    """REC-92 / 81c-2: W2-specific caller→reusable expectations — 5-scope
+    """REC-92 / 81c-2: W2-specific caller→reusable expectations — 6-scope
     permissions parity, default-branch `control-plane-ref`, job-level
     `PYTHONNOUSERSITE: "1"`, required `REVIEWER_APP_PRIVATE_KEY` + optional
     `WORKER_APP_PRIVATE_KEY`, both reviewer `run-agent` calls requesting
@@ -1666,11 +1666,12 @@ def test_w2_pr_auto_review_conversion_invariants() -> None:
     caller_with = caller_job.get("with") or {}
     assert caller_with.get("control-plane-ref") == "${{ github.event.repository.default_branch }}"
 
-    # 5-scope permissions parity on both sides.
+    # 6-scope permissions parity on both sides.
     expected_perms = {
         "contents": "read",
         "pull-requests": "write",
         "issues": "write",
+        "actions": "read",
         "checks": "read",
         "statuses": "read",
     }
@@ -1739,7 +1740,7 @@ def test_w2_pr_auto_review_conversion_invariants() -> None:
 
 def test_w5_ci_review_gate_conversion_invariants() -> None:
     """REC-92 / 81c-2: W5-specific caller→reusable expectations — `workflow_run`
-    trigger + zizmor ignore on caller, 5-scope permissions parity, default-branch
+    trigger + zizmor ignore on caller, 6-scope permissions parity, default-branch
     `control-plane-ref`, job-level `PYTHONNOUSERSITE: "1"`, required
     `WORKER_APP_PRIVATE_KEY`, worker `run-agent` with `permission-actions: read`,
     and 1 post-agent tamper sweep (before `safety-net`) that scrubs and
@@ -1767,11 +1768,12 @@ def test_w5_ci_review_gate_conversion_invariants() -> None:
     caller_with = caller_job.get("with") or {}
     assert caller_with.get("control-plane-ref") == "${{ github.event.repository.default_branch }}"
 
-    # 5-scope permissions parity on both sides.
+    # 6-scope permissions parity on both sides.
     expected_perms = {
         "contents": "read",
         "pull-requests": "write",
         "issues": "write",
+        "actions": "read",
         "checks": "read",
         "statuses": "read",
     }
@@ -1843,7 +1845,7 @@ def test_w5_ci_review_gate_conversion_invariants() -> None:
 def test_w3_address_feedback_conversion_invariants() -> None:
     """REC-92 / 81c-3: W3-specific caller→reusable expectations —
     `pull_request_review: [submitted]` trigger + `cancel-in-progress: false`
-    concurrency on caller, 5-scope permissions parity, default-branch
+    concurrency on caller, 6-scope permissions parity, default-branch
     `control-plane-ref`, job-level `PYTHONNOUSERSITE: "1"`, required
     `WORKER_APP_PRIVATE_KEY` + optional HITL/tracker/Tailscale/LLM/Langfuse
     secrets, worker `run-agent` with `_pr_worktree` + HITL forwarding, and 1
@@ -1871,11 +1873,12 @@ def test_w3_address_feedback_conversion_invariants() -> None:
     caller_with = caller_job.get("with") or {}
     assert caller_with.get("control-plane-ref") == "${{ github.event.repository.default_branch }}"
 
-    # 5-scope permissions parity on both sides.
+    # 6-scope permissions parity on both sides.
     expected_perms = {
         "contents": "read",
         "pull-requests": "write",
         "issues": "write",
+        "actions": "read",
         "checks": "read",
         "statuses": "read",
     }
@@ -2003,7 +2006,7 @@ def test_w4_never_leaves_review_pending_behind_a_dismissed_approval() -> None:
 def test_w4_pr_approved_conversion_invariants() -> None:
     """REC-92 / 81c-3: W4-specific caller→reusable expectations —
     `pull_request_review: [submitted]` trigger + `cancel-in-progress: true`
-    concurrency on caller, 4-scope permissions parity (no `statuses: read`),
+    concurrency on caller, 5-scope permissions parity (no `statuses: read`),
     default-branch `control-plane-ref`, `REVIEWER_APP_PRIVATE_KEY` required and
     `WORKER_APP_PRIVATE_KEY` optional (REC-110), no HITL/Tailscale/
     LLM/Langfuse secrets, no `run-agent`, and no `_pr_worktree`."""
@@ -2030,11 +2033,12 @@ def test_w4_pr_approved_conversion_invariants() -> None:
     caller_with = caller_job.get("with") or {}
     assert caller_with.get("control-plane-ref") == "${{ github.event.repository.default_branch }}"
 
-    # 4-scope permissions parity on both sides (no `statuses: read`).
+    # 5-scope permissions parity on both sides (no `statuses: read`).
     expected_perms = {
         "contents": "read",
         "pull-requests": "write",
         "issues": "write",
+        "actions": "read",
         "checks": "read",
     }
     assert reusable_job.get("permissions") == expected_perms
@@ -2391,6 +2395,97 @@ def test_consumer_caller_templates_mirror_dogfood_caller_contracts() -> None:
                 f"the dogfood caller {name}"
             )
             assert e_job["uses"] != d_job["uses"]
+
+
+def _missing_permissions(caller: Any, reusable: Any) -> list[str]:
+    """Permissions a job of `reusable` requests and the single job of `caller` lacks."""
+    levels = {"none": 0, "read": 1, "write": 2}
+
+    def of(doc: Any, job: Any) -> dict[str, str]:
+        permissions = job.get("permissions", doc.get("permissions"))
+        # Without a block, the repository settings decide.
+        assert isinstance(permissions, dict), "permissions must be listed one by one"
+        return permissions
+
+    (caller_job,) = caller["jobs"].values()
+    granted = of(caller, caller_job)
+    return [
+        f"{scope}: {level}"
+        for job in reusable["jobs"].values()
+        for scope, level in of(reusable, job).items()
+        if levels[granted.get(scope, "none")] < levels[level]
+    ]
+
+
+@pytest.mark.parametrize("name", CONVERTED_WORKFLOWS)
+def test_callers_grant_every_permission_their_reusable_workflow_requests(name: str) -> None:
+    """GitHub does not start a run whose caller grants less (REC-122)."""
+    reusable = _load_yaml_if_available(WORKFLOWS_DIR / CONVERTED_WORKFLOWS[name])
+    paths = [WORKFLOWS_DIR / name, *sorted(EXAMPLES_CALLER_DIR.glob(f"*/{name}"))]
+    assert len(paths) == (3 if name in STANDALONE_REVIEW_WORKFLOWS else 2)
+    for path in paths:
+        caller = _load_yaml_if_available(path)
+        missing = _missing_permissions(caller, reusable)
+        assert not missing, f"{path.relative_to(REPO_ROOT)} must grant {missing}"
+
+
+def test_missing_permissions_are_found() -> None:
+    def workflow(job: dict[str, Any], **top: Any) -> dict[str, Any]:
+        return {**top, "jobs": {"job": job}}
+
+    reusable = workflow({"permissions": {"actions": "read", "issues": "write"}})
+    top = {"actions": "read", "issues": "write"}
+    assert _missing_permissions(workflow({}, permissions=top), reusable) == []
+    assert _missing_permissions(workflow({"permissions": {"issues": "read"}}), reusable) == [
+        "actions: read",
+        "issues: write",
+    ]
+    # A job's own block replaces the one of the workflow.
+    job = {"permissions": {"issues": "write"}}
+    assert _missing_permissions(workflow(job, permissions=top), reusable) == ["actions: read"]
+    more = workflow({"permissions": {"actions": "write", "issues": "write", "checks": "read"}})
+    assert _missing_permissions(more, reusable) == []
+
+
+def test_check_evaluations_use_a_token_that_reads_workflow_runs() -> None:
+    """In private repositories, `rf-ci` needs `actions: read` to tell workflows apart (REC-122)."""
+    evaluations: dict[str, int] = {}
+    for caller_name, reusable_name in CONVERTED_WORKFLOWS.items():
+        for job in _load_yaml_if_available(WORKFLOWS_DIR / reusable_name)["jobs"].values():
+            for step in job["steps"]:
+                if not re.search(r"evaluate-checks|decide-noop-round", str(step.get("run"))):
+                    continue
+                evaluations[caller_name] = evaluations.get(caller_name, 0) + 1
+                assert step["env"]["GH_TOKEN"] == "${{ secrets.GITHUB_TOKEN }}", step["name"]
+                assert job["permissions"]["actions"] == "read", reusable_name
+    assert evaluations == {
+        "pr-auto-review.yml": 1,
+        "address-feedback.yml": 1,
+        "pr-approved.yml": 2,
+        "ci-review-gate.yml": 2,
+    }
+
+
+def test_only_the_ci_fix_agent_gets_a_token_that_reads_ci_logs() -> None:
+    """docs/threat-model.md, "What `actions: read` Exposes"."""
+    agents = [
+        (caller_name, step["with"].get("permission-actions"))
+        for caller_name, reusable_name in CONVERTED_WORKFLOWS.items()
+        for step in _iter_steps_from_parsed(_load_yaml_if_available(WORKFLOWS_DIR / reusable_name))
+        if str(step.get("uses")).endswith("/run-agent")
+    ]
+    assert {name for name, _ in agents} == {
+        "issue-to-pr.yml",
+        "pr-auto-review.yml",
+        "address-feedback.yml",
+        "ci-review-gate.yml",
+    }
+    assert [agent for agent in agents if agent[1]] == [("ci-review-gate.yml", "read")]
+    # `run-agent` hands the agent its App token under both names, never the job's token.
+    action = _load_yaml_if_available(REPO_ROOT / ".github" / "actions" / "run-agent" / "action.yml")
+    (runtime,) = [s for s in action["runs"]["steps"] if s["name"] == "Execute agent runtime"]
+    for name in ("GH_TOKEN", "GITHUB_TOKEN"):
+        assert runtime["env"][name] == "${{ steps.app-token.outputs.token }}"
 
 
 def test_w1_claims_issue_before_worker() -> None:
