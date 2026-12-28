@@ -28,6 +28,7 @@ from recursion_foundry_ci.preflight import (
 from recursion_foundry_ci.recovery import LINEAR_ISSUE_ID_RE
 from recursion_foundry_ci.reviews import (
     ReviewVerdict,
+    finished_reviews,
     latest_finished_review_at,
     latest_substantive_verdict,
     parse_iso8601_utc,
@@ -378,18 +379,23 @@ def _may_rest_without_w3(
     signature: str,
     labels: Sequence[str],
     reviews: Sequence[dict[str, Any]],
+    head_sha: str,
     config: Config,
 ) -> bool:
     """True when `review_pending` may just be left over from a finished review.
 
     W2 leaves the label on after requesting changes and W3 removes it. Without W3
     nothing does, and the PR waits for its author or for whoever dismissed the review.
+    A push ends that wait, because the new commit needs a review.
     """
     return (
         signature in (STUCK_NO_VERDICT, STUCK_CHANGES_REQUESTED)
         and config.labels.review_pending in labels
         and config.labels.review_requested not in labels
-        and latest_finished_review_at(reviews, config.bots.reviewer_login) is not None
+        and any(
+            validate_approval_freshness(head_sha, str(review.get("commit_id") or ""))
+            for review in finished_reviews(reviews, config.bots.reviewer_login)
+        )
     )
 
 
@@ -579,7 +585,7 @@ def evaluate_watchdog_candidate(
     signature = _stuck_signature(verdict, labels, head_sha, config, w4_installed=w4_installed)
     if (
         not w3_installed
-        and _may_rest_without_w3(signature, labels, reviews, config)
+        and _may_rest_without_w3(signature, labels, reviews, head_sha, config)
         and _rests_after_review(reviews, issue_events, config)
     ):
         return WatchdogCandidateEvaluation(
@@ -896,7 +902,7 @@ def run_watchdog_scan(
                 return check_runs
 
             w3_installed = not _may_rest_without_w3(
-                signature, labels, reviews, config
+                signature, labels, reviews, head_sha, config
             ) or is_installed(W3_WORKFLOW_FILE)
             waiting = ""
             if not w3_installed and _rests_after_review(reviews, load_issue_events(), config):
