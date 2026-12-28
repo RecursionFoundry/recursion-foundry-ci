@@ -131,8 +131,8 @@ tracker client instead of GitHub Issues:
    on a best-effort 15-minute schedule (`7,22,37,52 * * * *`, off the
    quarter-hour peaks; hosted-runner crons can still be delayed or dropped)
    under a shared cancel-in-progress concurrency slot, re-checks open/merged-PR
-   idempotency per candidate before dispatching, and dispatches W1 through a GitHub App token (GitHub silently suppresses
-   `GITHUB_TOKEN` dispatches), capped by the backend-selected
+   idempotency per candidate before dispatching, and dispatches W1 with a Worker
+   App token, capped by the backend-selected
    `tracker_poller_max_dispatch` cap (`[linear].poller_max_dispatch` /
    `[jira].poller_max_dispatch`). A tick on the `github` backend — or with the
    backend's required credentials (`LINEAR_API_KEY` for Linear,
@@ -346,12 +346,12 @@ Copy `.agentic-ci.example.toml` to `.agentic-ci.toml` at your repository root an
 > Every mode also rejects forks (unless `[repo].allow_fork_prs = true`) and PRs authored by `[bots].reviewer_login`, because GitHub forbids approving your own PR; this applies in the default `label` mode too, so `[bots].worker_login` and `reviewer_login` must differ. When preflight rejects a PR, W2 and W3 clear its `ai-review-requested` / `ai-review-pending` labels, so after removing an exclude label, add `ai-review-requested` to restart the review. W4 dismisses a bot approval on a PR that left the loop during the review, and ignores one on a PR that was never in it. Both need the W3 or W4 job to start: without `RF_CI_REVIEW_UNLABELED_PRS`, they skip a PR whose `ai-pr` label is removed before the review is submitted. Its approval then stays, without `ai-approved`, and so does `ai-review-pending`. Dismiss and remove them by hand.
 >
 > Before switching to `authors` or `same_repo`:
-> - Set the repository variable `RF_CI_REVIEW_UNLABELED_PRS` to `true`. The W3 and W4 job gates run before the config can be read and skip PRs without `ai_pr` until it is set. W2 fails with an error if it is missing.
+> - Set the repository variable `RF_CI_REVIEW_UNLABELED_PRS` to `true`. The job gates run before the config can be read. Until it is set, W3, W4 and `auto-start` skip PRs without `ai_pr`, and a review requested with `ai-review-requested` fails with an error.
 > - Copy the W2, W3 and W4 callers again if yours come from v0.2.1 or earlier. Those skip every PR without `ai-pr`, and Dependabot updates only their SHA.
 > - Install W3 and W5, unless you want a [review-only install](#review-only-install-w2-w4-and-w6-with-only-the-reviewer-app). W5 starts the reviews. W3 clears `ai-review-pending`, without which W5 requests no second review, and enforces the review round limit, even where it pushes no fixes.
 > - Make sure the required checks run on every admitted PR. W6 flags a PR whose checks never start, for example because of a `branches:` or `paths:` filter.
-> - Open PRs whose CI already finished are not picked up until the next CI run, and W6 flags them after the grace window. Add `ai-review-requested` or an exclude label to them first. The same goes for drafts marked ready unless CI also runs on `ready_for_review`.
-> - If another bot updates your dependencies, such as a self-hosted Renovate, add its login next to `renovate[bot]` in the `if:` of your W3 and W4 callers. `exclude_labels` also keeps its PRs out of the loop, but is only read after W3 and W4 have started.
+> - Open PRs whose CI already finished are not picked up until the next CI run (with `auto-start`, the next push), and W6 flags them after the grace window. Add `ai-review-requested` or an exclude label to them first. Without `auto-start`, the same goes for drafts marked ready unless CI also runs on `ready_for_review`.
+> - If another bot updates your dependencies, such as a self-hosted Renovate, do both: add its login next to `renovate[bot]` in the `if:` of every caller that has it (W3, W4, and W2 with `auto-start`), and let the bot add a label from `exclude_labels` to its PRs. That label keeps them out of the whole loop, but is only read after W3 and W4 have started, and those run the PR's own workflow files. The `if:` alone does not stop W5 from requesting reviews or W6 from flagging the PRs.
 > - W6 makes two or more API calls per admitted PR on every scan, which adds up in a repository with many open PRs.
 >
 > For `allowed_authors`, the Copilot coding agent's REST login is `Copilot`, not `copilot-swe-agent[bot]`; `claude[bot]`, `devin-ai-integration[bot]`, `chatgpt-codex-connector[bot]`, and `cursor[bot]` are correct as written. `rf-ci validate-config --github-output` emits the mode as `pr_admission_mode`. See [`threat-model.md`](threat-model.md) for what each mode trusts.

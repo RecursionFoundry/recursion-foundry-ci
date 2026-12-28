@@ -3,7 +3,7 @@
 Thin, SHA-pinned caller stubs that run the `recursion-foundry-ci` foundry
 harness (`W1`–`W6` + the tracker intake poller) **from this upstream
 repository** via `workflow_call` — no vendored workflow YAML, no copied
-composite actions, no copied prompts. Each stub is ~60–100 lines of
+composite actions, no copied prompts. Each stub is ~60–120 lines of
 trigger/permission/concurrency wiring plus one `uses:` call.
 
 See the main [README migration guide](../../README.md#migrating-from-vendored-workflows)
@@ -19,7 +19,7 @@ for the full adoption and upgrade story.
 
 Use the files of one set only. `pr-auto-review.yml` differs: in `review-only/` it
 starts the reviews itself (`auto-start`), in the other two sets W5 requests them.
-With both, PRs are reviewed twice.
+Next to W5, the `review-only/` file would review PRs twice.
 
 ## Adoption checklist
 
@@ -66,15 +66,16 @@ Bump the SHA in both places of every caller to upgrade the whole harness:
   two in the Dependabot PR (a one-line edit per workflow).
 - **Renovate** can manage both with a `customManagers` regex matching the
   `reusable-*.yml@<SHA>` / `control-plane-ref: <SHA>` pair.
-- **Upgrading to v0.3.0:** first add `actions: read` to the job `permissions:` of
-  your W2–W5 callers (`pr-auto-review.yml`, `address-feedback.yml`,
-  `pr-approved.yml` and `ci-review-gate.yml`). From v0.3.0 the reusable workflows
-  request it. GitHub does not start a run whose caller grants less than that: the
-  run ends as `startup_failure`, without any job. Dependabot does not add the
-  line. It is safe to add while you still pin an older version. See
-  [what it exposes](../../docs/threat-model.md#what-actions-read-exposes).
-  Then copy the W2, W3 and W4 callers again: those from v0.2.1 and earlier skip
-  every PR without `ai-pr`, whatever `[pr_admission]` says.
+- **Upgrading to v0.3.0:** do these three steps in one pull request.
+  1. Copy the W2, W3 and W4 callers of your set again. Those from v0.2.1 and
+     earlier skip every PR without `ai-pr`, whatever `[pr_admission]` says.
+  2. Add `actions: read` to the job `permissions:` of your W5 caller
+     (`ci-review-gate.yml`), and of any W2–W4 caller you did not copy. From v0.3.0
+     the reusable workflows request it ([what it exposes](../../docs/threat-model.md#what-actions-read-exposes)).
+     GitHub does not start a run whose caller grants less: it ends as
+     `startup_failure`, without any job. Dependabot does not add the line.
+  3. Set both pins to the same release commit in every file, also in those you
+     just copied.
 - Re-pin to a **release SHA** (tagged `vX.Y.Z`), never a branch — refs must be
   immutable and auditable.
 

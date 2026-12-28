@@ -56,7 +56,7 @@ With more set-up, it also fixes failing CI and review comments, and turns issues
 
 ## Choose a Set-Up
 
-Start with review-only. You can add the rest later without redoing anything.
+Start with review-only. You can add the rest later: the App, its key and the labels stay as they are.
 
 | | **Review-only** | **Standalone, with fixes** | **Full loop** |
 | --- | --- | --- | --- |
@@ -67,10 +67,10 @@ Start with review-only. You can add the rest later without redoing anything.
 | **Variables** | `REVIEWER_APP_CLIENT_ID`, `LLM_BASE_URL`, `REVIEWER_MODEL` | Also `WORKER_APP_CLIENT_ID`, `AGENT_MODEL` | Same |
 | **Labels** | `ai-pr`, `ai-review-requested`, `ai-review-pending`, `ai-approved`, `needs-human` | Also `workflow-changes` | Also `Ready for work` |
 | **Config** | Reviewer login, required checks | Also the worker login, and the name of your CI workflow in the W5 file | Also `[tracker]` for Linear or Jira |
-| **LLM cost** | One review per push to a PR it covers, two if the first gives no verdict | Also fixes: at most 2 for CI and 7 rounds of review comments per PR, by default | Also one worker run per issue |
+| **LLM cost** | One review per push to a PR it covers, two if the first gives no verdict | One review per push with green CI, up to six if none gives a verdict. Also fixes: by default, at most 2 for CI and 6 for the reviewer's comments per PR, and one each time a person requests changes | Also one worker run per issue |
 | **Next step** | [Quickstart](#quickstart) | [Fixes and the full loop](#set-up-fixes-and-the-full-loop) | [Fixes and the full loop](#set-up-fixes-and-the-full-loop) |
 
-**Runner time:** W2 holds a runner while it waits for your CI, for up to 30 minutes by default. W6 runs every 30 minutes, about 1,440 times a month. In a private repository, GitHub bills each run on its own runners as at least one minute; change the `cron` in `ai-review-watchdog.yml` if that is too much. Standard GitHub-hosted runners are free in public repositories.
+**Runner time:** W2, and W5 if you use it, hold a runner while they wait for your CI, for up to 30 minutes by default. W6 runs every 30 minutes, about 1,440 times a month. In a private repository, GitHub bills each run on its own runners as at least one minute; change the `cron` in `ai-review-watchdog.yml` if that is too much. Standard GitHub-hosted runners are free in public repositories.
 
 **What you give up with one App:** nothing can push fixes, and the `ai-approved` label cannot start a merge workflow, because GitHub starts no workflow for labels added with `GITHUB_TOKEN`.
 
@@ -85,7 +85,7 @@ This sets up **review-only**. You need:
 - an OpenAI-compatible LLM endpoint and a key for it, with a spending limit
 - at least one GitHub Actions job that runs on every PR. Reviews start only after the checks you name are green
 
-**1. Create the Reviewer App.** On GitHub, go to **Settings → Developer settings → GitHub Apps → New GitHub App**, in your organization or your own account. Any homepage URL will do. Turn off **Webhook → Active**. Under **Repository permissions**, set:
+**1. Create the Reviewer App** in the account that owns the repository. For an organization, open the organization's **Settings** (you must be an owner or manage its GitHub Apps); otherwise, your own. Then go to **Developer settings → GitHub Apps → New GitHub App**. Any homepage URL will do. Turn off **Webhook → Active**. Under **Repository permissions**, set:
 
 | Permission | Access |
 | --- | --- |
@@ -705,7 +705,7 @@ reusable workflow** form: every workflow now also ships as a
 
 - **A fraction of the YAML, zero workflow logic to own** — each caller is
   triggers, job gates, permissions, concurrency, and explicit secrets
-  (~60–100 lines including inline guidance); the reusable workflow owns the
+  (~60–120 lines including inline guidance); the reusable workflow owns the
   hundreds of lines of run steps.
 - **Single-SHA upgrades** — bump one commit SHA to move the entire harness
   (engine, composite actions, prompts, workflow logic) to a new release.
@@ -740,15 +740,16 @@ reusable workflow** form: every workflow now also ships as a
   automatically but does **not** update `with: control-plane-ref:` — sync the
   two in the Dependabot PR (one line per workflow), or use a Renovate
   `customManagers` regex that manages the pair together.
-- **Upgrading to v0.3.0:** first add `actions: read` to the job `permissions:` of
-  your W2–W5 callers (`pr-auto-review.yml`, `address-feedback.yml`,
-  `pr-approved.yml` and `ci-review-gate.yml`). From v0.3.0 the reusable workflows
-  request it. GitHub does not start a run whose caller grants less than that: the
-  run ends as `startup_failure`, without any job. Dependabot does not add the
-  line. It is safe to add while you still pin an older version. See
-  [what it exposes](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/docs/threat-model.md#what-actions-read-exposes).
-  Then copy the W2, W3 and W4 callers again: those from v0.2.1 and earlier skip
-  every PR without `ai-pr`, whatever `[pr_admission]` says.
+- **Upgrading to v0.3.0:** do these three steps in one pull request.
+  1. Copy the W2, W3 and W4 callers of your set again. Those from v0.2.1 and
+     earlier skip every PR without `ai-pr`, whatever `[pr_admission]` says.
+  2. Add `actions: read` to the job `permissions:` of your W5 caller
+     (`ci-review-gate.yml`), and of any W2–W4 caller you did not copy. From v0.3.0
+     the reusable workflows request it ([what it exposes](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/docs/threat-model.md#what-actions-read-exposes)).
+     GitHub does not start a run whose caller grants less: it ends as
+     `startup_failure`, without any job. Dependabot does not add the line.
+  3. Set both pins to the same release commit in every file, also in those you
+     just copied.
 - Pin **release SHAs** (tagged `vX.Y.Z`), never branches — refs must be
   immutable and auditable. Release wheels + SHA-256 checksums are published on
   the [GitHub Releases](https://github.com/RecursionFoundry/recursion-foundry-ci/releases)
