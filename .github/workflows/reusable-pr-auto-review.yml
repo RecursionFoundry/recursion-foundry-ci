@@ -788,6 +788,15 @@ jobs:
               ;;
 
             retrigger)
+              if [ "$REASON" = "head_moved" ]; then
+                # Not a failed attempt: no budget marker, and the run stays green.
+                gh pr comment "$PR_NUMBER" --body "New commits were pushed while \`${HEAD_SHA}\` was under review. Requesting a review of the latest commit.
+
+          Run: ${RUN_URL}"
+                GH_TOKEN="$RETRY_TOKEN" gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" \
+                  --method POST -f "labels[]=${{ steps.cfg.outputs.label_review_requested }}"
+                exit 0
+              fi
               gh pr comment "$PR_NUMBER" --body "${MARKER}
           Automated review produced no verdict for \`${HEAD_SHA}\` (attempt ${NEXT_ATTEMPT}/${MAX_RETRIES}). Re-triggering review.
 
