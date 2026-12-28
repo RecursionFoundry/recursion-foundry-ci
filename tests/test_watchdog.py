@@ -1269,6 +1269,7 @@ def _open_pr(
         "number": number,
         "state": "open",
         "draft": draft,
+        "mergeable": True,
         "user": {"login": author},
         "labels": [{"name": label} for label in labels],
         "head": {
@@ -2050,9 +2051,7 @@ def test_watchdog_restart_steps_unblock_w2_with_linked_issue(
 
     def w2_preflight(*labels: str) -> tuple[bool, str]:
         fake_client.prs[1] = {**pr, "labels": [{"name": label} for label in labels]}
-        res = check_pr_preflight(
-            fake_client, "org/repo", 1, config, require_ai_pr=True, tracker_client=tracker
-        )
+        res = check_pr_preflight(fake_client, "org/repo", 1, config, tracker_client=tracker)
         return res.proceed, res.reason
 
     run_watchdog_scan(
@@ -2157,3 +2156,161 @@ def test_watchdog_approval_flag_does_not_count_as_last_flag_time(
     (cand,) = run_watchdog_scan(fake_client, "org/repo", sample_config, now=NOW).candidates
     assert (cand.reason, cand.should_notify) == ("stuck_reflag", True)
     assert (cand.flag_count, cand.last_flag_at) == (1, "2026-10-10T05:00:00Z")
+
+
+# ---------------------------------------------------------------------------
+# Review-only PRs: admitted by `same_repo` without `ai-pr` (REC-102)
+# ---------------------------------------------------------------------------
+
+
+def _checks(conclusion: str = "success", *, skip: str = "") -> list[dict[str, object]]:
+    """Old, finished runs of every required check; `Lint` ends with `conclusion`."""
+    return [
+        {
+            "name": name,
+            "status": "completed",
+            "conclusion": conclusion if name == "Lint" else "success",
+            "started_at": OLD_TS,
+            "completed_at": OLD_TS,
+        }
+        for name in ("Unit Tests", "Lint", "Secret Scan")
+        if name != skip
+    ]
+
+
+RED, GREEN, NO_LINT = _checks("failure"), _checks(), _checks(skip="Lint")
+CR_HEAD = [_review("CHANGES_REQUESTED")]
+CR_OLD = [_review("CHANGES_REQUESTED", "sha-old")]
+APPROVED_OLD = [_review("APPROVED", "sha-old")]
+REVIEW_STARTED = {
+    "event": "labeled",
+    "label": {"name": "ai-review-requested"},
+    "created_at": "2026-10-10T07:00:00Z",
+}
+
+
+@pytest.mark.parametrize(
+    ("reviews", "checks", "events", "labels", "conflict", "waits"),
+    [
+        pytest.param(CR_HEAD, GREEN, [], (), False, True, id="changes-requested"),
+        pytest.param(CR_HEAD, GREEN, [REVIEW_STARTED], (), False, False, id="re-review-died"),
+        pytest.param(CR_HEAD, RED, [REVIEW_STARTED], (), False, True, id="re-review-ci-red"),
+        # W4 failed and dismissed a later approval of the same commit.
+        pytest.param(
+            [*CR_HEAD, _review("DISMISSED", ts="2026-10-10T06:30:00Z")],
+            GREEN,
+            [],
+            (),
+            False,
+            False,
+            id="later-approval-dismissed",
+        ),
+        pytest.param(CR_OLD, GREEN, [], (), False, False, id="fix-pushed-never-reviewed"),
+        pytest.param(CR_OLD, RED, [], (), False, True, id="fix-pushed-ci-red"),
+        pytest.param([], GREEN, [], (), False, False, id="green-never-reviewed"),
+        pytest.param([], RED, [], (), False, True, id="ci-red"),
+        pytest.param([], [], [], (), False, False, id="ci-never-ran"),
+        pytest.param([], [RED[1]], [], (), False, True, id="ci-red-and-incomplete"),
+        pytest.param([], _checks("neutral"), [], (), False, False, id="green-with-neutral"),
+        pytest.param([], [], [], (), True, True, id="conflict-blocks-ci"),
+        pytest.param([], [], [], (), None, True, id="mergeable-not-computed-yet"),
+        pytest.param([], GREEN, [], (), None, False, id="mergeable-unknown-but-green"),
+        pytest.param([], NO_LINT, [], (), True, True, id="conflict-ci-incomplete"),
+        pytest.param([], GREEN, [], (), True, False, id="conflict-but-green"),
+        pytest.param(APPROVED_OLD, RED, [], (), False, True, id="outdated-approval-ci-red"),
+        pytest.param(APPROVED_OLD, GREEN, [], (), False, False, id="outdated-approval-green"),
+        # The label claims an approval this head does not have.
+        pytest.param(APPROVED_OLD, RED, [], ("ai-approved",), False, False, id="outdated-label"),
+        pytest.param(CR_HEAD, RED, [], ("ai-approved",), False, False, id="unbacked-label"),
+        pytest.param([_review("APPROVED")], RED, [], (), False, False, id="approval-unlabelled"),
+    ],
+)
+def test_watchdog_review_only_pr_may_wait_for_its_author(
+    fake_client: FakeGitHubClient,
+    sample_config: Config,
+    reviews: list[dict[str, object]],
+    checks: list[dict[str, object]],
+    events: list[dict[str, object]],
+    labels: tuple[str, ...],
+    conflict: bool | None,
+    waits: bool,
+) -> None:
+    config = _capped(sample_config, 25, mode="same_repo")
+    fake_client.reviews[1] = reviews
+    fake_client.check_runs["sha-1"] = checks
+    fake_client.issue_events[1] = events
+
+    def scan(*extra: str) -> tuple[bool, bool]:
+        pr = {
+            **_open_pr(1, *labels, *extra),
+            "mergeable": None if conflict is None else not conflict,
+        }
+        fake_client.prs[1] = pr
+        (cand,) = run_watchdog_scan(fake_client, "org/repo", config, now=NOW).candidates
+        evaluation = evaluate_watchdog_candidate(
+            repo="org/repo",
+            pr_number=1,
+            branch="feature/1",
+            pr_data=pr,
+            reviews=reviews,
+            workflow_runs=[],
+            check_runs=checks,
+            issue_events=events,
+            comments=[],
+            config=config,
+            now=NOW,
+        )
+        # The scan's short cut and the full evaluation must agree.
+        assert (evaluation.stuck, evaluation.reason) == (cand.stuck, cand.reason)
+        return cand.stuck, cand.reason == "waiting_for_author"
+
+    assert scan() == (not waits, waits)
+    # W3 and W5 own fixes once the PR has opted in, so it is stuck in every case.
+    assert scan("ai-pr") == (True, False)
+
+
+def test_watchdog_waiting_review_only_prs_do_not_starve_stuck_pr(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    fake_client.prs = {n: _open_pr(n) for n in (1, 2, 3)}
+    fake_client.reviews = {1: [_review("CHANGES_REQUESTED", "sha-1")]}
+    fake_client.check_runs = {"sha-2": RED, "sha-3": GREEN}
+    config = _capped(sample_config, 1, mode="same_repo")
+    report = run_watchdog_scan(fake_client, "org/repo", config, now=NOW)
+    assert report.flagged_prs == (3,)
+    # Nothing beyond what the decision needs is fetched for the waiting PRs.
+    assert {sha for sha, _ in fake_client.workflow_run_queries if sha} == {"sha-3"}
+
+
+def test_watchdog_tells_review_only_author_how_to_restart(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    fake_client.prs = {1: _open_pr(1), 2: _open_pr(2, "ai-pr")}
+    fake_client.check_runs = {"sha-1": GREEN, "sha-2": GREEN}
+    config = _capped(sample_config, 5, mode="same_repo")
+    run_watchdog_scan(fake_client, "org/repo", config, dry_run=False, now=NOW)
+    bodies = {number: body for _, number, body in fake_client.posted_comments}
+    assert "then add `ai-review-requested`" in bodies[1]
+    assert "If none started, start CI" in bodies[1]
+    assert "To restart the review" not in bodies[2] and "start CI" not in bodies[2]
+
+
+def test_watchdog_review_only_uses_configured_green_conclusions(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    fake_client.prs[1] = _open_pr(1)
+    fake_client.check_runs["sha-1"] = _checks("neutral")
+    config = _capped(sample_config, 5, mode="same_repo")
+    strict = replace(config, checks=replace(config.checks, green_conclusions=("success",)))
+    (cand,) = run_watchdog_scan(fake_client, "org/repo", strict, now=NOW).candidates
+    assert cand.reason == "waiting_for_author"
+
+
+def test_watchdog_authors_mode_expects_fixes_for_allowed_authors(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    fake_client.prs[1] = _open_pr(1, author="claude[bot]")
+    fake_client.reviews[1] = CR_HEAD
+    config = _capped(sample_config, 5, mode="authors", allowed_authors=("claude[bot]",))
+    report = run_watchdog_scan(fake_client, "org/repo", config, now=NOW)
+    assert report.flagged_prs == (1,)

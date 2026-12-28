@@ -15,6 +15,10 @@ DEFAULT_CONFIG_FILENAME = ".agentic-ci.toml"
 VALID_HITL_BACKENDS = frozenset({"github_comment", "slack", "telegram", "webhook", "noop"})
 VALID_TRACKER_BACKENDS = frozenset({"github", "linear", "jira"})
 VALID_PR_ADMISSION_MODES = frozenset({"label", "authors", "same_repo"})
+# Admitted only with the `ai_pr` label. Their PRs change action versions, and
+# `pull_request_review` runs the PR's own workflow files with secrets. The job
+# gates of W3 and W4 repeat this list.
+DEPENDENCY_BOT_LOGINS = frozenset({"dependabot[bot]", "renovate[bot]"})
 # Jira state *categories* (the coarse Jira Cloud tri-state whose JQL mapping is
 # configurable per workspace). Intake eligibility narrows to these; lowercase
 # canonical keys only.
@@ -527,6 +531,12 @@ def parse_config(data: dict[str, Any]) -> Config:
             '[pr_admission].allowed_authors is only valid when mode = "authors", '
             f"got mode = {pr_admission.mode!r}"
         )
+    for author in pr_admission.allowed_authors:
+        if author.lower() in DEPENDENCY_BOT_LOGINS:
+            raise ConfigError(
+                f"[pr_admission].allowed_authors must not contain {author!r}: W3 and W4 would "
+                "run its unmerged action updates with this repository's secrets"
+            )
     if bots.reviewer_login.lower() in {a.lower() for a in pr_admission.allowed_authors}:
         raise ConfigError(
             "[pr_admission].allowed_authors must not contain [bots].reviewer_login "

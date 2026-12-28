@@ -39,6 +39,10 @@ for the full adoption and upgrade story.
    check out from **your** repository. Optional prompt overrides live in your
    `.github/prompts/`; everything else (engine, composite actions, bundled
    defaults) comes from the pinned upstream revision.
+5. Choose which PRs are reviewed with `[pr_admission]`. By default that is only
+   PRs labelled `ai-pr`; the other modes also need the repository variable
+   `RF_CI_REVIEW_UNLABELED_PRS`. Read "PR admission" in
+   [`docs/architecture.md`](../../docs/architecture.md) before changing it.
 
 ## Upgrade flow (single-SHA)
 

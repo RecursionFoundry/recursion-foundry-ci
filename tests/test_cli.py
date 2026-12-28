@@ -197,7 +197,6 @@ def test_cli_preflight_scan_checks_reviews_recovery_watchdog_prompt_and_hitl(
             "org/repo",
             "--pr",
             "7",
-            "--require-ai-pr",
         ],
         client=fake_client,
     )

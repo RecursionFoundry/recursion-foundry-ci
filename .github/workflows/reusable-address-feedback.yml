@@ -105,10 +105,16 @@ jobs:
     timeout-minutes: 180
     # Defense-in-depth same-repo fork-PR gate (mirrors the caller gate so
     # external consumers that omit the caller `if:` still fail closed).
+    # This event runs the workflow file from the PR itself, with this repository's
+    # secrets. So PRs without `ai-pr` need an admin's opt-in, and dependency bots
+    # always need the label: their unmerged action bumps would run here.
     if: >-
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.review.state == 'changes_requested' &&
-      contains(github.event.pull_request.labels.*.name, 'ai-pr') &&
+      (contains(github.event.pull_request.labels.*.name, 'ai-pr') ||
+      (vars.RF_CI_REVIEW_UNLABELED_PRS == 'true' &&
+      github.event.pull_request.user.login != 'dependabot[bot]' &&
+      github.event.pull_request.user.login != 'renovate[bot]')) &&
       !contains(github.event.pull_request.labels.*.name, 'needs-human') &&
       !contains(github.event.pull_request.labels.*.name, 'ai-approved')
     permissions:
@@ -134,13 +140,6 @@ jobs:
           ref: ${{ inputs.control-plane-ref }}
           path: _rf_ci
           token: ${{ secrets.CONTROL_PLANE_TOKEN || github.token }}
-          persist-credentials: false
-
-      - name: Checkout PR branch into isolated worktree
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.head.ref }}
-          path: _pr_worktree
           persist-credentials: false
 
       - name: Set up Python 3.11 and rf-ci
@@ -194,12 +193,16 @@ jobs:
         run: |
           set -euo pipefail
           rf-ci --config "$RF_CI_CONFIG" --github-output "$GITHUB_OUTPUT" \
-            preflight-pr --repo "$GH_REPO" --pr "$PR_NUMBER" --require-ai-pr
+            preflight-pr --repo "$GH_REPO" --pr "$PR_NUMBER"
+          if ! grep -q '^fixes_allowed=' "$GITHUB_OUTPUT"; then
+            echo "::error::rf-ci is older than this workflow: set control-plane-ref to the same SHA as the reusable workflow." >&2
+            exit 1
+          fi
 
       - name: Clear pending review state
         if: >-
           steps.reviewer-gate.outputs.allowed == 'true' &&
-          (steps.preflight.outputs.proceed == 'true' || steps.preflight.outputs.escalate == 'true')
+          steps.preflight.outcome == 'success'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -289,11 +292,33 @@ jobs:
             "PR #${PR_NUMBER} escalated after ${ROUNDS} bot review rounds. Human review required." \
             --repo "$GH_REPO" --issue "$PR_NUMBER" || true
 
+      # `same_repo` admission reviews every PR, but the worker only pushes to PRs that
+      # opted in (`ai-pr` label, or author in allowed_authors).
+      - name: Leave review-only PR to its author
+        if: >-
+          steps.reviewer-gate.outputs.allowed == 'true' &&
+          steps.preflight.outputs.proceed == 'true' &&
+          steps.preflight.outputs.fixes_allowed != 'true'
+        run: echo "::notice::Review-only PR, so W3 pushes no fixes. Add the ${{ steps.cfg.outputs.label_ai_pr }} label to allow them (remove it first if the reviewer bot added it)."
+
+      - name: Checkout PR branch into isolated worktree
+        if: >-
+          steps.reviewer-gate.outputs.allowed == 'true' &&
+          steps.preflight.outputs.proceed == 'true' &&
+          steps.preflight.outputs.fixes_allowed == 'true' &&
+          steps.review-state.outputs.round_limit_reached != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.ref }}
+          path: _pr_worktree
+          persist-credentials: false
+
       - name: Capture head SHA before worker run
         id: head-before
         if: >-
           steps.reviewer-gate.outputs.allowed == 'true' &&
           steps.preflight.outputs.proceed == 'true' &&
+          steps.preflight.outputs.fixes_allowed == 'true' &&
           steps.review-state.outputs.round_limit_reached != 'true'
         run: |
           set -euo pipefail
@@ -304,6 +329,7 @@ jobs:
         if: >-
           steps.reviewer-gate.outputs.allowed == 'true' &&
           steps.preflight.outputs.proceed == 'true' &&
+          steps.preflight.outputs.fixes_allowed == 'true' &&
           steps.review-state.outputs.round_limit_reached != 'true'
         timeout-minutes: 150
         uses: ./_rf_ci/.github/actions/run-agent
@@ -358,6 +384,7 @@ jobs:
           always() &&
           steps.reviewer-gate.outputs.allowed == 'true' &&
           steps.preflight.outputs.proceed == 'true' &&
+          steps.preflight.outputs.fixes_allowed == 'true' &&
           steps.review-state.outputs.round_limit_reached != 'true'
         run: |
           set -euo pipefail
@@ -381,6 +408,7 @@ jobs:
           always() &&
           steps.reviewer-gate.outputs.allowed == 'true' &&
           steps.preflight.outputs.proceed == 'true' &&
+          steps.preflight.outputs.fixes_allowed == 'true' &&
           steps.review-state.outputs.round_limit_reached != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -393,6 +421,7 @@ jobs:
           always() &&
           steps.reviewer-gate.outputs.allowed == 'true' &&
           steps.preflight.outputs.proceed == 'true' &&
+          steps.preflight.outputs.fixes_allowed == 'true' &&
           steps.review-state.outputs.round_limit_reached != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -407,6 +436,7 @@ jobs:
           always() &&
           steps.reviewer-gate.outputs.allowed == 'true' &&
           steps.preflight.outputs.proceed == 'true' &&
+          steps.preflight.outputs.fixes_allowed == 'true' &&
           steps.review-state.outputs.round_limit_reached != 'true'
         uses: ./_rf_ci/.github/actions/setup-rf-ci
         with:
@@ -419,6 +449,7 @@ jobs:
           !cancelled() &&
           steps.reviewer-gate.outputs.allowed == 'true' &&
           steps.preflight.outputs.proceed == 'true' &&
+          steps.preflight.outputs.fixes_allowed == 'true' &&
           steps.review-state.outputs.round_limit_reached != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -473,6 +504,7 @@ jobs:
           !cancelled() &&
           steps.reviewer-gate.outputs.allowed == 'true' &&
           steps.preflight.outputs.proceed == 'true' &&
+          steps.preflight.outputs.fixes_allowed == 'true' &&
           steps.review-state.outputs.round_limit_reached != 'true' &&
           steps.worker.outcome == 'success' &&
           steps.safety-net.outcome == 'success'
@@ -591,6 +623,7 @@ jobs:
           steps.worker.outcome == 'failure' &&
           steps.reviewer-gate.outputs.allowed == 'true' &&
           steps.preflight.outputs.proceed == 'true' &&
+          steps.preflight.outputs.fixes_allowed == 'true' &&
           steps.review-state.outputs.round_limit_reached != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

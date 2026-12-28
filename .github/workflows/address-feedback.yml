@@ -24,10 +24,16 @@ jobs:
     # Same-repo fork-PR gate: avoid dispatching the reusable workflow on fork
     # PRs or non-matching reviews (the reusable workflow also enforces the same
     # gate as defense-in-depth).
+    # This event runs the workflow file from the PR itself, with this repository's
+    # secrets. So PRs without `ai-pr` need an admin's opt-in, and dependency bots
+    # always need the label: their unmerged action bumps would run here.
     if: >-
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.review.state == 'changes_requested' &&
-      contains(github.event.pull_request.labels.*.name, 'ai-pr') &&
+      (contains(github.event.pull_request.labels.*.name, 'ai-pr') ||
+      (vars.RF_CI_REVIEW_UNLABELED_PRS == 'true' &&
+      github.event.pull_request.user.login != 'dependabot[bot]' &&
+      github.event.pull_request.user.login != 'renovate[bot]')) &&
       !contains(github.event.pull_request.labels.*.name, 'needs-human') &&
       !contains(github.event.pull_request.labels.*.name, 'ai-approved')
     permissions:

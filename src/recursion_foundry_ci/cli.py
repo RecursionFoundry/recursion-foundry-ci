@@ -316,11 +316,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pr = sub.add_parser("preflight-pr", help="Run live-API PR preflight guard.")
     p_pr.add_argument("--repo", default=None, help="Repository owner/name.")
     p_pr.add_argument("--pr", type=int, required=True, help="Pull request number.")
-    p_pr.add_argument(
-        "--require-ai-pr",
-        action="store_true",
-        help="Require the configured ai_pr label to be present.",
-    )
 
     # 4. scan-protected-paths
     p_scan = sub.add_parser(
@@ -992,7 +987,6 @@ def run_cli(
                 repo,
                 args.pr,
                 config,
-                require_ai_pr=args.require_ai_pr,
                 tracker_client=pr_tracker,
             )
             _emit_json(result.to_dict(), stdout=out, github_output=args.github_output)

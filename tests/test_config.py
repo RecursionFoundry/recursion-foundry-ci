@@ -791,6 +791,10 @@ def test_pr_admission_defaults_and_round_trip() -> None:
         ),
         ({"mode": "authors", "allowed_authors": [" "]}, "must be a non-empty string"),
         (
+            {"mode": "authors", "allowed_authors": ["Copilot", "Dependabot[bot]"]},
+            "must not contain 'Dependabot\\[bot\\]'",
+        ),
+        (
             {"mode": "authors", "allowed_authors": ["Copilot", "CI-Reviewer[bot]"]},
             r"must not contain \[bots\]\.reviewer_login",
         ),

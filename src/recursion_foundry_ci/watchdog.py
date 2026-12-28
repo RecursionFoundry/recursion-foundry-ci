@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from recursion_foundry_ci.checks import evaluate_checks
 from recursion_foundry_ci.config import Config
 from recursion_foundry_ci.github import GitHubAPIError, GitHubClient
 from recursion_foundry_ci.markers import (
@@ -96,6 +97,8 @@ class WatchdogCandidateEvaluation:
     # What is wrong with the approval, for the flag comment and notification;
     # "" for the CHANGES_REQUESTED and no-verdict signatures.
     approval_problem: str = ""
+    # W3 and W5 may not push to this PR, so its author needs to know how to go on.
+    review_only: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -302,10 +305,14 @@ def format_watchdog_comment(
         problem_lines += f"{PROBLEM_LINE_PREFIX}{evaluation.approval_problem}\n"
     if leftover:
         problem_lines += f"- Still labelled {' and '.join(leftover)}, but no active review run was found on this head.\n"
-    if problem_lines:
+    if problem_lines or evaluation.review_only:
         problem_lines += (
             f"- To restart the review: remove {blocking}, "
             f"then add `{config.labels.review_requested}` (remove it first if already present).\n"
+        )
+    if evaluation.review_only:
+        problem_lines += (
+            "- The required checks must have run on this head first. If none started, start CI.\n"
         )
     return (
         f"{MARKER_WATCHDOG_FLAGGED}\n"
@@ -389,6 +396,49 @@ def _rests_after_review(
     """True when the bot finished a review and no newer one was requested or started."""
     finished_at = latest_finished_review_at(reviews, config.bots.reviewer_login)
     return finished_at is not None and not _review_started_after(events, finished_at, config)
+
+
+def _waits_for_author(
+    *,
+    pr_data: dict[str, Any],
+    signature: str,
+    verdict: ReviewVerdict | None,
+    reviews: Sequence[dict[str, Any]],
+    labels: Sequence[str],
+    head_sha: str,
+    config: Config,
+    repo: str,
+    get_issue_events: Callable[[], Sequence[dict[str, Any]]],
+    get_check_runs: Callable[[], Sequence[dict[str, Any]]],
+) -> bool:
+    """True when W3 and W5 may not push to this PR and its author has work to do.
+
+    That is after the bot requested changes on the current head, or while CI fails or
+    cannot run because of a merge conflict. The getters are only called when needed.
+    """
+    if is_pr_admitted(pr_data, config, repo).fixes_allowed or config.labels.approved in labels:
+        return False
+    if (
+        signature == STUCK_CHANGES_REQUESTED
+        and verdict is not None
+        and validate_approval_freshness(head_sha, verdict.commit_id)
+        # A later review that W4 dismissed left the PR without a verdict to act on.
+        and parse_iso8601_utc(verdict.submitted_at)
+        == latest_finished_review_at(reviews, config.bots.reviewer_login)
+        and _rests_after_review(reviews, get_issue_events(), config)
+    ):
+        return True
+    if signature not in (STUCK_NO_VERDICT, STUCK_CHANGES_REQUESTED, STUCK_OUTDATED_APPROVAL):
+        return False
+    checks = evaluate_checks(
+        get_check_runs(), config.checks.required, config.checks.green_conclusions
+    )
+    if checks.any_failed or checks.all_green:
+        return checks.any_failed
+    # GitHub reports null while it recomputes mergeability, which this fetch triggered.
+    # Judge the PR on the next scan instead of flagging a possible conflict.
+    unknown = pr_data.get("mergeable") in (None, "UNKNOWN")
+    return unknown or _pr_merge_conflict(pr_data)
 
 
 def _not_scannable_reason(pr_data: dict[str, Any], config: Config, repo: str) -> str:
@@ -497,6 +547,30 @@ def evaluate_watchdog_candidate(
             should_notify=False,
             reflag=False,
             reason="waiting_without_w3",
+            head_sha=head_sha,
+            labels=labels,
+            linked_issue_id=linked_issue_id,
+        )
+    if _waits_for_author(
+        pr_data=pr_data,
+        signature=signature,
+        verdict=verdict,
+        reviews=reviews,
+        labels=labels,
+        head_sha=head_sha,
+        config=config,
+        repo=repo,
+        get_issue_events=lambda: issue_events,
+        get_check_runs=lambda: check_runs,
+    ):
+        return WatchdogCandidateEvaluation(
+            pr_number=pr_number,
+            branch=branch,
+            stuck=False,
+            should_ensure_label=False,
+            should_notify=False,
+            reflag=False,
+            reason="waiting_for_author",
             head_sha=head_sha,
             labels=labels,
             linked_issue_id=linked_issue_id,
@@ -623,6 +697,7 @@ def evaluate_watchdog_candidate(
         linked_issue_id=linked_issue_id,
         mergeable_conflicting=mergeable_conflicting,
         approval_problem=problem,
+        review_only=not is_pr_admitted(pr_data, config, repo).fixes_allowed,
     )
 
 
@@ -640,7 +715,7 @@ def run_watchdog_scan(
 
     At most `limits.watchdog_max_prs` PRs are inspected, oldest first. PRs that are
     not admitted, need a human, have a bot approval of the current head and the `approved`
-    label (not needed without W4), or wait for their author without W3 do not count.
+    label (not needed without W4), or wait for their author do not count.
 
     When `tracker_client` is provided (Linear or Jira backend), each stuck candidate's
     needs-human outcome is mirrored to the linked tracker issue after the
@@ -760,12 +835,41 @@ def run_watchdog_scan(
             verdict = latest_substantive_verdict(reviews, config.bots.reviewer_login)
             signature = _stuck_signature(verdict, labels, head_sha, config, w4_installed=True)
             issue_events: list[dict[str, Any]] | None = None
+            check_runs: list[dict[str, Any]] | None = None
+
+            # Bound to this iteration and called before the next one starts.
+            def load_issue_events(number: int = pr_number) -> list[dict[str, Any]]:
+                nonlocal issue_events
+                if issue_events is None:
+                    issue_events = client.list_issue_events(repo, number, per_page=50)
+                return issue_events
+
+            def load_check_runs(sha: str = head_sha) -> list[dict[str, Any]]:
+                nonlocal check_runs
+                if check_runs is None:
+                    check_runs = client.list_check_runs(repo, sha)
+                return check_runs
+
             w3_installed = not _may_rest_without_w3(
                 signature, labels, reviews, config
             ) or is_installed(W3_WORKFLOW_FILE)
-            if not w3_installed:
-                issue_events = client.list_issue_events(repo, pr_number, per_page=50)
-            if issue_events is not None and _rests_after_review(reviews, issue_events, config):
+            waiting = ""
+            if not w3_installed and _rests_after_review(reviews, load_issue_events(), config):
+                waiting = "waiting_without_w3"
+            elif _waits_for_author(
+                pr_data=pr_data,
+                signature=signature,
+                verdict=verdict,
+                reviews=reviews,
+                labels=labels,
+                head_sha=head_sha,
+                config=config,
+                repo=repo,
+                get_issue_events=load_issue_events,
+                get_check_runs=load_check_runs,
+            ):
+                waiting = "waiting_for_author"
+            if waiting:
                 inspected -= 1
                 candidates.append(
                     WatchdogCandidateEvaluation(
@@ -775,7 +879,7 @@ def run_watchdog_scan(
                         should_ensure_label=False,
                         should_notify=False,
                         reflag=False,
-                        reason="waiting_without_w3",
+                        reason=waiting,
                         head_sha=head_sha,
                         labels=labels,
                     )
@@ -808,9 +912,6 @@ def run_watchdog_scan(
             if not workflow_runs and branch:
                 workflow_runs = client.list_workflow_runs(repo, branch=branch, per_page=30)
 
-            check_runs = client.list_check_runs(repo, head_sha)
-            if issue_events is None:
-                issue_events = client.list_issue_events(repo, pr_number, per_page=50)
             comments = client.list_issue_comments(repo, pr_number)
 
             evaluation = evaluate_watchdog_candidate(
@@ -820,8 +921,8 @@ def run_watchdog_scan(
                 pr_data=pr_data,
                 reviews=reviews,
                 workflow_runs=workflow_runs,
-                check_runs=check_runs,
-                issue_events=issue_events,
+                check_runs=load_check_runs(),
+                issue_events=load_issue_events(),
                 comments=comments,
                 config=config,
                 w4_installed=w4_installed,
