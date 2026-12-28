@@ -1865,6 +1865,7 @@ def test_watchdog_without_w3_a_finished_review_waits_for_its_author(
     fake_client.prs = {n: _open_pr(n, *PENDING) for n in (1, 2, 3)}
     fake_client.prs[4] = _open_pr(4, *PENDING, "ai-review-requested")
     fake_client.reviews = {n: [_review(state, f"sha-{n}")] for n in (1, 2, 4)}
+    fake_client.issue_events[4] = [REVIEW_STARTED]
     report = run_watchdog_scan(fake_client, "org/repo", _capped(sample_config, 2), now=NOW)
     assert [c.reason for c in report.candidates[:2]] == ["waiting_without_w3"] * 2
     # A review that never finished, or a new one that never started, is still stuck.
@@ -2314,3 +2315,49 @@ def test_watchdog_authors_mode_expects_fixes_for_allowed_authors(
     config = _capped(sample_config, 5, mode="authors", allowed_authors=("claude[bot]",))
     report = run_watchdog_scan(fake_client, "org/repo", config, now=NOW)
     assert report.flagged_prs == (1,)
+
+
+@pytest.mark.parametrize("workflows", [{}, {"address-feedback.yml": "disabled_manually"}])
+@pytest.mark.parametrize("mode", ["label", "authors"])
+@pytest.mark.parametrize(
+    ("reviews", "checks", "conflict", "waits"),
+    [
+        pytest.param([], RED, False, True, id="ci-red"),
+        pytest.param(CR_OLD, RED, False, True, id="fix-pushed-ci-red"),
+        pytest.param(APPROVED_OLD, RED, False, True, id="outdated-approval-ci-red"),
+        pytest.param([], [], True, True, id="conflict-blocks-ci"),
+        pytest.param(CR_HEAD, GREEN, False, True, id="changes-requested"),
+        # The author is done, but nobody requested a review.
+        pytest.param(CR_OLD, GREEN, False, False, id="fix-pushed-ci-green"),
+        pytest.param([], GREEN, False, False, id="ci-green"),
+    ],
+)
+def test_watchdog_without_w3_and_w5_every_pr_may_wait_for_its_author(
+    fake_client: FakeGitHubClient,
+    sample_config: Config,
+    workflows: dict[str, str],
+    mode: str,
+    reviews: list[dict[str, object]],
+    checks: list[dict[str, object]],
+    conflict: bool,
+    waits: bool,
+) -> None:
+    """REC-110: `needs-human` would block the review of the author's next push."""
+    authors = {"allowed_authors": ("claude[bot]",)} if mode == "authors" else {}
+    config = _capped(sample_config, 5, mode=mode, **authors)
+    label = () if mode == "authors" else ("ai-pr",)
+    fake_client.prs[1] = {**_open_pr(1, *label, author="claude[bot]"), "mergeable": not conflict}
+    fake_client.reviews[1] = reviews
+    fake_client.check_runs["sha-1"] = checks
+
+    def flagged(installed: dict[str, str]) -> bool:
+        fake_client.workflows = {"pr-approved.yml": "active", **installed}
+        fake_client.workflow_lookups.clear()
+        (cand,) = run_watchdog_scan(fake_client, "org/repo", config, now=NOW).candidates
+        assert cand.stuck or cand.reason == "waiting_for_author"
+        return cand.stuck
+
+    assert flagged(workflows) is not waits
+    assert flagged({"address-feedback.yml": "active"})
+    # W5 alone still pushes CI fixes.
+    assert flagged({"ci-review-gate.yml": "active"})

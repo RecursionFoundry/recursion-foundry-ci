@@ -52,6 +52,8 @@ W4_WORKFLOW_FILE = "pr-approved.yml"
 # Likewise for W3: under another name, a PR with requested changes and a leftover
 # `ai-review-pending` counts as waiting for its author.
 W3_WORKFLOW_FILE = "address-feedback.yml"
+# Without W3 and W5 nothing pushes fixes, so every PR waits for its author.
+W5_WORKFLOW_FILE = "ci-review-gate.yml"
 
 # Starts the line that only approval-problem flag comments contain.
 PROBLEM_LINE_PREFIX = "- Problem: "
@@ -432,14 +434,31 @@ def _waits_for_author(
     repo: str,
     get_issue_events: Callable[[], Sequence[dict[str, Any]]],
     get_check_runs: Callable[[], Sequence[dict[str, Any]]],
+    fixers_installed: Callable[[], bool],
 ) -> bool:
-    """True when W3 and W5 may not push to this PR and its author has work to do.
+    """True when W3 and W5 do not push to this PR and its author has work to do.
 
     That is after the bot requested changes on the current head, or while CI fails or
     cannot run because of a merge conflict. The getters are only called when needed.
     """
-    if is_pr_admitted(pr_data, config, repo).fixes_allowed or config.labels.approved in labels:
-        return False
+    return (
+        config.labels.approved not in labels
+        and _author_has_work(
+            pr_data, signature, reviews, head_sha, config, get_issue_events, get_check_runs
+        )
+        and not (is_pr_admitted(pr_data, config, repo).fixes_allowed and fixers_installed())
+    )
+
+
+def _author_has_work(
+    pr_data: dict[str, Any],
+    signature: str,
+    reviews: Sequence[dict[str, Any]],
+    head_sha: str,
+    config: Config,
+    get_issue_events: Callable[[], Sequence[dict[str, Any]]],
+    get_check_runs: Callable[[], Sequence[dict[str, Any]]],
+) -> bool:
     if awaits_fix_for_head(reviews, head_sha, config, get_issue_events):
         return True
     if signature not in (STUCK_NO_VERDICT, STUCK_CHANGES_REQUESTED, STUCK_OUTDATED_APPROVAL):
@@ -479,6 +498,7 @@ def evaluate_watchdog_candidate(
     config: Config,
     w4_installed: bool = True,
     w3_installed: bool = True,
+    fixers_installed: bool = True,
     now: datetime | None = None,
 ) -> WatchdogCandidateEvaluation:
     """Pure W6 evaluation for a single candidate PR."""
@@ -575,6 +595,7 @@ def evaluate_watchdog_candidate(
         repo=repo,
         get_issue_events=lambda: issue_events,
         get_check_runs=lambda: check_runs,
+        fixers_installed=lambda: fixers_installed,
     ):
         return WatchdogCandidateEvaluation(
             pr_number=pr_number,
@@ -879,6 +900,9 @@ def run_watchdog_scan(
                 repo=repo,
                 get_issue_events=load_issue_events,
                 get_check_runs=load_check_runs,
+                fixers_installed=lambda: (
+                    is_installed(W3_WORKFLOW_FILE) or is_installed(W5_WORKFLOW_FILE)
+                ),
             ):
                 waiting = "waiting_for_author"
             if waiting:

@@ -410,6 +410,11 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Set if an app installation token is available to re-add the trigger label.",
     )
+    p_nv.add_argument(
+        "--no-worker-app",
+        action="store_true",
+        help="Set in a review-only install: escalate instead of re-triggering the review.",
+    )
 
     # 9. decide-noop-round
     p_noop = sub.add_parser(
@@ -1143,6 +1148,7 @@ def run_cli(
             decision = decide_no_verdict_recovery(
                 blocked_by=blocked_by,
                 head_moved=head_moved,
+                has_worker_app=not args.no_worker_app,
                 has_verdict=verdict_present,
                 primary_exit_code=args.primary_exit_code,
                 in_job_retry_attempted=args.in_job_retry_attempted,

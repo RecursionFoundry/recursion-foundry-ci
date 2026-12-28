@@ -3055,6 +3055,13 @@ def test_push_during_review_is_not_a_dead_review() -> None:
         assert decide(*final, "--primary-exit-code", "1") == decision
         assert decide("--in-job-retry-attempted")["action"] == "fail_no_token"
 
+    # REC-110: a review-only install cannot re-trigger W2, and must not escalate a push.
+    decision = decide("--in-job-retry-attempted", "--no-worker-app")
+    assert (decision["action"], decision["reason"]) == ("none", "head_moved")
+    gh.prs[7] = {**pr, "head": {"sha": "sha-old", **repo_ref}}
+    decision = decide("--in-job-retry-attempted", "--no-worker-app")
+    assert (decision["action"], decision["reason"]) == ("escalate", "no_worker_app")
+
     # An unreadable head must not look like a push, which would never escalate.
     gh.prs[7] = {**pr, "head": repo_ref}
     assert decide(*final)["action"] == "escalate"

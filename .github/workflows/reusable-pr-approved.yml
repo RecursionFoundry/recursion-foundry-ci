@@ -2,7 +2,8 @@ name: PR Approved (W4, reusable)
 
 # Reusable form of PR Approved (W4): verifies bot approval freshness and live
 # required CI checks, stamps `ai-approved` with a Worker App token (REC-87) so
-# downstream merge policies fire, dismisses stale/red-CI approvals, and mirrors
+# downstream merge policies fire (with `GITHUB_TOKEN` if there is no Worker App,
+# which starts no other workflow), dismisses stale/red-CI approvals, and mirrors
 # approved outcomes to the configured tracker. No `run-agent` and no
 # `_pr_worktree`. Called by the thin dogfood caller `pr-approved.yml`; any
 # repository may call it directly for standalone verification (REC-80).
@@ -46,11 +47,12 @@ on:
       # dismissal.
       REVIEWER_APP_PRIVATE_KEY:
         required: true
-      # Required (REC-87): Worker GitHub App key for `label-token` so the
-      # `ai-approved` and stale-approval `ai-review-requested` POSTs emit
-      # triggering `pull_request: [labeled]` events.
+      # Optional: Worker GitHub App key for `label-token` so the `ai-approved` and
+      # stale-approval `ai-review-requested` POSTs emit triggering
+      # `pull_request: [labeled]` events (REC-87). Leave it out only in a
+      # review-only install (REC-110).
       WORKER_APP_PRIVATE_KEY:
-        required: true
+        required: false
       # Tracker credentials for trusted rf-ci steps only. Optional: the github
       # backend no-ops without them.
       LINEAR_API_KEY:
@@ -80,6 +82,8 @@ jobs:
       # shipped default. Consumed via `--config "$RF_CI_CONFIG"` (rf-ci also
       # honors $RF_CI_CONFIG natively when --config is omitted).
       RF_CI_CONFIG: ${{ format('_control_plane/{0}', vars.RF_CI_CONFIG_PATH || '.agentic-ci.toml') }}
+      # Step `if:` conditions cannot read `secrets`.
+      HAS_WORKER_APP: ${{ secrets.WORKER_APP_PRIVATE_KEY != '' }}
     timeout-minutes: 15
     # Defense-in-depth same-repo fork-PR gate (mirrors the caller gate so
     # external consumers that omit the caller `if:` still fail closed).
@@ -238,6 +242,7 @@ jobs:
       - name: Mint scoped label token for triggering label writes
         id: label-token
         if: >-
+          env.HAS_WORKER_APP == 'true' &&
           steps.cfg.outputs.is_bot_reviewer == 'true' &&
           steps.preflight.outputs.proceed == 'true' &&
           (steps.review-state.outputs.approval_fresh != 'true' || steps.ci.outputs.all_green == 'true')
@@ -273,13 +278,22 @@ jobs:
             echo "::warning::Failed to dismiss stale approval review #${REVIEW_ID}; continuing with label cleanup." >&2
           fi
 
-          gh pr comment "$PR_NUMBER" \
-            --body "Automated reviewer approved an older commit. Dismissing stale approval, clearing stale review labels, and checking the latest head."
+          NOTE="Automated reviewer approved an older commit. Dismissing stale approval, clearing stale review labels, and checking the latest head."
+          if [ "$HAS_WORKER_APP" != "true" ]; then
+            NOTE="The automated approval is for an older commit, so it does not count. If no review of the latest commit starts by itself, add \`${{ steps.cfg.outputs.label_review_requested }}\`."
+          fi
+          gh pr comment "$PR_NUMBER" --body "$NOTE"
           # Label removals stay on GITHUB_TOKEN (non-triggering by design); only
           # the re-triggering POST of label_review_requested below uses LABEL_TOKEN.
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_pending }}" --method DELETE 2>/dev/null || true
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_requested }}" --method DELETE 2>/dev/null || true
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_approved }}" --method DELETE 2>/dev/null || true
+
+          # A label added with GITHUB_TOKEN starts no review, and would block a
+          # person's request: re-adding a present label fires no event.
+          if [ "$HAS_WORKER_APP" != "true" ]; then
+            exit 0
+          fi
 
           if [ "$ALL_GREEN" = "true" ]; then
             GH_TOKEN="$LABEL_TOKEN" gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" \
@@ -297,7 +311,8 @@ jobs:
           steps.ci.outputs.all_green == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          LABEL_TOKEN: ${{ steps.label-token.outputs.token }}
+          # The mint step is only skipped without a Worker App; if it fails, so does the job.
+          LABEL_TOKEN: ${{ steps.label-token.outputs.token || secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           REVIEW_COMMIT_ID: ${{ github.event.review.commit_id }}
           # REC-41 outcome mirroring: the ai-approved success path mirrors to
@@ -370,10 +385,14 @@ jobs:
           else
             echo "::warning::Failed to dismiss review #${REVIEW_ID}; W5 staleness checks remain the backstop." >&2
           fi
+          NEXT=""
+          if [ "$HAS_WORKER_APP" != "true" ]; then
+            NEXT=$'\n\n'"Once they pass, add \`${{ steps.cfg.outputs.label_review_requested }}\` to request a new review."
+          fi
           gh pr comment "$PR_NUMBER" --body "Automated reviewer approved this revision, but required CI checks are not green on the current head. \`ai-approved\` was not applied and the approval was dismissed.
 
           Current check state:
-          ${CI_DETAILS}"
+          ${CI_DETAILS}${NEXT}"
 
       - name: Auto-dismiss bot approval on job failure
         if: failure() && steps.cfg.outputs.is_bot_reviewer == 'true'
@@ -391,8 +410,12 @@ jobs:
             "repos/${GH_REPO}/pulls/${PR_NUMBER}/reviews/${REVIEW_ID}/dismissals" \
             -f message="Bot approval auto-dismissed: post-approval verification (W4) failed before checks could be confirmed." \
             --silent; then
+            NEXT="W5 will re-request review once required checks are green."
+            if [ "$HAS_WORKER_APP" != "true" ]; then
+              NEXT="add \`${{ steps.cfg.outputs.label_review_requested }}\` to request a new review."
+            fi
             gh pr comment "$PR_NUMBER" \
-              --body "W4 post-approval verification failed. The bot APPROVED review was auto-dismissed to preserve state consistency; W5 will re-request review once required checks are green." \
+              --body "W4 post-approval verification failed. The bot APPROVED review was auto-dismissed to preserve state consistency; ${NEXT}" \
               || true
           else
             gh pr comment "$PR_NUMBER" \
