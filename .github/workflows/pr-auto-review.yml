@@ -47,6 +47,7 @@ jobs:
       contents: read
       pull-requests: write
       issues: write
+      actions: read
       checks: read
       statuses: read
     concurrency:

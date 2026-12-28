@@ -111,6 +111,8 @@ jobs:
       contents: read
       pull-requests: write
       issues: write
+      # rf-ci asks which workflow a check belongs to. Private repositories need this.
+      actions: read
       checks: read
       statuses: read
     steps:

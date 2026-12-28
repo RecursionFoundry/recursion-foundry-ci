@@ -573,6 +573,13 @@ reusable workflow** form: every workflow now also ships as a
   automatically but does **not** update `with: control-plane-ref:` — sync the
   two in the Dependabot PR (one line per workflow), or use a Renovate
   `customManagers` regex that manages the pair together.
+- **Upgrading to v0.3.0:** first add `actions: read` to the job `permissions:` of
+  your W2–W5 callers (`pr-auto-review.yml`, `address-feedback.yml`,
+  `pr-approved.yml` and `ci-review-gate.yml`). From v0.3.0 the reusable workflows
+  request it. GitHub does not start a run whose caller grants less than that: the
+  run ends as `startup_failure`, without any job. Dependabot does not add the
+  line. It is safe to add while you still pin an older version. See
+  [what it exposes](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/docs/threat-model.md#what-actions-read-exposes).
 - Pin **release SHAs** (tagged `vX.Y.Z`), never branches — refs must be
   immutable and auditable. Release wheels + SHA-256 checksums are published on
   the [GitHub Releases](https://github.com/RecursionFoundry/recursion-foundry-ci/releases)
