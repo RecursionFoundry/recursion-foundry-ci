@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from recursion_foundry_ci.cli import run_cli, write_github_outputs
+from recursion_foundry_ci.config import load_config
 from recursion_foundry_ci.jira import JiraAPIError, JiraAuthError, JiraNotFoundError
 from recursion_foundry_ci.linear import LinearAPIError, LinearNotFoundError
 from recursion_foundry_ci.markers import MARKER_DEFERRED_WORKFLOWS
@@ -295,7 +296,8 @@ def test_cli_preflight_scan_checks_reviews_recovery_watchdog_prompt_and_hitl(
     assert code == 0, err
     assert json.loads(out)["action"] == "reclaim"
 
-    # watchdog-scan (dry-run)
+    # watchdog-scan (dry-run): W4 has labelled the current-head approval, so it is healthy
+    fake_client.prs[7]["labels"].append({"name": "ai-approved"})
     code, out, err = _invoke(
         ["--config", github_cfg, "watchdog-scan", "--repo", "org/repo", "--dry-run"],
         client=fake_client,
@@ -2741,7 +2743,7 @@ def test_cli_jira_watchdog_scan_orphan_sweep_and_failures(
     fake_client.prs[88] = {
         "number": 88,
         "state": "OPEN",
-        "head": {"ref": "agent/PROJ-42", "sha": "sha-88"},
+        "head": {"ref": "agent/PROJ-42", "sha": "sha-88", "repo": {"full_name": "org/repo"}},
         "labels": [{"name": "ai-pr"}],
     }
     fake_client.reviews[88] = _cr_reviews("2026-10-10T06:00:00Z")
@@ -2831,3 +2833,190 @@ def test_cli_jira_tracker_api_errors_fail_closed_exit_1(
         assert code == 1, (argv, err)
         assert "ERROR:" in err, argv
         assert "Traceback" not in err, argv
+
+
+def test_cli_validate_config_emits_pr_admission(tmp_path: Path) -> None:
+    cfg = tmp_path / "admission.toml"
+    cfg.write_text(
+        '[checks]\nrequired = ["Guardrails"]\n'
+        '[pr_admission]\nmode = "authors"\nallowed_authors = ["Copilot"]\n',
+        encoding="utf-8",
+    )
+    gh_out = tmp_path / "out.txt"
+    code, stdout, stderr = _invoke(
+        ["--config", str(cfg), "--github-output", str(gh_out), "validate-config"]
+    )
+    assert code == 0, stderr
+    assert json.loads(stdout)["config"]["pr_admission"]["allowed_authors"] == ["Copilot"]
+    assert "pr_admission_mode=authors\n" in gh_out.read_text(encoding="utf-8")
+
+
+def test_cli_pr_commands_need_no_tracker_section_or_credentials(
+    fake_client: FakeGitHubClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """REC-99: without `[tracker]`, PR workflows run with no tracker at all."""
+    import recursion_foundry_ci.cli as cli_mod
+
+    for name in ("LINEAR_API_KEY", "JIRA_EMAIL", "JIRA_API_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+
+    calls: list[str] = []
+    monkeypatch.setattr(cli_mod, "run_orphan_sweep", lambda *_a, **_k: calls.append("sweep"))
+    monkeypatch.setattr(cli_mod, "create_issue_tracker", lambda *_a, **_k: calls.append("tracker"))
+
+    cfg = tmp_path / "no-tracker.toml"
+    cfg.write_text('[checks]\nrequired = ["Guardrails"]\n', encoding="utf-8")
+    fake_client.prs[5] = {
+        "number": 5,
+        "state": "open",
+        "labels": [{"name": "ai-pr"}],
+        # Looks like a Linear/Jira branch, but no tracker is configured.
+        "head": {"ref": "agent/issue-REC-42", "sha": "sha-5", "repo": {"full_name": "org/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+    }
+
+    code, out, err = _invoke(
+        ["--config", str(cfg), "preflight-pr", "--repo", "org/repo", "--pr", "5"],
+        client=fake_client,
+    )
+    assert code == 0, err
+    assert json.loads(out)["proceed"] is True
+
+    code, out, err = _invoke(
+        ["--config", str(cfg), "watchdog-scan", "--repo", "org/repo"], client=fake_client
+    )
+    assert code == 0, err
+    report = json.loads(out)
+    assert report["flagged_prs"] == [5]
+    assert report["orphan_sweep"] is None
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"draft": True},
+        {"labels": [{"name": "ai-approved"}]},
+        {"labels": [{"name": "ai-pr"}, {"name": "ai-approved"}, {"name": "wip"}]},
+    ],
+)
+def test_cli_ci_gate_never_processes_non_admitted_pr(
+    fake_client: FakeGitHubClient, tmp_path: Path, overrides: dict[str, object]
+) -> None:
+    """The stale-`ai-approved` override must not rescue a PR rejected by admission."""
+    cfg = tmp_path / "gate.toml"
+    cfg.write_text(
+        '[checks]\nrequired = ["Guardrails"]\n[pr_admission]\nexclude_labels = ["wip"]\n',
+        encoding="utf-8",
+    )
+    fake_client.prs[5] = {
+        "number": 5,
+        "state": "open",
+        "labels": [{"name": "ai-pr"}, {"name": "ai-approved"}],
+        "head": {"ref": "feature/x", "sha": "sha-new", "repo": {"full_name": "org/repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+        **overrides,
+    }
+    fake_client.commits["sha-new"] = {"commit": {"committer": {"date": "2026-10-01T02:00:00Z"}}}
+
+    code, out, err = _invoke(
+        ["--config", str(cfg), "preflight-pr", "--repo", "org/repo", "--pr", "5"],
+        client=fake_client,
+    )
+    assert code == 0, err
+    preflight = json.loads(out)
+    args = ["--config", str(cfg), "decide-ci-gate", "--repo", "org/repo", "--pr", "5"]
+    args += ["--run-sha", "sha-new", "--preflight-proceed", str(preflight["proceed"]).lower()]
+    args += ["--preflight-reason", preflight["reason"]]
+    args += ["--preflight-head-sha", preflight["head_sha"]]
+    args += ["--preflight-labels", json.dumps(preflight["labels"])]
+    code, out, err = _invoke(args, client=fake_client)
+    assert code == 0, err
+    gate = json.loads(out)
+    assert gate["stale_run"] is False
+    assert gate["approved_stale"] is True
+    assert gate["process_ci"] is False
+
+
+@pytest.mark.parametrize("old_state", ["CHANGES_REQUESTED", "APPROVED"])
+def test_re_review_of_same_commit_needs_a_new_verdict(tmp_path: Path, old_state: str) -> None:
+    """REC-111: a re-review that dies is retried and escalated like a first review."""
+    cfg = Path(__file__).parent.parent / ".agentic-ci.toml"
+    reviewer = load_config(cfg).bots.reviewer_login
+
+    def review(review_id: int, state: str) -> dict[str, object]:
+        return {
+            "id": review_id,
+            "user": {"login": reviewer},
+            "state": state,
+            "commit_id": "sha-7",
+            "submitted_at": f"2026-10-01T10:00:{review_id % 60:02d}Z",
+        }
+
+    gh = FakeGitHubClient()
+    repo_ref = {"repo": {"full_name": "org/repo"}}
+    gh.prs[7] = pr = {
+        "number": 7,
+        "state": "open",
+        "head": {"sha": "sha-7", **repo_ref},
+        "base": repo_ref,
+        "labels": [{"name": "ai-pr"}],
+    }
+
+    def run(command: str, *args: str) -> dict[str, object]:
+        argv = ["--config", str(cfg), command, "--repo", "org/repo", "--pr", "7", *args]
+        code, out, err = _invoke(argv, client=gh)
+        assert code == 0, err
+        return json.loads(out)
+
+    def decide(baseline: object, *args: str) -> object:
+        extra = ("--head-sha", "sha-7", "--after-review-id", str(baseline), *args)
+        return run("decide-no-verdict", *extra)["action"]
+
+    assert run("review-state", "--head-sha", "sha-7")["latest_verdict_id"] == 0
+    gh.reviews[7] = [review(10, old_state)]
+    baseline = run("review-state", "--head-sha", "sha-7")["latest_verdict_id"]
+    assert baseline == 10
+
+    retried = ("--primary-exit-code", "1", "--in-job-retry-attempted", "--retry-token-available")
+    assert decide(baseline) == "in_job_retry"
+    assert decide(baseline, *retried) == "retrigger"
+    gh.comments[7] = [
+        {"body": "<!-- ai-review-attempt -->", "user": {"login": "github-actions[bot]"}}
+    ] * 2
+    assert decide(baseline, *retried) == "escalate"
+
+    # W2 reads the baseline from the step output, where "0" and "" differ.
+    output = tmp_path / "out"
+    gh.reviews[7] = []
+    argv = ["--config", str(cfg), "--github-output", str(output), "review-state"]
+    assert _invoke([*argv, "--repo", "org/repo", "--pr", "7"], client=gh)[0] == 0
+    assert "latest_verdict_id=0" in output.read_text(encoding="utf-8").splitlines()
+    gh.reviews[7] = [review(10, old_state)]
+
+    # The baseline step failed, so the reviewer never ran.
+    assert decide("", *retried) == "escalate"
+
+    for new_state in ("CHANGES_REQUESTED", "APPROVED"):
+        gh.reviews[7] = [review(10, old_state), review(11, new_state)]
+        assert decide(baseline) == "none"
+
+    # W4 dismissed the new approval because someone parked or approved the PR meanwhile.
+    gh.reviews[7] = [review(10, old_state), review(11, "DISMISSED")]
+    assert decide(baseline) == "in_job_retry"
+    for change, reason in (
+        ({"labels": [{"name": "ai-pr"}, {"name": "needs-human"}]}, "labeled:needs-human"),
+        ({"labels": [{"name": "ai-pr"}, {"name": "ai-approved"}]}, "labeled:ai-approved"),
+        ({"labels": []}, "not_admitted:"),
+        ({"draft": True}, "not_admitted:pr_is_draft"),
+        ({"state": "closed"}, "not_open"),
+    ):
+        gh.prs[7] = {**pr, **change}
+        args = ("--head-sha", "sha-7", "--after-review-id", str(baseline), *retried)
+        decision = run("decide-no-verdict", *args)
+        assert decision["action"] == "none"
+        assert str(decision["reason"]).startswith(reason)
+
+    argv = ["--config", str(cfg), "decide-no-verdict", "--repo", "org/repo", "--pr", "7"]
+    argv += ["--head-sha", "sha-7", "--after-review-id", "x"]
+    assert _invoke(argv, client=gh)[0] == 1

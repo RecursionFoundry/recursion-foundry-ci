@@ -22,6 +22,22 @@ needs_human = "needs-human"
 workflow_changes = "workflow-changes"
 container_labels = ["epic", "initiative"]
 
+# Which open PRs enter the W2-W6 loop. Keep mode = "label" for now: the workflow
+# gates still require the ai_pr label until REC-102 opens them.
+[pr_admission]
+# label:     PR has [labels].ai_pr
+# authors:   PR has that label, or its author is in allowed_authors
+# same_repo: every PR that passes the other checks, including human and Dependabot PRs
+mode = "label"
+# Exact REST logins (case-insensitive); only valid, and required, in "authors" mode.
+# The Copilot coding agent is "Copilot", not "copilot-swe-agent[bot]". Others:
+# "claude[bot]", "devin-ai-integration[bot]", "chatgpt-codex-connector[bot]", "cursor[bot]".
+allowed_authors = []
+include_drafts = false
+# A PR with any of these labels (case-insensitive) is rejected in every mode, even
+# if it has ai_pr. The loop's own labels and workflow_changes are not allowed here.
+exclude_labels = []
+
 [checks]
 required = ["Tests", "Lint"]
 green_conclusions = ["success", "neutral", "skipped"]

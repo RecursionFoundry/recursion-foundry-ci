@@ -752,3 +752,70 @@ def test_example_jira_block_uncommented_parses_against_schema() -> None:
     example = load_config(Path(__file__).resolve().parent.parent / ".agentic-ci.example.toml")
     assert example.tracker.backend == "github"
     assert example.jira.base_url == ""
+
+
+def _admission(**section: object) -> dict[str, object]:
+    return {"checks": {"required": ["Guardrails"]}, "pr_admission": section}
+
+
+def test_pr_admission_defaults_and_round_trip() -> None:
+    default = parse_config({"checks": {"required": ["Guardrails"]}})
+    assert default.to_dict()["pr_admission"] == {
+        "mode": "label",
+        "allowed_authors": [],
+        "include_drafts": False,
+        "exclude_labels": [],
+    }
+    # An explicitly empty allowlist is the documented default, not a conflict.
+    assert parse_config(_admission(allowed_authors=[])).pr_admission == default.pr_admission
+
+    raw = {
+        "mode": "authors",
+        "allowed_authors": ["Copilot", "claude[bot]"],
+        "include_drafts": True,
+        "exclude_labels": ["do-not-review"],
+    }
+    assert parse_config(_admission(**raw)).to_dict()["pr_admission"] == raw
+
+
+@pytest.mark.parametrize(
+    ("section", "message"),
+    [
+        ({"mode": "everyone"}, r"\[pr_admission\]\.mode must be one of"),
+        ({"mode": "authors"}, "must list at least one login"),
+        ({"mode": "authors", "allowed_authors": []}, "must list at least one login"),
+        ({"allowed_authors": ["Copilot"]}, 'only valid when mode = "authors"'),
+        (
+            {"mode": "same_repo", "allowed_authors": ["Copilot"]},
+            'only valid when mode = "authors"',
+        ),
+        ({"mode": "authors", "allowed_authors": [" "]}, "must be a non-empty string"),
+        (
+            {"mode": "authors", "allowed_authors": ["Copilot", "CI-Reviewer[bot]"]},
+            r"must not contain \[bots\]\.reviewer_login",
+        ),
+        ({"include_drafts": "yes"}, "must be a boolean"),
+        ({"exclude_labels": "wip"}, "must be a list of strings"),
+        ({"exclude_labels": ["wip", "ai-pr"]}, "loop-state labels.*: ai-pr"),
+        ({"exclude_labels": ["Needs-Human"]}, "loop-state labels.*: Needs-Human"),
+        ({"exclude_labels": ["workflow-changes"]}, "would disable the needs-human escalation"),
+        ({"exclude_labels": ["Workflow-Changes"]}, "would disable the needs-human escalation"),
+        ({"authors": ["Copilot"]}, r"Unknown key\(s\) in \[pr_admission\]: authors"),
+    ],
+)
+def test_pr_admission_invalid_values_rejected(section: dict[str, object], message: str) -> None:
+    with pytest.raises(ConfigError, match=message):
+        parse_config(_admission(**section))
+
+
+@pytest.mark.parametrize(
+    "bots",
+    [
+        {"worker_login": "one-bot[bot]", "reviewer_login": "One-Bot[bot]"},
+        # Collides with the default reviewer login.
+        {"worker_login": "ci-reviewer[bot]"},
+    ],
+)
+def test_identical_worker_and_reviewer_logins_rejected(bots: dict[str, str]) -> None:
+    with pytest.raises(ConfigError, match="must differ.*separate GitHub App for the reviewer"):
+        parse_config({"checks": {"required": ["Guardrails"]}, "bots": bots})

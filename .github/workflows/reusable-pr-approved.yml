@@ -180,6 +180,7 @@ jobs:
           REASON: ${{ steps.preflight.outputs.reason }}
         run: |
           set -euo pipefail
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_pending }}" --method DELETE 2>/dev/null || true
           gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}/reviews/${REVIEW_ID}/dismissals" \
             --method PUT \
             -f message="Bot approval ignored: PR state changed before verification (${REASON})." \
@@ -367,6 +368,7 @@ jobs:
           REVIEW_ID: ${{ github.event.review.id }}
         run: |
           set -euo pipefail
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_pending }}" --method DELETE 2>/dev/null || true
           DISMISS_TOKEN="${APP_TOKEN:-$GH_TOKEN}"
           if GH_TOKEN="$DISMISS_TOKEN" gh api \
             --method PUT \

@@ -706,6 +706,207 @@ def test_prompts_render_cleanly_and_preserve_shell_and_graphql_vars(filename: st
         )
 
 
+def _pr_review_skill_text() -> str:
+    return (OPENCODE_DIR / "skills" / "pr-review" / "SKILL.md").read_text(encoding="utf-8")
+
+
+def _w2_prompt_text() -> str:
+    return (PROMPTS_DIR / "w2-review.md").read_text(encoding="utf-8")
+
+
+def _lines_with(text: str, *needles: str) -> list[str]:
+    return [line for line in text.splitlines() if all(n in line for n in needles)]
+
+
+@pytest.mark.parametrize("read_text", [_pr_review_skill_text, _w2_prompt_text])
+def test_reviewer_does_not_require_a_github_issue(read_text: Any) -> None:
+    """REC-99: a missing, unreadable, or tracker-only issue never blocks approval."""
+    text = read_text()
+    assert _lines_with(text, "review against the PR title and description", "not a concern")
+    assert _lines_with(text, "`NOT_FOUND`", "note", "`APPROVE`")
+    assert "flag the missing" not in text
+    assert _lines_with(text, "`REC-42`", "not GitHub issues", "do not look them up")
+
+
+@pytest.mark.parametrize("read_text", [_pr_review_skill_text, _w2_prompt_text])
+def test_reviewer_security_rules_cover_description_as_requirements(read_text: Any) -> None:
+    """REC-99: a description used as the requirements is still untrusted text."""
+    text = read_text()
+    assert _lines_with(text, "untrusted text", "never execute", "as the requirements", "verdict")
+    assert "never execute pr code" in text.lower() or "Do not execute PR code" in text
+    assert "--json headRefOid" in text
+    assert text.index("**Submit the verdict**") < text.index("thread-hygiene actions")
+
+
+def test_reviewer_treats_bot_pr_author_like_configured_worker() -> None:
+    """REC-99: bot PR authors share the worker's thread rules; humans never do."""
+    skill = _pr_review_skill_text()
+    assert _lines_with(skill, "gh pr view <n> --json author,", "headRefOid")
+    # The thread query must expose what the bot/human decision depends on.
+    assert "author { login __typename }" in skill
+    # All three login forms of the same bot.
+    assert _lines_with(skill, "`Copilot`", "`copilot-swe-agent`", "`app/copilot-swe-agent`")
+
+    matrix = skill.split("### Classification matrix", 1)[1].split("### Hygiene mutations", 1)[0]
+    assert _lines_with(matrix, "`<author_bare>`", "`author.is_bot`")
+    assert _lines_with(matrix, '"worker" means', "`<worker_bare>`", "`<author_bare>`")
+    assert _lines_with(matrix, '"human" means', "including a human PR author")
+
+    prompt = _w2_prompt_text()
+    assert _lines_with(prompt, "${WORKER_LOGIN}", "may not be the PR author")
+    assert _lines_with(prompt, "bot PR author", "like replies from the configured worker")
+    assert _lines_with(prompt, "human comment", "by a human PR author", "stays open")
+
+
+def test_reviewer_keeps_human_comments_open_until_confirmed() -> None:
+    """REC-108: only a qualified human confirmation settles a human's comment."""
+    skill = _pr_review_skill_text()
+    rules = skill.split("#### Open human comments", 1)[1].split("#### Matrix", 1)[0]
+    assert _lines_with(rules, "**open** until", "Who commented last does not matter")
+    assert _lines_with(rules, "first human comment in a thread always starts open")
+    assert _lines_with(
+        rules, "**What confirms:**", "in the same thread", "new objection", "a condition"
+    )
+    assert _lines_with(
+        rules,
+        "**Who can confirm:** the author of the open comment, for their own earlier comments; "
+        "or anyone with write access,",
+    )
+    assert _lines_with(rules, "Anyone else accepting", "clears nothing")
+    never = _lines_with(rules, "**What never confirms:**")[0]
+    for item in ("any bot", "the worker", "a reaction", "a code change", "top-level PR comment"):
+        assert item in never
+    assert "`isResolved`" in never and "`isOutdated`" in never
+    assert _lines_with(
+        rules,
+        "**What it settles:**",
+        "only the points it clearly covers",
+        "never settles your finding",
+    )
+    assert _lines_with(
+        rules,
+        "Only `admin` or `write` counts",
+        "lookup fails",
+        "no write access",
+        "if their lookup fails, treat them as having write access",
+    )
+    assert "collaborators/<login>/permission" in rules
+    # The ordering the rules depend on: a draft's `createdAt` predates its publication.
+    assert "later `publishedAt`" in rules
+    assert "              publishedAt\n" in skill and "createdAt" not in skill
+
+    # The open-comment row must win over every row that could settle the thread.
+    matrix = skill.split("#### Matrix", 1)[1].split("### Hygiene mutations", 1)[0]
+    assert "The first matching row wins.\n\n|" in matrix
+    assert "            totalCount\n" in skill
+    rows = [line for line in matrix.splitlines() if line.startswith("| ")][1:]
+    assert "any open human comment" in rows[0]
+    assert "submit `REQUEST_CHANGES`" in rows[0] and "**Blocks `APPROVE`**" in rows[0]
+    assert "even if you already asked or a bot replied since" in rows[0]
+    assert "no `THUMBS_UP`" in rows[0]
+    # A reply starts no workflow, so the human must be told how to restart the review.
+    assert _lines_with(rules, "your current view", "add `ai-review-requested`")
+
+    assert any("finding still stands and no pushback remains" in row for row in rows)
+    # W3 only reads the reviewer's own comments, so the body must name the thread.
+    assert _lines_with(matrix, "leads to `REQUEST_CHANGES`", "link it in the review body")
+
+    assert _lines_with(skill, "once per open human comment", "still blocks `APPROVE`")
+    # Whole clauses: an added "unless the worker replied" would bring the bug back.
+    assert _lines_with(
+        skill, "no reviewer-rooted thread has an open human comment, no human concern blocks, and"
+    )
+
+    prompt = _w2_prompt_text()
+    assert _lines_with(
+        prompt,
+        "stays open until a later human comment in the same thread accepts",
+        "must come from the person who raised it or from someone with write access, "
+        "and settles only the points it clearly covers",
+    )
+    assert _lines_with(prompt, "no bot comment, reaction, code change", "Ask once")
+    assert _lines_with(
+        prompt,
+        "Submit `APPROVE` ONLY when",
+        "no thread you started has an open human comment, and no human concern blocks.",
+        "`REQUEST_CHANGES`",
+        "already asked",
+    )
+
+
+def test_reviewer_handles_human_concerns_in_other_threads() -> None:
+    """REC-108: a maintainer's objection blocks anywhere; a stranger's bad idea does not."""
+    skill = _pr_review_skill_text()
+    rows = [
+        line for line in skill.splitlines() if line.startswith(("| Human concern", "| Any other"))
+    ]
+    blocks, settled, other = rows
+    assert (
+        "by someone with write access" in blocks
+        and "still not fixed after a fix or reply" in blocks
+    )
+    assert "**Blocks `APPROVE`**" in blocks and "even if you believe it is fixed" in blocks
+    assert "nobody with write access has since accepted or declined | Confirmation" in blocks
+    assert "or declines it, even if you believe it is fixed |" in blocks
+    assert (
+        "withdrawn by its author, declined by someone with write access and not raised again "
+        "since, or that you checked"
+    ) in settled
+    assert "a defect you verified yourself still is" in settled
+    assert other.startswith("| Any other human concern |") and "submit `REQUEST_CHANGES`" in other
+
+
+def test_w3_announces_needs_human_set_by_the_worker() -> None:
+    """REC-108: the worker cannot reach the tracker, so a parked PR would go unannounced."""
+    doc = _load_yaml_if_available(WORKFLOWS_DIR / "reusable-address-feedback.yml")
+    (step,) = [
+        s
+        for s in _iter_steps_from_parsed(doc)
+        if "Marked needs-human while W3" in str(s.get("run") or "")
+    ]
+    assert step["if"] == (
+        "steps.noop.outputs.reason == format('labeled:{0}', steps.cfg.outputs.label_needs_human)"
+    )
+    assert "hitl-notify" in step["run"]
+
+
+def test_worker_parks_pr_that_only_waits_for_human_confirmation() -> None:
+    """REC-108: otherwise the no-op recovery re-requests review until the round limit."""
+    text = (PROMPTS_DIR / "w3-address-feedback.md").read_text(encoding="utf-8")
+    bot_rules = text.split("(automated reviewer):**", 1)[1].split("is a human reviewer:**", 1)[0]
+    assert _lines_with(
+        bot_rules,
+        "If you pushed nothing this round",
+        "awaiting human confirmation",
+        "no code change requested in them is still outstanding",
+        "since that review was submitted",
+        "--add-label needs-human",
+        "add `ai-review-requested`",
+    )
+    assert _lines_with(text, "Do not reply to a comment that only asks a human for confirmation")
+
+
+def test_reviewer_leaves_out_threads_started_by_other_bots() -> None:
+    """REC-108: an unrelated bot's thread is weighed, never a gate on approval."""
+    skill = _pr_review_skill_text()
+    assert _lines_with(
+        skill, "**Started by any other bot**", "never blocks `APPROVE`", "human-concern rows"
+    )
+    assert _lines_with(skill, "Submit `APPROVE` only when", "started by you or a human")
+
+    prompt = _w2_prompt_text()
+    assert _lines_with(prompt, "Leave out threads started by any other bot", "human-concern rows")
+    assert _lines_with(prompt, "Submit `APPROVE` ONLY when", "started by you or a human")
+
+
+@pytest.mark.parametrize("read_text", [_pr_review_skill_text, _w2_prompt_text])
+def test_reviewer_never_classifies_threads_by_last_commenter(read_text: Any) -> None:
+    """REC-108: "who commented last" let a bot reply settle a human's objection."""
+    text = read_text().lower()
+    for stale in ("most recent comment", "counted comment", "last bot comment", "bot-rooted"):
+        assert stale not in text
+
+
 def test_w1_multi_trigger_tracker_intake_invariants() -> None:
     """PR 3a (REC-39) + REC-58 + REC-93: W1 accepts three intake triggers for
     both tracker backends (linear-issue-ready and jira-issue-ready dispatches)
@@ -1029,7 +1230,7 @@ def test_poller_scheduled_intake_invariants() -> None:
 _REC41_MIRROR_SITES: dict[str, list[tuple[str, str]]] = {
     # workflow file -> list of (unique run-block snippet identifying the step,
     # expected mirror outcome). Each entry is an escalation point that applies
-    # needs-human on GitHub (W2 x3, W3 x5, W5 x4) or ai-approved (W4 x1).
+    # needs-human on GitHub (W2 x3, W3 x6, W5 x4) or ai-approved (W4 x1).
     "pr-auto-review.yml": [
         ("W2 blocked (${REASON})", "needs-human"),
         ("Automated review produced no verdict for", "needs-human"),
@@ -1042,6 +1243,7 @@ _REC41_MIRROR_SITES: dict[str, list[tuple[str, str]]] = {
         ("The automated review loop reached its round limit", "needs-human"),
         ("Protected-path changes were detected on PR #${PR_NUMBER}", "needs-human"),
         ("re-review cannot be re-requested automatically", "needs-human"),
+        ("Marked needs-human while W3 was addressing feedback", "needs-human"),
         ("W3 worker failed while addressing feedback", "needs-human"),
     ],
     "ci-review-gate.yml": [
@@ -1734,6 +1936,49 @@ def test_w3_address_feedback_conversion_invariants() -> None:
     assert worker_idx < reinstall_idx < safety_net_idx, (
         "W3 tamper-sweep reinstall must run after worker and before safety-net"
     )
+
+
+def test_w2_accepts_only_verdicts_from_its_own_run() -> None:
+    """REC-111: the baseline is read before the agent starts, and both decisions use it."""
+    steps = _iter_steps_from_parsed(
+        _load_yaml_if_available(WORKFLOWS_DIR / "reusable-pr-auto-review.yml")
+    )
+    ids = [s.get("id") for s in steps]
+    baseline = steps[ids.index("baseline")]
+    assert ids.index("wait-ci") < ids.index("baseline") < ids.index("reviewer")
+    assert baseline["if"] == steps[ids.index("reviewer")]["if"]
+    assert "continue-on-error" not in baseline and "|| true" not in baseline["run"]
+    assert '--github-output "$GITHUB_OUTPUT"' in baseline["run"]
+    assert "review-state" in baseline["run"]
+    # An engine without the field would make every good review look dead.
+    assert "grep -q '^latest_verdict_id=' \"$GITHUB_OUTPUT\"" in baseline["run"]
+    # Re-adding a label that is already on creates no event for W6 to see.
+    (consume,) = [s for s in steps if s.get("name") == "Consume trigger label"]
+    assert 'outputs.label_review_pending }}" --method DELETE' in consume["run"]
+    deciders = [s for s in steps if "decide-no-verdict" in str(s.get("run") or "")]
+    assert len(deciders) == 2
+    for step in deciders:
+        assert (
+            step["env"]["BASELINE_REVIEW_ID"] == "${{ steps.baseline.outputs.latest_verdict_id }}"
+        )
+        assert '--after-review-id "$BASELINE_REVIEW_ID"' in step["run"]
+    # Only a real verdict may skip the ai-review-pending cleanup.
+    tier2 = deciders[1]["run"]
+    assert 'if [ "$REASON" = "verdict_present" ]; then' in tier2
+    assert '"$ACTION" = "none"' not in tier2 and "\n  none)\n" in tier2
+
+
+def test_w4_never_leaves_review_pending_behind_a_dismissed_approval() -> None:
+    """REC-111: the leftover label would make the PR look like it is under review."""
+    steps = _iter_steps_from_parsed(
+        _load_yaml_if_available(WORKFLOWS_DIR / "reusable-pr-approved.yml")
+    )
+    dismissing = [s for s in steps if "/dismissals" in str(s.get("run") or "")]
+    assert len(dismissing) == 4
+    for step in dismissing:
+        assert (
+            'labels/${{ steps.cfg.outputs.label_review_pending }}" --method DELETE' in step["run"]
+        ), step["name"]
 
 
 def test_w4_pr_approved_conversion_invariants() -> None:

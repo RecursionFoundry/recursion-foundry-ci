@@ -242,3 +242,85 @@ def test_self_referential_pagination_link_fails_closed(
 def test_empty_token_rejected() -> None:
     with pytest.raises(GitHubAPIError, match="token is required"):
         UrllibGitHubClient(token="   ")
+
+
+def test_list_open_pull_requests_by_label_drops_plain_issues(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[str] = []
+    malformed = {"number": None, "pull_request": {}}
+
+    def fake_open(req: Any) -> _FakeResponse:
+        seen.append(req.full_url)
+        return _FakeResponse([{"number": 1}, {"number": 2, "pull_request": {}}, malformed, None])
+
+    client = UrllibGitHubClient(token="test-token")
+    monkeypatch.setattr(client, "_open", fake_open)
+    # Malformed entries stay, so the watchdog can report them.
+    assert client.list_open_pull_requests("org/repo", label="ai-pr") == [
+        {"number": 2, "pull_request": {}},
+        malformed,
+        None,
+    ]
+    assert seen[0].startswith("https://api.github.com/repos/org/repo/issues?")
+    assert "labels=ai-pr" in seen[0]
+    assert "sort=created&direction=asc" in seen[0]
+
+
+def test_list_open_pull_requests_without_label_uses_pulls_and_paginates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[str] = []
+
+    def fake_open(req: Any) -> _FakeResponse:
+        seen.append(req.full_url)
+        if len(seen) == 1:
+            link = '<https://api.github.com/repos/org/repo/pulls?page=2>; rel="next"'
+            return _FakeResponse([{"number": 1}], headers={"Link": link})
+        return _FakeResponse([{"number": 2}])
+
+    client = UrllibGitHubClient(token="test-token")
+    monkeypatch.setattr(client, "_open", fake_open)
+    items = client.list_open_pull_requests("org/repo")
+    assert [item["number"] for item in items] == [1, 2]
+    assert seen[0].startswith("https://api.github.com/repos/org/repo/pulls?")
+    assert "labels=" not in seen[0]
+    assert "sort=created&direction=asc" in seen[0]
+
+
+def test_is_workflow_active(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = UrllibGitHubClient(token="test-token")
+    seen: list[str] = []
+
+    def respond(state: _FakeResponse | int, content: _FakeResponse | int = 500) -> None:
+        def fake_open(req: Any) -> _FakeResponse:
+            seen.append(req.full_url.removeprefix("https://api.github.com/repos/org/repo/"))
+            result = content if "/contents/" in req.full_url else state
+            if isinstance(result, int):
+                raise urllib.error.HTTPError(req.full_url, result, "err", {}, io.BytesIO(b""))
+            return result
+
+        monkeypatch.setattr(client, "_open", fake_open)
+
+    active = _FakeResponse({"state": "active"})
+    workflow_url = "actions/workflows/pr-approved.yml"
+    contents_url = "contents/.github/workflows/pr-approved.yml"
+    for responses, expected, urls in (
+        ((active, _FakeResponse({"type": "file"})), True, [workflow_url, contents_url]),
+        # Only ever ran from a PR branch: active, but not on the default branch.
+        ((active, 404), False, [workflow_url, contents_url]),
+        ((_FakeResponse({"state": "disabled_manually"}),), False, [workflow_url]),
+        ((404,), False, [workflow_url]),
+    ):
+        seen.clear()
+        respond(*responses)
+        assert client.is_workflow_active("org/repo", "pr-approved.yml") is expected
+        assert seen == urls
+
+    for failure in (403, 500, _FakeResponse([])):
+        respond(failure)
+        with pytest.raises(GitHubAPIError):
+            client.is_workflow_active("org/repo", "pr-approved.yml")
+        respond(active, failure)
+        with pytest.raises(GitHubAPIError):
+            client.is_workflow_active("org/repo", "pr-approved.yml")

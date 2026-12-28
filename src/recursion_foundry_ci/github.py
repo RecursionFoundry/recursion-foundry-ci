@@ -61,7 +61,6 @@ class GitHubClient(Protocol):
         repo: str,
         *,
         label: str | None = None,
-        limit: int | None = None,
     ) -> list[dict[str, Any]]: ...
 
     def list_issue_comments(self, repo: str, issue_number: int) -> list[dict[str, Any]]: ...
@@ -92,6 +91,8 @@ class GitHubClient(Protocol):
         branch: str | None = None,
         per_page: int = 30,
     ) -> list[dict[str, Any]]: ...
+
+    def is_workflow_active(self, repo: str, filename: str) -> bool: ...
 
     def list_issue_events(
         self,
@@ -345,26 +346,17 @@ class UrllibGitHubClient:
         repo: str,
         *,
         label: str | None = None,
-        limit: int | None = None,
     ) -> list[dict[str, Any]]:
-        if label:
-            # Issues API supports server-side label filtering AND honors
-            # max_items during pagination, so the watchdog listing is bounded by
-            # `limit` items instead of fetching every open PR in the repo (with
-            # a plain cap, a repo with more open PRs than the page budget would
-            # fail the watchdog permanently). Callers that need the head ref
-            # (watchdog) re-fetch each candidate PR individually.
-            return self._paginate_list(
-                f"repos/{repo}/issues",
-                params={"state": "open", "labels": label, "per_page": 100},
-                max_items=limit,
-            )
+        # Oldest first, so a PR opened mid-pagination cannot shift later pages
+        # and return the same PR twice.
+        params = {"state": "open", "sort": "created", "direction": "asc", "per_page": 100}
+        if not label:
+            return self._paginate_list(f"repos/{repo}/pulls", params=params)
 
-        return self._paginate_list(
-            f"repos/{repo}/pulls",
-            params={"state": "open", "per_page": 100},
-            max_items=limit,
-        )
+        # Only the Issues API filters by label server-side. Its payload has no
+        # `head`, and it also returns plain issues, which are dropped here.
+        items = self._paginate_list(f"repos/{repo}/issues", params={**params, "labels": label})
+        return [item for item in items if not isinstance(item, dict) or "pull_request" in item]
 
     def list_issue_comments(self, repo: str, issue_number: int) -> list[dict[str, Any]]:
         return self._paginate_list(f"repos/{repo}/issues/{issue_number}/comments")
@@ -440,6 +432,28 @@ class UrllibGitHubClient:
         if not isinstance(data, dict) or not isinstance(data.get("workflow_runs"), list):
             raise GitHubAPIError(f"Unexpected workflow runs response for {repo}")
         return data["workflow_runs"]
+
+    def is_workflow_active(self, repo: str, filename: str) -> bool:
+        """False when the workflow is missing, disabled, or not on the default branch."""
+        data, _, status = self._request(
+            "GET",
+            f"repos/{repo}/actions/workflows/{_encode_path_segment(filename)}",
+            allow_404=True,
+        )
+        if status == 404:
+            return False
+        if not isinstance(data, dict):
+            raise GitHubAPIError(f"Unexpected workflow response for {repo} {filename}")
+        if data.get("state") != "active":
+            return False
+        # A workflow that only ever ran from a PR branch is also reported as active.
+        path = f"repos/{repo}/contents/.github/workflows/{_encode_path_segment(filename)}"
+        content, _, status = self._request("GET", path, allow_404=True)
+        if status == 404:
+            return False
+        if not isinstance(content, dict):
+            raise GitHubAPIError(f"Unexpected contents response for {repo} {filename}")
+        return True
 
     def list_issue_events(
         self,

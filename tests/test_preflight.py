@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from recursion_foundry_ci.config import (
     Config,
     JiraConfig,
     LinearConfig,
+    PrAdmissionConfig,
     RepoConfig,
     TrackerConfig,
 )
@@ -26,6 +29,7 @@ from recursion_foundry_ci.preflight import (
     check_pr_preflight,
     extract_linked_issue_id,
     extract_linked_issue_number,
+    is_pr_admitted,
 )
 from recursion_foundry_ci.tracker import TrackerAPIError, TrackerNotFoundError
 from tests.conftest import FakeGitHubClient, FakeIssueTrackerClient, make_tracker_issue
@@ -1246,3 +1250,132 @@ def test_pr_preflight_unknown_backend_fails_closed(
     }
     with pytest.raises(TrackerAPIError, match="Unknown"):
         check_pr_preflight(fake_client, "org/repo", 63, bogus_config)
+
+
+# ---------------------------------------------------------------------------
+# [pr_admission] policy (REC-99)
+# ---------------------------------------------------------------------------
+
+
+def _admission_pr(
+    *labels: str,
+    author: str | None = "octocat",
+    draft: bool = False,
+    head_repo: str | None = "org/repo",
+    ref: str = "feature/x",
+) -> dict[str, object]:
+    return {
+        "number": 1,
+        "state": "open",
+        "draft": draft,
+        "user": {"login": author} if author is not None else None,
+        "labels": [{"name": label} for label in labels],
+        "head": {
+            "ref": ref,
+            "sha": "sha-1",
+            "repo": {"full_name": head_repo} if head_repo is not None else None,
+        },
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+    }
+
+
+LABEL_MODE = PrAdmissionConfig()
+AUTHORS_MODE = PrAdmissionConfig(mode="authors", allowed_authors=("Copilot", "claude[bot]"))
+SAME_REPO_MODE = PrAdmissionConfig(mode="same_repo")
+ALL_MODES = (LABEL_MODE, AUTHORS_MODE, SAME_REPO_MODE)
+
+
+@pytest.mark.parametrize(
+    ("policy", "pr", "reason"),
+    [
+        (LABEL_MODE, _admission_pr("ai-pr"), "ok"),
+        (LABEL_MODE, _admission_pr(author="Copilot"), "missing_label:ai-pr"),
+        (AUTHORS_MODE, _admission_pr("ai-pr"), "ok"),
+        (AUTHORS_MODE, _admission_pr(author="copilot"), "ok"),
+        (AUTHORS_MODE, _admission_pr(author="Claude[bot]"), "ok"),
+        (AUTHORS_MODE, _admission_pr(author="claude"), "author_not_allowed:claude"),
+        (AUTHORS_MODE, _admission_pr(author=None), "author_not_allowed:unknown"),
+        (AUTHORS_MODE, _admission_pr(author=""), "author_not_allowed:unknown"),
+        (SAME_REPO_MODE, _admission_pr(), "ok"),
+        (SAME_REPO_MODE, _admission_pr(author="dependabot[bot]"), "ok"),
+        # A mode that bypassed parse_config must not admit unlabelled PRs.
+        (PrAdmissionConfig(mode="bogus"), _admission_pr(), "missing_label:ai-pr"),
+    ],
+)
+def test_admission_modes(
+    sample_config: Config, policy: PrAdmissionConfig, pr: dict[str, object], reason: str
+) -> None:
+    result = is_pr_admitted(pr, replace(sample_config, pr_admission=policy), "org/repo")
+    assert (result.admitted, result.reason) == (reason == "ok", reason)
+
+
+@pytest.mark.parametrize("policy", ALL_MODES, ids=lambda p: p.mode)
+def test_admission_checks_shared_by_every_mode(
+    sample_config: Config, policy: PrAdmissionConfig
+) -> None:
+    config = replace(sample_config, pr_admission=replace(policy, exclude_labels=("wip",)))
+
+    def reason(pr: dict[str, object], cfg: Config = config) -> str:
+        return is_pr_admitted(pr, cfg, "org/repo").reason
+
+    assert reason(_admission_pr("ai-pr", "wip")) == "excluded_label:wip"
+    assert reason(_admission_pr("ai-pr", "WIP")) == "excluded_label:wip"
+    upper = replace(config, pr_admission=replace(policy, exclude_labels=("WIP",)))
+    assert reason(_admission_pr("ai-pr", "wip"), upper) == "excluded_label:WIP"
+    assert (
+        reason(_admission_pr("ai-pr", author="CI-Reviewer[bot]"))
+        == "author_is_reviewer:CI-Reviewer[bot]"
+    )
+
+    draft = _admission_pr("ai-pr", draft=True)
+    assert reason(draft) == "pr_is_draft"
+    with_drafts = replace(config, pr_admission=replace(policy, include_drafts=True))
+    assert reason(draft, with_drafts) == "ok"
+
+    allow_forks = replace(config, repo=replace(config.repo, allow_fork_prs=True))
+    for head_repo in ("attacker/repo", None):
+        fork = _admission_pr("ai-pr", head_repo=head_repo)
+        assert reason(fork) == "fork_pr_disallowed"
+        assert reason(fork, allow_forks) == "ok"
+
+
+@pytest.mark.parametrize(
+    ("pr", "is_fork"),
+    [
+        (_admission_pr("workflow-changes", ref="agent/issue-42"), False),
+        (_admission_pr("ai-pr", "workflow-changes", draft=True, ref="agent/issue-42"), False),
+        (
+            _admission_pr("ai-pr", draft=True, head_repo="attacker/repo", ref="agent/issue-42"),
+            True,
+        ),
+        (_admission_pr("ai-pr", "workflow-changes", "wip", ref="agent/issue-42"), False),
+    ],
+)
+def test_pr_preflight_rejects_before_escalation_and_linked_issue_lookup(
+    fake_client: FakeGitHubClient,
+    sample_config: Config,
+    pr: dict[str, object],
+    is_fork: bool,
+) -> None:
+    config = replace(sample_config, pr_admission=PrAdmissionConfig(exclude_labels=("wip",)))
+    fake_client.prs[1] = pr
+    # Any linked-issue lookup would raise.
+    fake_client.errors["get_issue"] = AssertionError("linked issue must not be fetched")
+
+    res = check_pr_preflight(fake_client, "org/repo", 1, config)
+
+    assert (res.proceed, res.blocked, res.escalate) == (False, True, False)
+    assert res.reason == is_pr_admitted(pr, config, "org/repo").reason
+    assert (res.head_ref, res.head_sha, res.is_fork) == ("agent/issue-42", "sha-1", is_fork)
+
+
+def test_pr_preflight_require_ai_pr_still_restricts_other_modes(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    config = replace(sample_config, pr_admission=SAME_REPO_MODE)
+    fake_client.prs[1] = _admission_pr()
+    assert check_pr_preflight(fake_client, "org/repo", 1, config).proceed is True
+
+    res = check_pr_preflight(fake_client, "org/repo", 1, config, require_ai_pr=True)
+    assert (res.proceed, res.blocked, res.escalate) == (False, True, False)
+    assert res.reason == "missing_label:ai-pr"
