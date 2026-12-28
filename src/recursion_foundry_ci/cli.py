@@ -50,6 +50,7 @@ from recursion_foundry_ci.recovery import (
 from recursion_foundry_ci.reviews import (
     count_changes_requested,
     extract_commit_timestamp,
+    finished_reviews,
     has_verdict_for_sha,
     is_approved_label_stale,
     latest_substantive_verdict,
@@ -409,6 +410,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--retry-token-available",
         action="store_true",
         help="Set if an app installation token is available to re-add the trigger label.",
+    )
+    p_nv.add_argument(
+        "--no-worker-app",
+        action="store_true",
+        help="Set in a review-only install: escalate instead of re-triggering the review.",
     )
 
     # 9. decide-noop-round
@@ -1064,7 +1070,14 @@ def run_cli(
                 "bot_changes_requested_rounds": bot_rounds,
                 "round_limit_reached": bot_rounds >= config.limits.review_round_limit,
                 "latest_substantive_verdict": verdict.to_dict() if verdict else None,
-                "latest_verdict_id": verdict.review_id if verdict else 0,
+                # Dismissed ones too: W2 must not take an earlier run's for its own.
+                "latest_verdict_id": max(
+                    (
+                        int(review.get("id") or 0)
+                        for review in finished_reviews(reviews, config.bots.reviewer_login)
+                    ),
+                    default=0,
+                ),
                 "approval_fresh": approval_fresh,
                 "approved_label_stale": approved_label_stale,
                 "head_committed_at": head_committed_at,
@@ -1140,9 +1153,21 @@ def run_cli(
                     blocked_by = f"labeled:{config.labels.approved}"
                 elif not admission.admitted:
                     blocked_by = f"not_admitted:{admission.reason}"
+                elif (
+                    args.no_worker_app
+                    and baseline
+                    and any(
+                        review.get("commit_id") == args.head_sha
+                        and int(review.get("id") or 0) > int(baseline)
+                        for review in finished_reviews(reviews, config.bots.reviewer_login)
+                    )
+                ):
+                    # Not a dead review, and W4 explains its dismissals on the PR.
+                    blocked_by = "verdict_dismissed"
             decision = decide_no_verdict_recovery(
                 blocked_by=blocked_by,
                 head_moved=head_moved,
+                has_worker_app=not args.no_worker_app,
                 has_verdict=verdict_present,
                 primary_exit_code=args.primary_exit_code,
                 in_job_retry_attempted=args.in_job_retry_attempted,

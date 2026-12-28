@@ -3021,6 +3021,68 @@ def test_re_review_of_same_commit_needs_a_new_verdict(tmp_path: Path, old_state:
     assert _invoke(argv, client=gh)[0] == 1
 
 
+def test_dismissed_verdict_is_not_a_dead_review_without_worker_app() -> None:
+    """W4 may dismiss an approval while W2 still runs. Its comment says how to go on."""
+    cfg = Path(__file__).parent.parent / ".agentic-ci.toml"
+    login = load_config(cfg).bots.reviewer_login
+    gh = FakeGitHubClient()
+    repo_ref = {"repo": {"full_name": "org/repo"}}
+    gh.prs[7] = {
+        "number": 7,
+        "state": "open",
+        "head": {"sha": "sha-7", **repo_ref},
+        "base": repo_ref,
+        "labels": [{"name": "ai-pr"}],
+    }
+
+    def review(
+        review_id: int, state: str, sha: str = "sha-7", author: str = login
+    ) -> dict[str, object]:
+        return {
+            "id": review_id,
+            "user": {"login": author},
+            "state": state,
+            "commit_id": sha,
+            "submitted_at": f"2026-10-01T10:00:{review_id:02d}Z",
+        }
+
+    def run(command: str, *args: str) -> dict[str, object]:
+        argv = ["--config", str(cfg), command, "--repo", "org/repo", "--pr", "7"]
+        code, out, err = _invoke([*argv, "--head-sha", "sha-7", *args], client=gh)
+        assert code == 0, err
+        return json.loads(out)
+
+    def decide(baseline: object, *args: str) -> tuple[object, object]:
+        decision = run("decide-no-verdict", "--after-review-id", str(baseline), *args)
+        return decision["action"], decision["reason"]
+
+    final = "--in-job-retry-attempted"
+    no_app = "--no-worker-app"
+
+    # Dismissed in an earlier run: this run's review is dead, and must not look finished.
+    gh.reviews[7] = [review(9, "CHANGES_REQUESTED"), review(10, "DISMISSED")]
+    baseline = run("review-state")["latest_verdict_id"]
+    assert baseline == 10
+    assert decide(baseline, no_app)[0] == "in_job_retry"
+    assert decide(baseline, no_app, final) == ("escalate", "no_worker_app")
+
+    # Dismissed in this run, before either decision.
+    gh.reviews[7].append(review(11, "DISMISSED"))
+    dismissed = ("none", "verdict_dismissed")
+    assert decide(baseline, no_app) == dismissed
+    assert decide(baseline, no_app, final) == dismissed
+    # With a Worker App, W2 reviews again, as before.
+    assert decide(baseline)[0] == "in_job_retry"
+    assert decide(baseline, final, "--retry-token-available")[0] == "retrigger"
+
+    # Another commit, another reviewer, or a baseline that could not be read.
+    for other in (review(11, "DISMISSED", "sha-6"), review(11, "DISMISSED", author="octocat")):
+        gh.reviews[7][-1] = other
+        assert decide(baseline, no_app, final)[0] == "escalate"
+    gh.reviews[7][-1] = review(11, "DISMISSED")
+    assert decide("", no_app, final)[0] == "escalate"
+
+
 def test_push_during_review_is_not_a_dead_review() -> None:
     """REC-116: it used to waste a retry on the old commit and then escalate the PR."""
     cfg = Path(__file__).parent.parent / ".agentic-ci.toml"
@@ -3054,6 +3116,13 @@ def test_push_during_review_is_not_a_dead_review() -> None:
         assert decision["next_attempt"] == used
         assert decide(*final, "--primary-exit-code", "1") == decision
         assert decide("--in-job-retry-attempted")["action"] == "fail_no_token"
+
+    # REC-110: a review-only install cannot re-trigger W2, and must not escalate a push.
+    decision = decide("--in-job-retry-attempted", "--no-worker-app")
+    assert (decision["action"], decision["reason"]) == ("none", "head_moved")
+    gh.prs[7] = {**pr, "head": {"sha": "sha-old", **repo_ref}}
+    decision = decide("--in-job-retry-attempted", "--no-worker-app")
+    assert (decision["action"], decision["reason"]) == ("escalate", "no_worker_app")
 
     # An unreadable head must not look like a push, which would never escalate.
     gh.prs[7] = {**pr, "head": repo_ref}

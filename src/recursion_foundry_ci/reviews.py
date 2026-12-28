@@ -93,15 +93,25 @@ def has_verdict_for_sha(
     return False
 
 
+def finished_reviews(
+    reviews: Sequence[dict[str, Any]], reviewer_login: str
+) -> list[dict[str, Any]]:
+    """The verdicts from `reviewer_login`, including those dismissed since."""
+    return [
+        review
+        for review in reviews
+        if _review_author(review) == reviewer_login
+        and _review_state(review) in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}
+    ]
+
+
 def latest_finished_review_at(
     reviews: Sequence[dict[str, Any]], reviewer_login: str
 ) -> datetime | None:
     """When `reviewer_login` last finished a review, including one dismissed since."""
     times = [
         parse_iso8601_utc(review.get("submitted_at"))
-        for review in reviews
-        if _review_author(review) == reviewer_login
-        and _review_state(review) in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}
+        for review in finished_reviews(reviews, reviewer_login)
     ]
     return max((t for t in times if t is not None), default=None)
 

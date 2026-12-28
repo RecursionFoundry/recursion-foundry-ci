@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 from recursion_foundry_ci.checks import evaluate_checks
@@ -191,6 +193,36 @@ def test_w2_two_tier_no_verdict_recovery() -> None:
     )
     assert escalate.action == "escalate"
     assert escalate.already_escalated is True
+
+
+def test_w2_without_worker_app_hands_a_dead_review_to_a_human() -> None:
+    """REC-110: nothing can re-trigger W2 there, so failing quietly would strand the PR."""
+
+    def decide(**changes: Any) -> tuple[str, str]:
+        options: dict[str, Any] = {
+            "has_verdict": False,
+            "primary_exit_code": 0,
+            "in_job_retry_attempted": True,
+            "comments": [],
+            "max_retries": 2,
+            "retry_token_available": False,
+            "has_worker_app": False,
+            **changes,
+        }
+        decision = decide_no_verdict_recovery(**options)
+        assert decision.consume_budget is False
+        assert (decision.marker == MARKER_REVIEW_ESCALATED) is (decision.action == "escalate")
+        return decision.action, decision.reason
+
+    assert decide() == ("escalate", "no_worker_app")
+    assert decide(primary_exit_code=1, in_job_retry_attempted=False)[0] == "escalate"
+    assert decide(in_job_retry_attempted=False)[0] == "in_job_retry"
+    assert decide(head_moved=True) == ("none", "head_moved")
+    assert decide(blocked_by="not_open") == ("none", "not_open")
+    assert decide(has_verdict=True) == ("none", "verdict_present")
+    # A Worker App whose token could not be minted is an outage, not a review-only install.
+    assert decide(has_worker_app=True)[0] == "fail_no_token"
+    assert decide(has_worker_app=True, head_moved=True)[0] == "fail_no_token"
 
 
 def test_w3_noop_round_recovery_bot_vs_human_and_green_vs_red(sample_config: Config) -> None:
