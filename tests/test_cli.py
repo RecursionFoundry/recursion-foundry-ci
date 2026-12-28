@@ -3021,6 +3021,47 @@ def test_re_review_of_same_commit_needs_a_new_verdict(tmp_path: Path, old_state:
     assert _invoke(argv, client=gh)[0] == 1
 
 
+def test_push_during_review_is_not_a_dead_review() -> None:
+    """REC-116: it used to waste a retry on the old commit and then escalate the PR."""
+    cfg = Path(__file__).parent.parent / ".agentic-ci.toml"
+    gh = FakeGitHubClient()
+    repo_ref = {"repo": {"full_name": "org/repo"}}
+    pr = {
+        "number": 7,
+        "state": "open",
+        "head": {"sha": "sha-new", **repo_ref},
+        "base": repo_ref,
+        "labels": [{"name": "ai-pr"}],
+    }
+    gh.prs[7] = pr
+
+    def decide(*args: str) -> dict[str, object]:
+        argv = ["--config", str(cfg), "decide-no-verdict", "--repo", "org/repo", "--pr", "7"]
+        argv += ["--head-sha", "sha-old", "--after-review-id", "0", *args]
+        code, out, err = _invoke(argv, client=gh)
+        assert code == 0, err
+        return json.loads(out)
+
+    final = ("--in-job-retry-attempted", "--retry-token-available")
+    attempt = {"body": "<!-- ai-review-attempt -->", "user": {"login": "github-actions[bot]"}}
+    for used in (0, 2):  # The budget is 2.
+        gh.comments[7] = [attempt] * used
+        # Any other action than in_job_retry skips the retry in the same job.
+        assert decide()["action"] == "fail_no_token"
+        decision = decide(*final)
+        assert (decision["action"], decision["reason"]) == ("retrigger", "head_moved")
+        assert decision["marker"] == "" and decision["consume_budget"] is False
+        assert decision["next_attempt"] == used
+        assert decide(*final, "--primary-exit-code", "1") == decision
+        assert decide("--in-job-retry-attempted")["action"] == "fail_no_token"
+
+    # An unreadable head must not look like a push, which would never escalate.
+    gh.prs[7] = {**pr, "head": repo_ref}
+    assert decide(*final)["action"] == "escalate"
+    gh.prs[7] = {**pr, "labels": [{"name": "ai-pr"}, {"name": "needs-human"}]}
+    assert decide(*final)["action"] == "none"
+
+
 @pytest.mark.parametrize(
     ("reviews", "events", "gate_args", "awaiting_fix"),
     [

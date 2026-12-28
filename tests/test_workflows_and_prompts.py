@@ -3347,6 +3347,48 @@ def test_w2_red_ci_comment_promises_fixes_only_where_they_happen(tmp_path: Path)
     assert add not in calls("true") and remove in calls("true")
 
 
+def test_w2_requests_a_review_after_a_push_without_reporting_a_failure(tmp_path: Path) -> None:
+    """REC-116: only a dead review leaves a budget marker and fails the run."""
+    (step,) = [
+        s
+        for s in _reusable_steps("reusable-pr-auto-review.yml")
+        if s.get("name") == "Verify final verdict and execute Tier 2 recovery"
+    ]
+    script = re.sub(r"\$\{\{ steps\.cfg\.outputs\.(\w+) \}\}", r"\1", step["run"])
+    log = tmp_path / "log"
+
+    def run(reason: str, marker: str) -> tuple[int, str]:
+        log.unlink(missing_ok=True)
+        decision = {"action": "retrigger", "reason": reason, "marker": marker}
+        decision |= {"next_attempt": 1, "max_retries": 2}
+        for name, body in (
+            ("gh", f'echo "$GH_TOKEN: $*" >> "{log}"'),
+            ("rf-ci", f"echo '{json.dumps(decision)}'"),
+        ):
+            stub = tmp_path / name
+            stub.write_text(f"#!/bin/bash\n{body}\n", encoding="utf-8")
+            stub.chmod(0o755)
+        env = dict.fromkeys(step["env"], "x") | {
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+            "RF_CI_CONFIG": "cfg",
+            "GH_REPO": "org/repo",
+            "GH_TOKEN": "default",
+            "RETRY_TOKEN": "app",
+        }
+        result = subprocess.run(["bash", "-c", script], env=env, check=False, capture_output=True)
+        return result.returncode, log.read_text(encoding="utf-8")
+
+    # GITHUB_TOKEN label events start no workflow, so this needs the app token.
+    request = "app: api repos/org/repo/issues/x/labels --method POST -f labels[]="
+    request += "label_review_requested"
+    code, calls = run("head_moved", "")
+    assert code == 0 and request in calls
+    assert "New commits were pushed" in calls and "no verdict" not in calls
+    code, calls = run("retrigger_whole_run", "<!-- ai-review-attempt -->")
+    assert code == 1 and request in calls
+    assert "<!-- ai-review-attempt -->" in calls and "(attempt 1/2)" in calls
+
+
 ADMITTED_PRS = [
     pytest.param("label", ("ai-pr",), "octocat", True, id="label"),
     pytest.param("authors", (), "claude[bot]", True, id="authors"),

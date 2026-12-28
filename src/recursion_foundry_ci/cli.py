@@ -1123,8 +1123,13 @@ def run_cli(
                 after_review_id=int(baseline) if baseline else None,
             )
             blocked_by = ""
+            head_moved = False
             if not verdict_present:
                 pr_obj = gh.get_pull_request(repo, args.pr)
+                live_head_sha = str(
+                    pr_obj.get("headRefOid") or (pr_obj.get("head") or {}).get("sha") or ""
+                )
+                head_moved = live_head_sha not in ("", args.head_sha)
                 live_labels = extract_label_names(pr_obj)
                 admission = is_pr_admitted(pr_obj, config, repo)
                 if str(pr_obj.get("state") or "").lower() != "open":
@@ -1137,6 +1142,7 @@ def run_cli(
                     blocked_by = f"not_admitted:{admission.reason}"
             decision = decide_no_verdict_recovery(
                 blocked_by=blocked_by,
+                head_moved=head_moved,
                 has_verdict=verdict_present,
                 primary_exit_code=args.primary_exit_code,
                 in_job_retry_attempted=args.in_job_retry_attempted,

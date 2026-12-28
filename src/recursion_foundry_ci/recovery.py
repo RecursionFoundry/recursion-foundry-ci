@@ -221,6 +221,7 @@ def decide_no_verdict_recovery(
     max_retries: int,
     retry_token_available: bool,
     blocked_by: str = "",
+    head_moved: bool = False,
 ) -> NoVerdictDecision:
     """W2 two-tier no-verdict recovery decision.
 
@@ -228,6 +229,11 @@ def decide_no_verdict_recovery(
     admitted, or labelled `needs_human` or `approved`). W4 then dismisses the new
     approval, which must not look like a dead review; W2's preflight would reject a
     re-triggered run anyway.
+
+    `head_moved` says that someone pushed during the review. The reviewer then exits
+    without a verdict on purpose, so this is no dead review: skip Tier 1, which would
+    review the old commit again, and re-trigger without using the budget or escalating.
+    This cannot loop on its own, because every extra run needs another push.
 
     Tier 1 (free, no marker consumed):
       If `not has_verdict`, `primary_exit_code == 0`, and `not in_job_retry_attempted`,
@@ -258,7 +264,7 @@ def decide_no_verdict_recovery(
             already_escalated=already_escalated,
         )
 
-    if primary_exit_code == 0 and not in_job_retry_attempted:
+    if primary_exit_code == 0 and not in_job_retry_attempted and not head_moved:
         return NoVerdictDecision(
             action="in_job_retry",
             reason="silent_exit_zero_no_verdict",
@@ -269,7 +275,7 @@ def decide_no_verdict_recovery(
             already_escalated=already_escalated,
         )
 
-    if prior_attempts >= max_retries:
+    if prior_attempts >= max_retries and not head_moved:
         return NoVerdictDecision(
             action="escalate",
             reason="retry_budget_exhausted",
@@ -285,6 +291,17 @@ def decide_no_verdict_recovery(
         return NoVerdictDecision(
             action="fail_no_token",
             reason="retry_token_unavailable",
+            prior_attempts=prior_attempts,
+            next_attempt=prior_attempts,
+            max_retries=max_retries,
+            consume_budget=False,
+            already_escalated=already_escalated,
+        )
+
+    if head_moved:
+        return NoVerdictDecision(
+            action="retrigger",
+            reason="head_moved",
             prior_attempts=prior_attempts,
             next_attempt=prior_attempts,
             max_retries=max_retries,
