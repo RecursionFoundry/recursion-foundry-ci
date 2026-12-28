@@ -3229,28 +3229,53 @@ def test_ci_gate_does_not_review_a_review_only_commit_twice(
     assert gate["process_ci"] is (options["--preflight-proceed"] == "true")
 
 
-def _write_pitfall_cfg(tmp_path: Path, *, hitl: str) -> str:
+def _run_validate_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    in_actions: bool,
+    override: str | None = None,
+    hitl: str = "slack",
+    ready_label: str = "ready-for-work",
+    linear: str = "",
+) -> tuple[int, str, str, str]:
+    """Run `validate-config` and return its exit code, stdout, stderr and step outputs."""
+    monkeypatch.setenv("GITHUB_ACTIONS", str(in_actions).lower())
+    monkeypatch.delenv("RF_CI_HITL_BACKEND", raising=False)
+    if override is not None:
+        monkeypatch.setenv("RF_CI_HITL_BACKEND", override)
+    tracker = (
+        f'backend = "linear"\n{linear}'
+        if linear
+        else 'backend = "jira"\n[jira]\nbase_url = "https://jira.example.com"\n'
+        'project_key = "PROJ"\nworker_author_id = "abc"\n'
+    )
     cfg = tmp_path / "pitfall.toml"
     cfg.write_text(
         f'[checks]\nrequired = ["Guardrails"]\n[hitl]\nbackend = "{hitl}"\n'
-        '[tracker]\nbackend = "linear"\nmirror_pr_lifecycle = true\n'
-        '[linear]\nteam_key = "REC"\nworker_author_name = "bot"\n'
-        'state_in_progress = "In Progress"\n',
+        f'[labels]\nready_for_work = "{ready_label}"\n[tracker]\n{tracker}',
         encoding="utf-8",
     )
-    return str(cfg)
+    gh_out = tmp_path / "out.txt"
+    gh_out.write_text("", encoding="utf-8")
+    code, stdout, stderr = _invoke(
+        ["--config", str(cfg), "--github-output", str(gh_out), "validate-config"]
+    )
+    return code, stdout, stderr, gh_out.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize(
-    ("in_actions", "override", "expected_code"),
+    ("in_actions", "override", "hitl", "reported"),
     [
-        (False, None, 1),
-        (False, "slack", 0),
+        (False, None, "github_comment", "[hitl].backend"),
+        (False, "slack", "github_comment", None),
+        (False, "github_comment", "slack", "RF_CI_HITL_BACKEND"),
         # Without the variable, a workflow step cannot tell whether HITL_BACKEND is set.
-        (True, None, 0),
+        (True, None, "github_comment", None),
         # `${{ vars.HITL_BACKEND || '' }}` with the variable unset.
-        (True, "", 1),
-        (True, "slack", 0),
+        (True, "", "github_comment", "[hitl].backend"),
+        (True, "slack", "github_comment", None),
+        (True, "github_comment", "slack", "RF_CI_HITL_BACKEND"),
     ],
 )
 def test_cli_validate_config_github_comment_with_external_tracker(
@@ -3258,36 +3283,103 @@ def test_cli_validate_config_github_comment_with_external_tracker(
     monkeypatch: pytest.MonkeyPatch,
     in_actions: bool,
     override: str | None,
-    expected_code: int,
+    hitl: str,
+    reported: str | None,
 ) -> None:
-    monkeypatch.setenv("GITHUB_ACTIONS", str(in_actions).lower())
-    monkeypatch.delenv("RF_CI_HITL_BACKEND", raising=False)
-    if override is not None:
-        monkeypatch.setenv("RF_CI_HITL_BACKEND", override)
-    code, stdout, stderr = _invoke(
-        ["--config", _write_pitfall_cfg(tmp_path, hitl="github_comment"), "validate-config"]
+    code, stdout, stderr, outputs = _run_validate_config(
+        tmp_path, monkeypatch, in_actions=in_actions, override=override, hitl=hitl
     )
-    assert code == expected_code
-    assert ("github_comment" in stderr) == (override != "slack")
-    if code == 0:
-        assert json.loads(stdout)["valid"] is True
+    if reported is None:
+        assert (code, stderr) == (0, "")
     else:
-        assert stdout == ""
-        assert "ERROR: [hitl].backend" in stderr
+        prefix = "::warning::" if in_actions else "ERROR: "
+        assert stderr.startswith(f'{prefix}{reported} = "github_comment" does not work')
+        assert stderr.count("\n") == 1
+        assert code == (0 if in_actions else 1)
+    assert bool(stdout) == bool(outputs) == (code == 0)
 
 
-@pytest.mark.parametrize(
-    ("in_actions", "prefix"), [("false", "WARNING: "), ("true", "::warning::")]
-)
-def test_cli_validate_config_warnings_leave_outputs_unchanged(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, in_actions: str, prefix: str
+@pytest.mark.parametrize("override", [None, "", "slack"])
+def test_cli_bad_jira_label_never_stops_a_workflow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, override: str | None
 ) -> None:
-    monkeypatch.setenv("GITHUB_ACTIONS", in_actions)
-    gh_out = tmp_path / "out.txt"
-    argv = ["--config", _write_pitfall_cfg(tmp_path, hitl="slack"), "--github-output", str(gh_out)]
-    code, stdout, stderr = _invoke([*argv, "validate-config"])
+    def run(in_actions: bool) -> tuple[int, str, str, str]:
+        return _run_validate_config(
+            tmp_path,
+            monkeypatch,
+            in_actions=in_actions,
+            override=override,
+            ready_label="Ready for work",
+        )
+
+    code, stdout, stderr, _ = run(in_actions=False)
+    assert (code, stdout) == (1, "")
+    assert stderr.startswith("ERROR: [labels].ready_for_work must not contain spaces")
+
+    code, stdout, stderr, outputs = run(in_actions=True)
+    assert code == 0
+    assert stderr.startswith("::warning::[labels].ready_for_work must not contain spaces")
+    assert json.loads(stdout)["valid"] is True
+    assert "label_ready_for_work=Ready for work\n" in outputs
+
+
+def test_cli_other_commands_ignore_config_pitfalls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """W6 reports its own failure with `hitl-notify`, which must work with any such config."""
+    _run_validate_config(
+        tmp_path, monkeypatch, in_actions=True, hitl="noop", ready_label="Ready for work"
+    )
+    code, _, stderr = _invoke(["--config", str(tmp_path / "pitfall.toml"), "hitl-notify", "x"])
+    assert (code, stderr) == (0, "")
+
+
+def test_cli_validate_config_reports_every_problem(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for in_actions, prefix in ((False, "ERROR: "), (True, "::warning::")):
+        _, _, stderr, _ = _run_validate_config(
+            tmp_path,
+            monkeypatch,
+            in_actions=in_actions,
+            override="",
+            hitl="github_comment",
+            ready_label="Ready for work",
+        )
+        label, hitl = stderr.splitlines()
+        assert label.startswith(f"{prefix}[labels].ready_for_work")
+        assert hitl.startswith(f"{prefix}[hitl].backend")
+
+
+def test_cli_validate_config_warnings_cannot_inject_workflow_commands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    code, _, stderr, _ = _run_validate_config(
+        tmp_path, monkeypatch, in_actions=True, ready_label="a\\r\\n::error::b%0A::error::c"
+    )
+    assert code == 0
+    assert len(stderr.splitlines()) == 1
+    # GitHub decodes `%0A` in a message, so a literal one is encoded too.
+    assert "%0A" not in stderr and "b%250A::error::c" in stderr
+
+    from recursion_foundry_ci.cli import _actions_warning
+
+    assert _actions_warning("a\r\n::error::b%") == "::warning::a%0D%0A::error::b%25\n"
+
+
+@pytest.mark.parametrize(("in_actions", "prefix"), [(False, "WARNING: "), (True, "::warning::")])
+def test_cli_validate_config_warnings_leave_outputs_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, in_actions: bool, prefix: str
+) -> None:
+    code, stdout, stderr, outputs = _run_validate_config(
+        tmp_path,
+        monkeypatch,
+        in_actions=in_actions,
+        linear='mirror_pr_lifecycle = true\n[linear]\nteam_key = "REC"\n'
+        'worker_author_name = "bot"\nstate_in_progress = "In Progress"\n',
+    )
     assert code == 0
     assert stderr.startswith(f"{prefix}[linear].state_in_progress is set without")
     assert stderr.count("\n") == 1
     assert set(json.loads(stdout)) == {"valid", "config"}
-    assert "warning" not in gh_out.read_text(encoding="utf-8").lower()
+    assert "warning" not in outputs.lower()

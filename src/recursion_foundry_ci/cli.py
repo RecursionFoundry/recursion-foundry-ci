@@ -18,6 +18,7 @@ from recursion_foundry_ci.config import (
     ConfigError,
     config_warnings,
     hitl_tracker_conflict,
+    jira_label_problem,
     load_config,
 )
 from recursion_foundry_ci.github import GitHubAPIError, GitHubClient, UrllibGitHubClient
@@ -149,19 +150,27 @@ def _resolve_hitl_backend_override(backend_arg: str | None) -> str | None:
 def _check_pitfalls(config: Config, err: TextIO) -> None:
     """Run the `validate-config` checks that go beyond parsing.
 
-    Warnings go to stderr: stdout is parsed as JSON, and workflows discard it.
+    A problem is an error in a local run, but only a warning in GitHub Actions: it must
+    not stop a running loop. Warnings go to stderr, because stdout is parsed as JSON.
     """
     in_actions = os.environ.get("GITHUB_ACTIONS") == "true"
-    warnings = list(config_warnings(config))
-    conflict = hitl_tracker_conflict(config, hitl_backend=_resolve_hitl_backend_override(None))
-    if conflict:
-        # The W1-W5 config steps do not pass RF_CI_HITL_BACKEND, so the HITL_BACKEND
-        # repository variable may still fix this. Do not stop the loop over it.
-        if not in_actions or "RF_CI_HITL_BACKEND" in os.environ:
-            raise ConfigError(conflict)
-        warnings.append(conflict)
-    for warning in warnings:
-        err.write(f"::warning::{warning}\n" if in_actions else f"WARNING: {warning}\n")
+    problems = [jira_label_problem(config)]
+    # The workflows' config steps do not pass RF_CI_HITL_BACKEND, so they cannot tell
+    # whether the HITL_BACKEND repository variable overrides the file.
+    if not in_actions or "RF_CI_HITL_BACKEND" in os.environ:
+        override = _resolve_hitl_backend_override(None)
+        problems.append(hitl_tracker_conflict(config, hitl_backend=override))
+    found = [problem for problem in problems if problem]
+    if found and not in_actions:
+        raise ConfigError("\nERROR: ".join(found))
+    for warning in [*found, *config_warnings(config)]:
+        err.write(_actions_warning(warning) if in_actions else f"WARNING: {warning}\n")
+
+
+def _actions_warning(message: str) -> str:
+    """Format a workflow command. Encoding keeps config values from starting another one."""
+    encoded = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    return f"::warning::{encoded}\n"
 
 
 def _validate_issue_id(

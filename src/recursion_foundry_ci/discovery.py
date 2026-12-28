@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections import Counter
+from collections import defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,7 +23,7 @@ from recursion_foundry_ci.linear import UrllibLinearClient
 
 @dataclass(frozen=True)
 class CheckCandidate:
-    """A check that appears on every PR to the default branch."""
+    """A check that, going by the workflow files, runs on every PR to the default branch."""
 
     name: str  # Exact check-run name, for `[checks].required`.
     workflow_file: str
@@ -91,24 +91,28 @@ def discover_ci(repo_root: str | Path, *, default_branch: str = "main") -> CiDis
     names: list[str] = []
     checks: list[CheckCandidate] = []
     unresolved: list[UnresolvedItem] = []
+    # Files of the jobs that can report a check on a PR, by check name.
+    reporters: defaultdict[str, list[str]] = defaultdict(list)
     for path in sorted(Path(repo_root, ".github", "workflows").glob("*")):
         if path.suffix not in (".yml", ".yaml") or not path.is_file():
             continue
         try:
             text = path.read_text(encoding="utf-8-sig")
-            _read_workflow(text, path.name, default_branch, names, checks, unresolved)
+            _read_workflow(text, path.name, default_branch, names, checks, unresolved, reporters)
         except (_Unresolved, UnicodeDecodeError) as exc:
             unresolved.append(UnresolvedItem(path.name, "", str(exc)))
 
     # Required checks are matched by name only, so one of these could hide the other.
-    counts = Counter(check.name for check in checks)
     for check in checks:
-        if counts[check.name] > 1:
-            reason = f"{counts[check.name]} jobs report a check named {check.name!r}"
+        files = reporters[check.name]
+        if len(files) > 1:
+            reason = (
+                f"{len(files)} jobs can report a check named {check.name!r}: {', '.join(files)}"
+            )
             unresolved.append(UnresolvedItem(check.workflow_file, check.job_id, reason))
     return CiDiscovery(
         workflow_names=tuple(dict.fromkeys(names)),
-        checks=tuple(check for check in checks if counts[check.name] == 1),
+        checks=tuple(check for check in checks if len(reporters[check.name]) == 1),
         unresolved=tuple(unresolved),
     )
 
@@ -120,18 +124,29 @@ def _read_workflow(
     names: list[str],
     checks: list[CheckCandidate],
     unresolved: list[UnresolvedItem],
+    reporters: defaultdict[str, list[str]],
 ) -> None:
+    if re.search(r"[^\S \t\r\n]", text):
+        # YAML and Python disagree on these, for example on whether one ends a line.
+        raise _Unresolved("contains whitespace other than spaces, tabs and line breaks")
     workflow = _parse_mapping(_drop_document_start(text.split("\n")))
     if "on" not in workflow or "jobs" not in workflow:
         raise _Unresolved("not a workflow: `on` or `jobs` is missing")
-    triggers = _read_triggers(workflow["on"])
+    triggers: dict[str, _Node] = {}
+    reports_on_prs = True  # Unless the triggers can be read and say otherwise.
+    try:
+        triggers = _read_triggers(workflow["on"])
+        reports_on_prs = _may_report_on_prs(triggers)
+        if "pull_request" in triggers:
+            _require_every_pr(_mapping(triggers["pull_request"]), default_branch)
+    finally:
+        if reports_on_prs:
+            for name in _job_names(workflow):
+                reporters[name].append(file)
     if "pull_request" not in triggers:
-        if "push" in triggers and not any(
-            key.startswith(("branches", "tags")) for key in _mapping(triggers["push"])
-        ):
-            raise _Unresolved("runs on `push` only, but W5 needs CI that runs on `pull_request`")
+        if reports_on_prs and "push" in triggers:
+            raise _Unresolved("runs on `push`, but W5 needs CI that runs on `pull_request`")
         return
-    _require_every_pr(_mapping(triggers["pull_request"]), default_branch)
 
     try:
         if "name" not in workflow:
@@ -164,6 +179,36 @@ def _read_triggers(node: _Node) -> dict[str, _Node]:
     if node.inline or first.lstrip().startswith("-"):
         return {event: _Node("") for event in _str_list(node)}
     return _mapping(node)
+
+
+def _may_report_on_prs(triggers: dict[str, _Node]) -> bool:
+    """Whether the workflow's checks can land on the head commit of a PR."""
+    # Includes `pull_request_target` and `pull_request_review`. The former runs the default
+    # branch's code, but GitHub reports its checks on the PR's head commit all the same.
+    if any(event.startswith("pull_request") for event in triggers):
+        return True
+    if "push" not in triggers:
+        return False
+    push = _mapping(triggers["push"])
+    if "branches" in push:
+        # A branch listed by its full name is taken to be a long-lived one, such as `main`.
+        return any(re.search(r"[*?+!\[]", pattern) for pattern in _str_list(push["branches"]))
+    # With only a tag filter, pushes to branches start nothing.
+    return "branches-ignore" in push or not any(key.startswith("tags") for key in push)
+
+
+def _job_names(workflow: dict[str, _Node]) -> Iterator[str]:
+    """Yield the job names that can be read.
+
+    Includes matrix jobs and reusable workflow calls, which report their plain name
+    when they are skipped.
+    """
+    for job_id, node in _mapping(workflow["jobs"]).items():
+        try:
+            job = _mapping(node)
+            yield _static_name(job["name"]) if "name" in job else job_id
+        except _Unresolved:
+            continue
 
 
 def _require_every_pr(filters: dict[str, _Node], default_branch: str) -> None:

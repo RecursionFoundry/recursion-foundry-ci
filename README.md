@@ -479,7 +479,7 @@ state_ready = "To Do"              # status the W6 orphan sweep restores on re-q
 ```
 
 > [!IMPORTANT]
-> **Jira labels cannot contain spaces** (and cannot exceed 255 characters). When `backend = "jira"`, set `[labels].ready_for_work` to a name like `ready-for-work`: the default `Ready for work` is rejected. The same rule applies to the other labels the loop sends to Jira (`ai_pr`, `needs_human`, `workflow_changes`, and `approved` if `mirror_pr_lifecycle = true`).
+> **Jira labels cannot contain spaces** (and cannot exceed 255 characters). When `backend = "jira"`, set `[labels].ready_for_work` to a name like `ready-for-work`, because the default `Ready for work` cannot exist in Jira. The same rule applies to the other labels the loop sends to Jira (`ai_pr`, `needs_human`, `workflow_changes`, and `approved` if `mirror_pr_lifecycle = true`). `rf-ci validate-config` fails on such a label in a local run, and only warns in GitHub Actions.
 
 **Secret:** set `JIRA_EMAIL` + `JIRA_API_TOKEN` (the Atlassian basic-auth pair) — see the [secrets table](#5-set-secrets-and-variables). They are wired **only** to trusted `rf-ci` steps — the agent runtime never receives them, so a prompt-injected agent cannot read or mutate the tracker (see [`docs/threat-model.md`](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/docs/threat-model.md) §8).
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import re
 import urllib.error
 from pathlib import Path
 from typing import Any
@@ -159,7 +160,15 @@ def test_triggers_that_cover_every_pr(tmp_path: Path, on: str) -> None:
         ("on:\n  pull_request:\n    branches: ['**', '!main']", "`branches` filter"),
         ("on:\n  pull_request:\n    branches-ignore: [main]", "`branches-ignore` filter"),
         ("on:\n  pull_request:\n    types: [labeled]", "`types` filter"),
-        ("on: push", "`push` only"),
+        ("on:\n  pull_request:\n    types: [opened]", "`types` filter"),
+        ("on:\n  pull_request:\n    types: [synchronize]", "`types` filter"),
+        ("on: push", "runs on `push`"),
+        ("on: [push, pull_request_target]", "runs on `push`"),
+        ("on:\n  push:\n    paths: [src]", "runs on `push`"),
+        ("on:\n  push:\n    branches-ignore: [main]", "runs on `push`"),
+        ("on:\n  push:\n    branches-ignore: [x]\n    tags: [v1]", "runs on `push`"),
+        ("on:\n  push:\n    branches: [main, 'agent/**']", "runs on `push`"),
+        ("on:\n  push:\n    branches: ['release-[0-9]']", "runs on `push`"),
         ("on: *events", "unsupported YAML"),
         ("on: {pull_request: {branches: [main]}}", "unsupported YAML"),
         ("on: [pull_request", "unsupported YAML"),
@@ -183,6 +192,7 @@ def test_workflows_not_known_to_run_on_every_pr(tmp_path: Path, on: str, reason:
         "on: workflow_call",
         "on: [pull_request_target, schedule]",
         "on:\n  push:\n    branches: [main]",
+        "on:\n  push:\n    branches: [main, develop]\n    tags: ['v*']",
         "on:\n  push:\n    tags:\n      - v*",
     ],
 )
@@ -250,6 +260,58 @@ def test_checks_with_the_same_name_are_not_offered(tmp_path: Path) -> None:
         ("w0.yml", "test"),
         ("w1.yml", "test"),
     ]
+    assert result.unresolved[0].reason == (
+        "2 jobs can report a check named 'Build': w0.yml, w1.yml"
+    )
+
+
+@pytest.mark.parametrize(
+    ("on", "shared"),
+    [
+        ("on:\n  pull_request:\n    paths: [docs]", True),
+        ("on:\n  pull_request:\n    types: [labeled]", True),
+        # Not readable, so it may run on PRs.
+        ("on: {pull_request: {branches: [main]}}", True),
+        ("on: pull_request_target", True),
+        ("on:\n  pull_request_review:\n    types: [submitted]", True),
+        ("on: push", True),
+        ("on:\n  push:\n    branches: ['**']", True),
+        ("on:\n  push:\n    branches-ignore: [main]", True),
+        ("on:\n  push:\n    branches: [main]", False),
+        ("on:\n  push:\n    tags: ['v*']", False),
+        ("on:\n  push:\n    tags-ignore: ['v*']", False),
+        ("on: [schedule, workflow_dispatch]", False),
+    ],
+)
+@pytest.mark.parametrize(
+    "other_job",
+    [
+        "  test:\n    runs-on: x\n",
+        "  other:\n    name: test\n",
+        # These report their plain name when they are skipped.
+        "  test:\n    strategy:\n      matrix:\n        os: [a]\n",
+        "  test:\n    uses: ./.github/workflows/x.yml\n",
+    ],
+)
+def test_names_shared_with_workflows_that_are_not_ci(
+    tmp_path: Path, on: str, shared: bool, other_job: str
+) -> None:
+    ci = _job("    runs-on: x\n  lint:\n    runs-on: x\n")
+    # The second job's name cannot be read, which must not hide the first one.
+    other = f"name: Other\n{on}\njobs:\n  bad:\n    name: ${{{{ x }}}}\n{other_job}"
+    result = _discover(tmp_path, ci, other)
+    assert _names(result) == (["lint"] if shared else ["test", "lint"])
+    assert result.workflow_names == ("CI",)
+    reasons = [item.reason for item in result.unresolved if item.workflow_file == "w0.yml"]
+    assert reasons == (["2 jobs can report a check named 'test': w0.yml, w1.yml"] if shared else [])
+
+
+@pytest.mark.parametrize("char", ["\u00a0", "\x85", "\u2028", "\x0b", "\x0c", "\u3000"])
+def test_unusual_whitespace_is_not_interpreted(tmp_path: Path, char: str) -> None:
+    result = _discover(tmp_path, _job(f"    name: a{char}b\n  lint:\n    x: y\n"))
+    assert (result.workflow_names, result.checks) == ((), ())
+    (item,) = result.unresolved
+    assert (item.job_id, "whitespace" in item.reason) == ("", True)
 
 
 @pytest.mark.parametrize(
@@ -305,10 +367,17 @@ def _fake_linear(
     def fake_open(self: UrllibLinearClient, req: Any) -> _Response:
         payload = json.loads(req.data)
         calls.append(payload)
+        # Like the real API, answer only with the fields the query asks for.
+        requested = set(re.findall(r"^\s*(\w+)$", payload["query"], re.MULTILINE))
+
+        def select(node: Any) -> Any:
+            return node and {key: value for key, value in node.items() if key in requested}
+
         if "viewer" in payload["query"]:
-            data: dict[str, Any] = {"viewer": viewer}
+            data: dict[str, Any] = {"viewer": select(viewer)}
         else:
-            data = {"workflowStates": {"nodes": states, "pageInfo": {"hasNextPage": False}}}
+            nodes = [select(state) for state in states]
+            data = {"workflowStates": {"nodes": nodes, "pageInfo": {"hasNextPage": False}}}
         return _Response(json.dumps({"data": data}).encode())
 
     monkeypatch.setattr(UrllibLinearClient, "_open", fake_open)

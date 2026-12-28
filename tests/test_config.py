@@ -11,6 +11,7 @@ from recursion_foundry_ci.config import (
     ConfigError,
     config_warnings,
     hitl_tracker_conflict,
+    jira_label_problem,
     load_config,
     parse_config,
 )
@@ -435,9 +436,6 @@ JIRA_FULL = {
 }
 
 
-JIRA_TRACKER = {"tracker": {"backend": "jira"}, "labels": {"ready_for_work": "ready-for-work"}}
-
-
 def _jira_config(**overrides: object) -> dict[str, object]:
     return {"checks": {"required": ["Guardrails"]}, "jira": {**JIRA_FULL, **overrides}}  # type: ignore[dict-item]
 
@@ -457,7 +455,7 @@ def test_jira_defaults_when_section_omitted() -> None:
 
 
 def test_jira_section_parses_fully_and_serializes() -> None:
-    cfg = parse_config({**_jira_config(), **JIRA_TRACKER})
+    cfg = parse_config({**_jira_config(), "tracker": {"backend": "jira"}})
     assert cfg.jira.base_url == "https://jira.example.com"
     assert cfg.jira.project_key == "REC"
     assert cfg.jira.worker_author_id == "5b8a1f2c0d9e4f6a7b8c9d0e"
@@ -485,7 +483,7 @@ def test_jira_unknown_keys_rejected() -> None:
 
 
 def test_jira_required_fields_when_backend_jira() -> None:
-    base = {"checks": {"required": ["Guardrails"]}, **JIRA_TRACKER}
+    base = {"checks": {"required": ["Guardrails"]}, "tracker": {"backend": "jira"}}
     with pytest.raises(ConfigError, match=r"\[jira\]\.base_url is required"):
         parse_config(base)
     with pytest.raises(ConfigError, match=r"\[jira\]\.project_key is required"):
@@ -606,7 +604,7 @@ def test_jira_base_url_normalizes() -> None:
 
 
 def test_jira_worker_author_id_validation() -> None:
-    base = {"checks": {"required": ["Guardrails"]}, **JIRA_TRACKER}
+    base = {"checks": {"required": ["Guardrails"]}, "tracker": {"backend": "jira"}}
     ok_jira = {
         "base_url": "https://jira.example.com",
         "project_key": "REC",
@@ -742,10 +740,6 @@ def _example_with_jira_block_enabled() -> dict[str, object]:
 
 def test_example_jira_block_uncommented_parses_against_schema() -> None:
     raw = _example_with_jira_block_enabled()
-    # The example keeps the GitHub/Linear default, which its comments tell Jira users to change.
-    with pytest.raises(ConfigError, match=r"\[labels\]\.ready_for_work must not contain spaces"):
-        parse_config(raw)
-    raw["labels"]["ready_for_work"] = "ready-for-work"  # type: ignore[index]
     cfg = parse_config(raw)
     assert cfg.tracker.backend == "jira"
     assert cfg.jira.base_url == "https://jira.example.com"
@@ -838,34 +832,38 @@ def test_identical_worker_and_reviewer_logins_rejected(bots: dict[str, str]) -> 
         parse_config({"checks": {"required": ["Guardrails"]}, "bots": bots})
 
 
+def _label_problem(labels: dict[str, object], **tracker: object) -> str | None:
+    raw = {
+        **_jira_config(),
+        "tracker": {"backend": "jira", **tracker},
+        "labels": {"ready_for_work": "ready-for-work", **labels},
+    }
+    return jira_label_problem(parse_config(raw))
+
+
 @pytest.mark.parametrize("name", ["ready_for_work", "ai_pr", "needs_human", "workflow_changes"])
-def test_jira_rejects_labels_it_cannot_store(name: str) -> None:
-    def config(value: str) -> dict[str, object]:
-        labels = {"ready_for_work": "ready-for-work", name: value}
-        return {**_jira_config(), "tracker": {"backend": "jira"}, "labels": labels}
-
-    with pytest.raises(ConfigError, match=rf"\[labels\]\.{name} .*Use a name like 'My-label'"):
-        parse_config(config("My label"))
-    with pytest.raises(ConfigError, match=rf"\[labels\]\.{name} must be at most 255 characters"):
-        parse_config(config("x" * 256))
-    parse_config(config("x" * 255))
-    # Other trackers accept the same label.
-    parse_config({**config("My label"), "tracker": {"backend": "github"}})
+def test_jira_label_problem(name: str) -> None:
+    # Jira also refuses other whitespace, such as a no-break space.
+    for value in ("My label", "My\u00a0label", "My\nlabel"):
+        problem = _label_problem({name: value})
+        assert problem and problem.startswith(f"[labels].{name} must not contain spaces")
+        assert "Use a name like 'My-label'" in problem
+        assert problem.isprintable()
+        assert _label_problem({name: value}, backend="github") is None
+    assert "must be at most 255 characters" in (_label_problem({name: "x" * 256}) or "")
+    assert _label_problem({name: "x" * 255}) is None
 
 
-def test_jira_allows_spaces_in_labels_it_never_receives() -> None:
-    labels = {
-        "ready_for_work": "ready-for-work",
+def test_jira_label_problem_ignores_labels_jira_never_receives() -> None:
+    labels: dict[str, object] = {
         "review_requested": "review requested",
         "review_pending": "review pending",
         "container_labels": ["big epic"],
         "approved": "ai approved",
     }
-    raw = {**_jira_config(), "labels": labels}
-    parse_config({**raw, "tracker": {"backend": "jira"}})
+    assert _label_problem(labels) is None
     # W4 adds `approved` to the Jira issue only when it mirrors the PR lifecycle.
-    with pytest.raises(ConfigError, match=r"\[labels\]\.approved must not contain spaces"):
-        parse_config({**raw, "tracker": {"backend": "jira", "mirror_pr_lifecycle": True}})
+    assert "[labels].approved" in (_label_problem(labels, mirror_pr_lifecycle=True) or "")
 
 
 def _tracker_config(backend: str, **sections: dict[str, object]) -> dict[str, object]:
@@ -890,12 +888,19 @@ def test_hitl_tracker_conflict(backend: str) -> None:
     # `github_comment` is the default, so leaving out [hitl] conflicts as well.
     config = parse_config(_tracker_config(backend))
     message = hitl_tracker_conflict(config)
-    assert message and "Set [hitl].backend to slack" in message and backend in message
+    assert message and message.startswith('[hitl].backend = "github_comment" does not work')
+    assert f'[tracker].backend = "{backend}"' in message
+    assert "or override it with the HITL_BACKEND repository variable" in message
     assert hitl_tracker_conflict(config, hitl_backend="slack") is None
 
+    # The message names the setting in effect. Unsetting it helps only if the file is fine.
+    message = hitl_tracker_conflict(config, hitl_backend="github_comment")
+    assert message and message.startswith('RF_CI_HITL_BACKEND = "github_comment" does not work')
+    assert "unset" not in message
     slack = parse_config(_tracker_config(backend, hitl={"backend": "slack"}))
     assert hitl_tracker_conflict(slack) is None
-    assert hitl_tracker_conflict(slack, hitl_backend="github_comment") is not None
+    message = hitl_tracker_conflict(slack, hitl_backend="github_comment")
+    assert message and 'or unset it to use [hitl].backend = "slack"' in message
 
     assert hitl_tracker_conflict(parse_config(_tracker_config("github"))) is None
 
@@ -932,4 +937,5 @@ def test_shipped_configs_have_no_pitfalls() -> None:
     for name in (".agentic-ci.toml", ".agentic-ci.qa.toml", ".agentic-ci.example.toml"):
         config = load_config(root / name)
         assert hitl_tracker_conflict(config) is None, name
+        assert jira_label_problem(config) is None, name
         assert config_warnings(config) == (), name
