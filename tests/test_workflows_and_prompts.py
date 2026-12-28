@@ -3622,6 +3622,14 @@ def test_w5_waits_for_unfinished_checks_before_it_reads_the_pr(
     assert ids.index("pr") < steps.index(step) < ids.index("preflight") < ids.index("ci")
     assert not _eval_if(step["if"], {"steps.pr.outputs.skip": "true"})
     assert _eval_if(step["if"], {"steps.pr.outputs.skip": "false"})
+    # An API error or a long poll timeout must not skip the steps that clear a stale approval.
+    assert step["continue-on-error"] is True
+    preflight_env = steps[ids.index("preflight")]["env"]
+    assert step["env"] == {
+        **preflight_env,
+        "RUN_SHA": "${{ steps.pr.outputs.run_sha }}",
+        "LABEL_APPROVED": "${{ steps.cfg.outputs.label_approved }}",
+    }
 
     log = tmp_path / "log"
     pr = {"head_sha": "sha-1", "proceed": True, "reason": "ok", **preflight}

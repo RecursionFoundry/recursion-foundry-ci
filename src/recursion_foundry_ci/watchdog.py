@@ -160,7 +160,15 @@ def _is_after_cutoff(ts_str: str | None, cutoff: datetime) -> bool:
     return dt is not None and dt > cutoff
 
 
-def _has_active_workflow_runs(runs: Sequence[dict[str, Any]], cutoff: datetime) -> bool:
+# An unfinished run or check counts as activity for this long. A job waits at most 24 hours
+# for a self-hosted runner, so an older one most likely waits for a person's approval or for
+# an app that never answers.
+UNFINISHED_LIMIT = timedelta(hours=24)
+
+
+def _has_active_workflow_runs(
+    runs: Sequence[dict[str, Any]], cutoff: datetime, unfinished_cutoff: datetime
+) -> bool:
     # `waiting`/`requested`/`pending`/`action_required` are live runner states
     # (queued jobs waiting on runners or approvals) — treat them as active so the
     # watchdog never flags a PR whose CI simply has not been picked up yet.
@@ -174,19 +182,26 @@ def _has_active_workflow_runs(runs: Sequence[dict[str, Any]], cutoff: datetime) 
     }
     for run in runs:
         status = str(run.get("status") or "").lower()
-        if status in active_statuses:
+        updated = run.get("updated_at") or run.get("created_at")
+        if status in active_statuses and (
+            not updated or _is_after_cutoff(updated, unfinished_cutoff)
+        ):
             return True
         if status == "completed" and _is_after_cutoff(run.get("updated_at"), cutoff):
             return True
     return False
 
 
-def _has_active_check_runs(check_runs: Sequence[dict[str, Any]], cutoff: datetime) -> bool:
+def _has_active_check_runs(
+    check_runs: Sequence[dict[str, Any]], cutoff: datetime, unfinished_cutoff: datetime
+) -> bool:
     """Check-run recency on head is the proxy for W5 (`workflow_run`) activity."""
     for run in check_runs:
         status = str(run.get("status") or "").lower()
         if status != "completed":
-            return True
+            started = run.get("started_at")
+            if not started or _is_after_cutoff(started, unfinished_cutoff):
+                return True
         ts = run.get("completed_at") or run.get("started_at")
         if _is_after_cutoff(ts if isinstance(ts, str) else None, cutoff):
             return True
@@ -610,8 +625,9 @@ def evaluate_watchdog_candidate(
             linked_issue_id=linked_issue_id,
         )
 
-    runs_active = _has_active_workflow_runs(workflow_runs, cutoff)
-    checks_active = _has_active_check_runs(check_runs, cutoff)
+    unfinished_cutoff = min(cutoff, current_time - UNFINISHED_LIMIT)
+    runs_active = _has_active_workflow_runs(workflow_runs, cutoff, unfinished_cutoff)
+    checks_active = _has_active_check_runs(check_runs, cutoff, unfinished_cutoff)
     events_active = _has_active_label_events(issue_events, config.labels.loop_labels, cutoff)
 
     # W4 only starts once the approval is submitted, so give it the grace window too.

@@ -172,6 +172,8 @@ jobs:
       # The caller's concurrency group ends the wait early when CI completes again.
       - name: Wait for required checks that are still running
         if: steps.pr.outputs.skip != 'true'
+        # The wait decides nothing. If it fails or times out, the steps below still run.
+        continue-on-error: true
         timeout-minutes: 35
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -358,7 +360,7 @@ jobs:
           steps.gate-state.outputs.awaiting_fix == 'true'
         run: echo "::notice::The reviewer already requested changes on this commit. Push a fix, or add the ${{ steps.cfg.outputs.label_review_requested }} label to review it again."
 
-      # Nothing to fix yet. If the checks never finish, W6 flags the PR.
+      # Nothing to fix yet. If the checks never finish, W6 flags the PR after a day.
       - name: Explain why unfinished checks get no CI fix
         if: >-
           steps.gate-state.outputs.process_ci == 'true' &&

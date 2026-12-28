@@ -81,6 +81,8 @@ class GitHubClient(Protocol):
 
     def list_check_runs(self, repo: str, ref: str) -> list[dict[str, Any]]: ...
 
+    def list_check_suites(self, repo: str, ref: str) -> list[dict[str, Any]]: ...
+
     def get_commit(self, repo: str, sha: str) -> dict[str, Any]: ...
 
     def list_workflow_runs(
@@ -406,6 +408,12 @@ class UrllibGitHubClient:
         return self._paginate_list(
             f"repos/{repo}/commits/{_encode_path_segment(ref)}/check-runs",
             envelope_key="check_runs",
+        )
+
+    def list_check_suites(self, repo: str, ref: str) -> list[dict[str, Any]]:
+        return self._paginate_list(
+            f"repos/{repo}/commits/{_encode_path_segment(ref)}/check-suites",
+            envelope_key="check_suites",
         )
 
     def get_commit(self, repo: str, sha: str) -> dict[str, Any]:

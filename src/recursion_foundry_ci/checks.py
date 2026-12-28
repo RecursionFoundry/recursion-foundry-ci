@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import functools
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from recursion_foundry_ci.config import ChecksConfig
@@ -76,98 +75,98 @@ def _concluded(run: dict[str, Any], conclusion: str) -> bool:
     return run.get("status") == "completed" and run.get("conclusion") == conclusion
 
 
-def _run_url(run: dict[str, Any]) -> str:
-    return str(run.get("html_url") or run.get("details_url") or f"check run {run.get('id')}")
+def _takes_over(new: dict[str, Any], old: dict[str, Any]) -> bool:
+    """True if workflow run `new` takes the place of workflow run `old` (rules 2 and 3)."""
+    if new is old or new["workflow_id"] != old["workflow_id"]:
+        return False
 
+    def created(run: dict[str, Any]) -> tuple[str, int]:
+        return (str(run.get("created_at") or ""), run["check_suite_id"])
 
-def _run_that_may_start_check(
-    name: str, skipped: Sequence[dict[str, Any]], check_runs: Sequence[dict[str, Any]]
-) -> dict[str, Any] | None:
-    """Find an unfinished workflow run that has yet to reach the job `name`.
-
-    GitHub creates no check run for a job until the jobs it `needs` are done. Until then
-    a skipped run from a label event is the only run with this name. Another suite of the
-    same workflow is recognised by a job name that also occurs next to the skipped run.
-    """
-    has_name = {_suite_id(run) for run in skipped}
-    siblings = {run.get("name") for run in check_runs if _suite_id(run) in has_name}
-    for run in check_runs:
-        if (
-            run.get("status") != "completed"
-            and run.get("name") in siblings
-            and _suite_id(run) not in has_name
-        ):
-            return run
-    return None
+    if new["event"] == old["event"] and created(new) > created(old):
+        return True
+    # The run that cancelled `old` need not be the newer one: GitHub can create two
+    # simultaneous runs in either order. It cannot have ended before `old` was created.
+    return _concluded(old, "cancelled") and (
+        new.get("status") != "completed"
+        or str(new.get("updated_at") or "") >= str(old.get("created_at") or "")
+    )
 
 
 def _evaluate_check(
     name: str,
     check_runs: Sequence[dict[str, Any]],
     green_set: set[str],
-    workflow_by_suite: Callable[[], dict[int, tuple[Any, Any]]],
+    workflow_runs: dict[int, dict[str, Any]],
 ) -> SingleCheckStatus:
-    """Decide one required check. See "Duplicate check names" in docs/architecture.md."""
+    """Decide one required check. `workflow_runs` is keyed by check suite.
+
+    Every result with this name must be green, except results that no longer count:
+    1. A re-run replaces the earlier attempt. GitHub already leaves that one out.
+    2. A newer run of the same workflow and event replaces a failure. The check is pending
+       while that run has not reached the job yet.
+    3. If the failure is in a cancelled run, any run of the same workflow replaces it that
+       was still going when the cancelled one was created, or came later.
+    4. A skipped result counts only if nothing else is left. A run that skipped the job
+       does not replace a failure. It does replace a cancelled result, unless the whole
+       run was skipped.
+    5. A cancelled run replaces another only with a green result.
+    """
 
     def is_failed(run: dict[str, Any]) -> bool:
         return run.get("status") == "completed" and run.get("conclusion") not in green_set
 
-    # A re-run stays in its check suite; every other workflow run has its own.
-    by_suite: dict[int, dict[str, Any]] = {}
-    for run in sorted(check_runs, key=_check_run_sort_key):
-        if run.get("name") == name:
-            by_suite[_suite_id(run)] = run
-    if not by_suite:
+    named = [run for run in check_runs if run.get("name") == name]
+    if not named:
         return SingleCheckStatus(name, "missing", "", False, False, False)
+    by_suite: dict[int, list[dict[str, Any]]] = {}
+    for run in named:
+        by_suite.setdefault(_suite_id(run), []).append(run)
 
-    # A skipped run says nothing about the code, so any other run outweighs it.
-    results = [run for run in by_suite.values() if not _concluded(run, "skipped")]
-    if not results:
-        starter = _run_that_may_start_check(name, list(by_suite.values()), check_runs)
-        if starter is not None:
-            note = f"skipped so far, but this run may still start it: {_run_url(starter)}"
-            return SingleCheckStatus(name, "pending", "", False, False, False, note)
-        results = [max(by_suite.values(), key=_check_run_sort_key)]
+    def replaces(new: dict[str, Any], result: dict[str, Any]) -> bool:
+        new_results = by_suite.get(new["check_suite_id"], [])
+        ran = [run for run in new_results if not _concluded(run, "skipped")]
+        if _concluded(new, "cancelled"):
+            return bool(ran) and not any(map(is_failed, ran))
+        if ran:
+            return True
+        if new_results:
+            return _concluded(result, "cancelled") and not _concluded(new, "skipped")
+        return new.get("status") != "completed"
 
-    # `cancel-in-progress` cancels a run in favour of one that starts later.
-    last_start = max(
-        (_check_run_sort_key(run) for run in results if not _concluded(run, "cancelled")),
-        default=("", 0),
-    )
-    results = [
-        run
-        for run in results
-        if not _concluded(run, "cancelled") or _check_run_sort_key(run) > last_start
-    ]
-
-    def is_replaced(run: dict[str, Any]) -> bool:
-        """A later run of the same workflow and event, e.g. after close and reopen."""
-        later = [
-            other
-            for other in results
-            if _suite_id(other) > _suite_id(run)
-            and _check_run_sort_key(other) > _check_run_sort_key(run)
-        ]
-        if not is_failed(run) or not later:
-            return False
-        workflows = workflow_by_suite()
-        workflow = workflows.get(_suite_id(run))
-        return workflow is not None and any(
-            workflows.get(_suite_id(other)) == workflow for other in later
+    def counts(result: dict[str, Any]) -> bool:
+        old = workflow_runs.get(_suite_id(result))
+        if old is None or not is_failed(result):
+            return True
+        return not any(
+            _takes_over(new, old) and replaces(new, result) for new in workflow_runs.values()
         )
 
-    results = [run for run in results if not is_replaced(run)]
+    # GitHub creates no check run for a job until the jobs it `needs` are done.
+    workflows = {workflow_runs[s]["workflow_id"] for s in by_suite if s in workflow_runs}
+    not_there_yet = [
+        run
+        for suite, run in workflow_runs.items()
+        if run.get("status") != "completed"
+        and suite not in by_suite
+        and run["workflow_id"] in workflows
+    ]
+    results = [run for run in named if counts(run)] + not_there_yet
+    results = [run for run in results if not _concluded(run, "skipped")] or results
 
-    # All remaining runs must be green. Report a failure before an unfinished run.
+    # Report a failure before an unfinished run, because it is final.
     unfinished = [run for run in results if run.get("status") != "completed"]
     candidates = [run for run in results if is_failed(run)] or unfinished or results
     decisive = max(candidates, key=_check_run_sort_key)
     status = str(decisive.get("status") or "missing")
     is_complete = status == "completed"
     is_green = is_complete and not is_failed(decisive)
+    url = decisive.get("html_url") or f"check suite {_suite_id(decisive)}"
     note = ""
-    if len(by_suite) > 1 and not is_green:
-        note = f"{len(by_suite)} runs have this name, this one blocks: {_run_url(decisive)}"
+    if any(decisive is run for run in not_there_yet):
+        note = f"a workflow run has not reached this job yet: {url}"
+    elif len(named) > 1 and not is_green:
+        note = f"{len(named)} runs have this name, this one blocks: {url}"
     return SingleCheckStatus(
         name=name,
         status=status,
@@ -187,9 +186,8 @@ def evaluate_checks(
 ) -> CheckEvaluation:
     """Evaluate a snapshot of GitHub check-runs against `required_checks`.
 
-    `load_workflow_runs` returns the commit's workflow runs. It is called at most once,
-    and only if a check failed and a later run has the same name. A run it does not
-    return replaces nothing, so the failure stands.
+    `load_workflow_runs` returns the commit's workflow runs. It is called only if they
+    can change the outcome. A failure whose workflow run it does not return stands.
     """
     if not required_checks:
         # Fail closed: an empty required-checks set must never evaluate as green.
@@ -199,25 +197,60 @@ def evaluate_checks(
             any_failed=False,
             checks=(),
         )
-
-    @functools.cache
-    def workflow_by_suite() -> dict[int, tuple[Any, Any]]:
-        return {
-            run["check_suite_id"]: (run["workflow_id"], run["event"])
-            for run in load_workflow_runs()
-            if run.get("check_suite_id") and run.get("workflow_id") and run.get("event")
-        }
-
     green_set = set(green_conclusions)
-    checks = tuple(
-        _evaluate_check(name, check_runs, green_set, workflow_by_suite) for name in required_checks
-    )
-    return CheckEvaluation(
-        all_complete=all(check.is_complete for check in checks),
-        all_green=all(check.is_green for check in checks),
-        any_failed=any(check.is_failed for check in checks),
-        checks=checks,
-    )
+
+    def evaluate(workflow_runs: dict[int, dict[str, Any]]) -> CheckEvaluation:
+        checks = tuple(
+            _evaluate_check(name, check_runs, green_set, workflow_runs) for name in required_checks
+        )
+        return CheckEvaluation(
+            all_complete=all(check.is_complete for check in checks),
+            all_green=all(check.is_green for check in checks),
+            any_failed=any(check.is_failed for check in checks),
+            checks=checks,
+        )
+
+    evaluation = evaluate({})
+    # Workflow runs can replace a failure, or show that a skipped job may still run. While
+    # another check is unfinished, the outcome is "pending" with or without a skipped one.
+    if evaluation.any_failed or (
+        evaluation.all_green
+        and any(
+            run.get("name") in required_checks and _concluded(run, "skipped") for run in check_runs
+        )
+    ):
+        workflow_runs = load_workflow_runs()
+        return evaluate({r["check_suite_id"]: r for r in workflow_runs if r.get("check_suite_id")})
+    return evaluation
+
+
+def _workflow_runs_from_suites(
+    suites: Sequence[dict[str, Any]], check_runs: Sequence[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Stand-in for workflow runs when the token may not read them.
+
+    Every workflow run has a check suite, but that names neither workflow nor event. Suites
+    that share a job name are taken for the same workflow, and each for a different event,
+    so that rule 2 never replaces a failure.
+    """
+    suites_by_name: dict[Any, set[int]] = {}
+    for run in check_runs:
+        suites_by_name.setdefault(run.get("name"), set()).add(_suite_id(run))
+    workflow_of: dict[int, int] = {}
+    for number, sharing in enumerate(suites_by_name.values()):
+        merged = {workflow_of[suite] for suite in sharing if suite in workflow_of}
+        sharing = sharing | {suite for suite, known in workflow_of.items() if known in merged}
+        workflow_of.update(dict.fromkeys(sharing, number))
+    return [
+        {
+            **suite,
+            "check_suite_id": suite["id"],
+            "workflow_id": workflow_of[suite["id"]],
+            "event": suite["id"],
+        }
+        for suite in suites
+        if suite["id"] in workflow_of and (suite.get("app") or {}).get("slug") == "github-actions"
+    ]
 
 
 def evaluate_checks_live(
@@ -233,9 +266,10 @@ def evaluate_checks_live(
             return client.list_workflow_runs(repo, head_sha=ref, per_page=100)
         except GitHubAPIError as exc:
             # W2-W5 tokens have no `actions: read`, which private repositories require.
-            if exc.status_code in (403, 404):
-                return []
-            raise
+            # If this was a rate limit instead, the next request fails too.
+            if exc.status_code not in (403, 404):
+                raise
+            return _workflow_runs_from_suites(client.list_check_suites(repo, ref), runs)
 
     runs = client.list_check_runs(repo, ref)
     return evaluate_checks(
@@ -259,19 +293,21 @@ def wait_for_checks(
     """
     deadline = monotonic() + checks_config.poll_timeout_seconds
     while True:
-        evaluation = evaluate_checks_live(client, repo, ref, checks_config)
-        if evaluation.any_failed or evaluation.all_green:
-            return evaluation
-
-        now = monotonic()
-        if now >= deadline:
-            return CheckEvaluation(
-                all_complete=evaluation.all_complete,
-                all_green=False,
-                any_failed=evaluation.any_failed,
-                checks=evaluation.checks,
-                timed_out=True,
-            )
+        try:
+            evaluation = evaluate_checks_live(client, repo, ref, checks_config)
+        except GitHubAPIError as exc:
+            # A network or server error must not end a long wait. Asking again does not help
+            # against a missing permission, and GitHub forbids it after a rate limit.
+            is_transient = exc.status_code is None or exc.status_code >= 500
+            now = monotonic()
+            if not is_transient or now >= deadline:
+                raise
+        else:
+            if evaluation.any_failed or evaluation.all_green:
+                return evaluation
+            now = monotonic()
+            if now >= deadline:
+                return replace(evaluation, timed_out=True)
 
         sleep_for = min(float(checks_config.poll_interval_seconds), max(0.0, deadline - now))
         if sleep_for > 0:
