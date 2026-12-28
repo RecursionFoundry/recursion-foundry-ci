@@ -260,6 +260,21 @@ CI, OTHER = 1, 2
             id="label-while-a-run-waits-for-approval",
         ),
         pytest.param(
+            [(1, CI, PR, 1, "startup_failure"), (2, CI, PR, 2, "skipped")],
+            [(2, "skipped")],
+            "pending",
+            "pending",
+            id="label-after-a-run-that-could-not-start",
+        ),
+        # Neither of two overlapping runs that ended early takes the place of the other.
+        pytest.param(
+            [(1, CI, PUSH, 1, "cancelled"), (2, CI, PR, 2, "cancelled"), (3, CI, PR, 3, "skipped")],
+            [(3, "skipped")],
+            "pending",
+            "pending",
+            id="two-runs-cancelled-before-the-job-registers",
+        ),
+        pytest.param(
             [(1, CI, PR, 1, "cancelled"), (2, CI, PR, 2, "success")],
             [(2, "skipped")],
             "green",
@@ -456,6 +471,57 @@ CI, OTHER = 1, 2
             "pending",
             id="superseded-just-now",
         ),
+        # The push run is being cancelled: its job is done, but an `always()` job still runs.
+        pytest.param(
+            [(1, CI, PUSH, 1, "in_progress"), (2, CI, PR, 2, "success")],
+            [(1, "cancelled"), (2, "success")],
+            "pending",
+            "pending",
+            id="cancelled-run-still-ending",
+        ),
+        pytest.param(
+            [(1, CI, PUSH, 1, "in_progress"), (2, CI, PR, 2, "in_progress")],
+            [(1, "cancelled")],
+            "pending",
+            "pending",
+            id="cancelled-run-still-ending-and-the-next-has-not-reached-the-job",
+        ),
+        # No other run can take its place, so waiting for the end changes nothing.
+        pytest.param(
+            [(1, CI, PR, 1, "in_progress")],
+            [(1, "cancelled")],
+            "red",
+            "red",
+            id="timeout-in-a-run-that-still-goes",
+        ),
+        pytest.param(
+            [(1, CI, PR, 1, "in_progress"), (2, CI, PR, 2, "skipped")],
+            [(1, "cancelled"), (2, "skipped")],
+            "red",
+            "red",
+            id="label-cancels-a-run-still-ending",
+        ),
+        pytest.param(
+            [(1, CI, PUSH, 1, "in_progress"), (2, CI, PR, 2, "in_progress")],
+            [(1, "cancelled"), (2, "cancelled")],
+            "red",
+            "red",
+            id="both-cancelled-and-still-ending",
+        ),
+        pytest.param(
+            [(1, CI, PR, 1, "in_progress"), (2, OTHER, PR, 2, "success")],
+            [(1, "cancelled"), (2, "success")],
+            "red",
+            "pending",
+            id="cancelled-run-still-ending-other-workflow",
+        ),
+        pytest.param(
+            [(1, CI, PUSH, 1, "in_progress"), (2, CI, PR, 2, "success")],
+            [(1, "failure"), (2, "success")],
+            "red",
+            "red",
+            id="failed-in-a-run-that-still-goes",
+        ),
         # A pass stands while another run has yet to reach the job, but it does not hide
         # a newer failure that this run replaces.
         pytest.param(
@@ -531,6 +597,50 @@ def test_runs_with_the_same_name(
         assert _outcome(evaluate_checks_live(fake_client, "org/repo", "sha", config)) == expected
         fake_client.errors["list_workflow_runs"] = GitHubAPIError("no", status_code=403)
         assert _outcome(evaluate_checks_live(fake_client, "org/repo", "sha", config)) == private
+
+
+@pytest.mark.parametrize("result", ["cancelled", "failure"])
+@pytest.mark.parametrize(
+    ("ends_as", "expected"), [("cancelled", "green"), ("failure", "red"), (None, "pending")]
+)
+def test_failure_in_a_run_that_is_being_cancelled(
+    result: str, ends_as: str | None, expected: str
+) -> None:
+    """Whether another run replaces it is open until the run has ended.
+
+    A summary job reports `failure` when the jobs it `needs` were cancelled.
+    """
+    ending = _workflow_run(1, CI, PUSH, 1, "in_progress")
+    if ends_as:
+        ending |= {"status": "completed", "conclusion": ends_as}
+    runs = [ending, _workflow_run(2, CI, PR, 2, "success")]
+    checks = [_run(1, result), _run(1, "cancelled", "Unit"), _run(2, "success")]
+    evaluation = evaluate_checks(checks, ("Tests",), load_workflow_runs=runs.copy)
+    assert _outcome(evaluation) == expected
+    if expected == "pending":
+        assert evaluation.details_text() == (
+            "Tests=in_progress (another run may take the place of this one once it has ended: "
+            "https://github.com/org/repo/1/job/0)"
+        )
+
+
+def test_a_pass_stands_while_another_run_is_being_cancelled() -> None:
+    runs = [_workflow_run(1, CI, PUSH, 1, "in_progress"), _workflow_run(2, CI, PR, 2, "success")]
+    checks = [_run(1, "skipped"), _run(1, "cancelled", "Unit"), _run(2, "success")]
+    evaluation = evaluate_checks(checks, ("Tests",), load_workflow_runs=runs.copy)
+    assert _outcome(evaluation) == "green"
+
+
+def test_reads_the_newest_100_workflow_runs(fake_client: FakeGitHubClient) -> None:
+    others = [_workflow_run(n, OTHER, PR, 1, "success") for n in range(10, 108)]
+    fake_client.workflow_runs_by_sha["sha"] = [
+        *others,
+        _workflow_run(2, CI, PR, 2, "success"),
+        _workflow_run(1, CI, PR, 1, "failure"),
+    ]
+    fake_client.check_runs["sha"] = [_run(1, "failure"), _run(2, "success")]
+    config = ChecksConfig(required=("Tests",))
+    assert _outcome(evaluate_checks_live(fake_client, "org/repo", "sha", config)) == "green"
 
 
 def test_a_failure_never_disappears_without_a_result() -> None:

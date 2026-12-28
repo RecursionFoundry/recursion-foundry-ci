@@ -172,7 +172,7 @@ jobs:
       # The caller's concurrency group ends the wait early when CI completes again.
       - name: Wait for required checks that are still running
         if: steps.pr.outputs.skip != 'true'
-        # The wait decides nothing. If it fails or times out, the steps below still run.
+        # Nothing below relies on this step. If it fails or times out, W5 carries on.
         continue-on-error: true
         timeout-minutes: 35
         env:
@@ -200,12 +200,23 @@ jobs:
           if jq -e '.all_green or .any_failed' <<< "$CHECKS" >/dev/null; then
             exit 0
           fi
-          # Hold the runner only for a PR that W5 would act on. An approved PR counts,
-          # because its approval may be for an older commit.
+          # Hold the runner only for a PR that W5 would act on now.
           PREFLIGHT="$(rf-ci --config "$RF_CI_CONFIG" preflight-pr --repo "$GH_REPO" --pr "$PR_NUMBER")"
-          if ! jq -e --arg sha "$RUN_SHA" --arg approved "blocked_label:${LABEL_APPROVED}" \
-            '.head_sha == $sha and (.proceed or .reason == $approved)' <<< "$PREFLIGHT" >/dev/null; then
+          GATE="$(rf-ci --config "$RF_CI_CONFIG" decide-ci-gate \
+            --repo "$GH_REPO" \
+            --pr "$PR_NUMBER" \
+            --run-sha "$RUN_SHA" \
+            --preflight-proceed "$(jq -r '.proceed' <<< "$PREFLIGHT")" \
+            --preflight-reason "$(jq -r '.reason' <<< "$PREFLIGHT")" \
+            --preflight-head-sha "$(jq -r '.head_sha' <<< "$PREFLIGHT")" \
+            --preflight-labels "$(jq -c '.labels' <<< "$PREFLIGHT")")"
+          if ! jq -e '.process_ci' <<< "$GATE" >/dev/null; then
             exit 0
+          fi
+          # A stale approval must not stay on the PR while its new commit turns green. If
+          # this fails, do not wait: the clearing step below tries again right away.
+          if jq -e '.has_approved and .approved_stale' <<< "$GATE" >/dev/null; then
+            gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${LABEL_APPROVED}" --method DELETE >/dev/null
           fi
           echo "No required check failed, but some are not finished. Waiting for them."
           evaluate --wait

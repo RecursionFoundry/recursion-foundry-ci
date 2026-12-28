@@ -21,6 +21,7 @@ from recursion_foundry_ci.config import (
     LabelsConfig,
     LinearConfig,
     PrAdmissionConfig,
+    load_config,
 )
 from recursion_foundry_ci.preflight import check_pr_preflight
 from recursion_foundry_ci.prompts import PromptRenderError, render_prompt
@@ -3585,31 +3586,52 @@ def _checks_json(all_green: bool, any_failed: bool) -> str:
 
 
 @pytest.mark.parametrize(
-    ("checks", "exit_code", "preflight", "waits", "succeeds"),
+    ("checks", "exit_code", "pr", "gh_exit_code", "actions", "succeeds"),
     [
-        pytest.param(_checks_json(True, False), 0, {}, False, True, id="green"),
-        pytest.param(_checks_json(False, True), 1, {}, False, True, id="red"),
-        pytest.param(_checks_json(False, False), 1, {}, True, True, id="unfinished"),
-        pytest.param("", 2, {}, False, False, id="outage"),
+        pytest.param(_checks_json(True, False), 0, {}, 0, [], True, id="green"),
+        pytest.param(_checks_json(False, True), 1, {}, 0, [], True, id="red"),
+        pytest.param(_checks_json(False, False), 1, {}, 0, ["wait"], True, id="unfinished"),
+        pytest.param("", 2, {}, 0, [], False, id="outage"),
         pytest.param(
-            _checks_json(False, False), 1, {"head_sha": "new"}, False, True, id="outdated-run"
+            _checks_json(False, False), 1, {"head": "new"}, 0, [], True, id="outdated-run"
+        ),
+        pytest.param(_checks_json(False, False), 1, {"labels": []}, 0, [], True, id="not-admitted"),
+        pytest.param(
+            _checks_json(False, False),
+            1,
+            {"labels": ["ai-pr", "ai-approved"], "approved": "old"},
+            0,
+            ["clear", "wait"],
+            True,
+            id="stale-approval",
         ),
         pytest.param(
             _checks_json(False, False),
             1,
-            {"proceed": False, "reason": "not_admitted:missing_label"},
+            {"labels": ["ai-pr", "ai-approved"], "approved": "sha-1"},
+            0,
+            [],
+            True,
+            id="valid-approval",
+        ),
+        pytest.param(
+            _checks_json(False, False),
+            1,
+            {"labels": ["ai-pr", "ai-approved", "needs-human"], "approved": "old"},
+            0,
+            [],
+            True,
+            id="needs-human",
+        ),
+        # The label must not stay on during the wait. The clearing step tries again.
+        pytest.param(
+            _checks_json(False, False),
+            1,
+            {"labels": ["ai-pr", "ai-approved"], "approved": "old"},
+            1,
+            ["clear"],
             False,
-            True,
-            id="not-admitted",
-        ),
-        # The approval may be for an older commit. W5 decides that after the wait.
-        pytest.param(
-            _checks_json(False, False),
-            1,
-            {"proceed": False, "reason": "blocked_label:lgtm"},
-            True,
-            True,
-            id="approved",
+            id="label-not-cleared",
         ),
     ],
 )
@@ -3617,8 +3639,9 @@ def test_w5_waits_for_unfinished_checks_before_it_reads_the_pr(
     tmp_path: Path,
     checks: str,
     exit_code: int,
-    preflight: dict[str, Any],
-    waits: bool,
+    pr: dict[str, Any],
+    gh_exit_code: int,
+    actions: list[str],
     succeeds: bool,
 ) -> None:
     steps = _reusable_steps("reusable-ci-review-gate.yml")
@@ -3629,7 +3652,7 @@ def test_w5_waits_for_unfinished_checks_before_it_reads_the_pr(
     assert ids.index("pr") < steps.index(step) < ids.index("preflight") < ids.index("ci")
     assert not _eval_if(step["if"], {"steps.pr.outputs.skip": "true"})
     assert _eval_if(step["if"], {"steps.pr.outputs.skip": "false"})
-    # An API error or a long poll timeout must not skip the steps that clear a stale approval.
+    # An API error or a long poll timeout must not skip the steps below.
     assert step["continue-on-error"] is True
     preflight_env = steps[ids.index("preflight")]["env"]
     assert step["env"] == {
@@ -3638,32 +3661,69 @@ def test_w5_waits_for_unfinished_checks_before_it_reads_the_pr(
         "LABEL_APPROVED": "${{ steps.cfg.outputs.label_approved }}",
     }
 
+    # The checks and `gh` are stubs. The preflight and the gate decision are the real ones.
+    reviewer = load_config(REPO_ROOT / ".agentic-ci.toml").bots.reviewer_login
+    review = {
+        "id": 1,
+        "user": {"login": reviewer},
+        "state": "APPROVED",
+        "commit_id": pr.get("approved"),
+        "submitted_at": "2026-10-01T02:00:00Z",
+    }
+    head = {"ref": "feature/x", "sha": pr.get("head", "sha-1"), "repo": {"full_name": "org/repo"}}
+    pull = {
+        "number": 1,
+        "state": "open",
+        "user": {"login": "octocat"},
+        "labels": [{"name": name} for name in pr.get("labels", ["ai-pr"])],
+        "head": head,
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+    }
     log = tmp_path / "log"
-    pr = {"head_sha": "sha-1", "proceed": True, "reason": "ok", **preflight}
-    stub = tmp_path / "rf-ci"
-    stub.write_text(
-        f"""#!/bin/bash
-echo "$*" >> "{log}"
-case "$*" in
-  *preflight-pr*) echo '{json.dumps(pr)}' ;;
-  *) echo '{checks}'; exit {exit_code} ;;
-esac
+    stubs = {
+        "rf-ci": f"""#!{sys.executable}
+import sys
+sys.path[:0] = [{str(REPO_ROOT)!r}, {str(REPO_ROOT / "src")!r}]
+from recursion_foundry_ci.cli import run_cli
+from tests.conftest import FakeGitHubClient
+if "evaluate-checks" in sys.argv:
+    print(*sys.argv[1:], file=open({str(log)!r}, "a"))
+    print({checks!r})
+    sys.exit({exit_code})
+client = FakeGitHubClient()
+client.prs[1] = {pull!r}
+client.reviews[1] = {[review] if "approved" in pr else []!r}
+client.commits["sha-1"] = {{"commit": {{"committer": {{"date": "2026-10-01T01:00:00Z"}}}}}}
+sys.exit(run_cli(sys.argv[1:], client=client))
 """,
-        encoding="utf-8",
-    )
-    stub.chmod(0o755)
+        "gh": f"""#!/bin/bash
+echo "$*" >> "{log}"
+exit {gh_exit_code}
+""",
+    }
+    for name, text in stubs.items():
+        (tmp_path / name).write_text(text, encoding="utf-8")
+        (tmp_path / name).chmod(0o755)
+    config = str(REPO_ROOT / ".agentic-ci.toml")
     env = dict.fromkeys(step["env"], "x") | {
         "PATH": f"{tmp_path}:{os.environ['PATH']}",
-        "RF_CI_CONFIG": "cfg",
+        "RF_CI_CONFIG": config,
         "GH_REPO": "org/repo",
+        "PR_NUMBER": "1",
         "RUN_SHA": "sha-1",
-        "LABEL_APPROVED": "lgtm",
+        "LABEL_APPROVED": "ai-approved",
     }
     result = subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True, text=True)
     assert (result.returncode == 0) is succeeds, result.stderr
-    calls = log.read_text(encoding="utf-8").splitlines()
-    assert calls[0] == "--config cfg evaluate-checks --repo org/repo --ref sha-1"
-    assert (calls[-1] == f"{calls[0]} --wait") is waits
+    evaluate = f"--config {config} evaluate-checks --repo org/repo --ref sha-1"
+    calls = {
+        "clear": "api repos/org/repo/issues/1/labels/ai-approved --method DELETE",
+        "wait": f"{evaluate} --wait",
+    }
+    assert log.read_text(encoding="utf-8").splitlines() == [
+        evaluate,
+        *(calls[action] for action in actions),
+    ]
 
 
 def test_w5_job_has_time_for_the_wait_and_the_worker() -> None:

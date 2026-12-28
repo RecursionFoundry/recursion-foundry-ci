@@ -91,7 +91,7 @@ def _takes_over(new: dict[str, Any], old: dict[str, Any]) -> bool:
         return True
     # The run that cancelled `old` need not be the newer one: GitHub can create two
     # simultaneous runs in either order. It cannot have ended before `old` was created.
-    return _concluded(old, "cancelled") and (
+    return old.get("conclusion") == "cancelled" and (
         new.get("status") != "completed"
         or str(new.get("updated_at") or "") >= str(old.get("created_at") or "")
     )
@@ -118,6 +118,8 @@ def _evaluate_check(
     6. If only skipped results are left, the check is pending while a run of the workflow
        has yet to reach the job. It is missing if a run ended before it reached the job,
        unless a run that did its work came instead.
+    7. A run that is being cancelled reports some jobs before it has finished. If rule 3
+       would replace a failure in it after that, the check is pending until then.
     """
 
     def is_failed(run: dict[str, Any]) -> bool:
@@ -133,7 +135,7 @@ def _evaluate_check(
     def replaces(new: dict[str, Any], result: dict[str, Any]) -> bool:
         new_results = by_suite.get(new["check_suite_id"], [])
         ran = [run for run in new_results if not _concluded(run, "skipped")]
-        if _concluded(new, "cancelled"):
+        if new.get("conclusion") == "cancelled":
             return bool(ran) and not any(map(is_failed, ran))
         if ran:
             return True
@@ -189,12 +191,32 @@ def _evaluate_check(
     unfinished = [run for run in results if run.get("status") != "completed"]
     candidates = [run for run in results if is_failed(run)] or unfinished or results
     decisive = max(candidates, key=_check_run_sort_key)
+
+    # A cancelled job alone does not show that its run is being cancelled: it may have timed
+    # out, or another job of its matrix failed. So the result is open until the run has ended.
+    has_cancelled_job = {_suite_id(run) for run in check_runs if _concluded(run, "cancelled")}
+    if_cancelled = {
+        suite: {**run, "conclusion": "cancelled"}
+        if run.get("status") != "completed" and suite in has_cancelled_job
+        else run
+        for suite, run in workflow_runs.items()
+    }
+    is_open = (
+        is_failed(decisive)
+        and if_cancelled != workflow_runs
+        and not _evaluate_check(name, check_runs, green_set, if_cancelled).is_failed
+    )
+    if is_open:
+        decisive = {**decisive, "status": "in_progress", "conclusion": ""}
+
     status = str(decisive.get("status") or "missing")
     is_complete = status == "completed"
     is_green = is_complete and not is_failed(decisive)
     url = decisive.get("html_url") or f"check suite {_suite_id(decisive)}"
     note = ""
-    if any(decisive is run for run in not_there_yet):
+    if is_open:
+        note = f"another run may take the place of this one once it has ended: {url}"
+    elif any(decisive is run for run in not_there_yet):
         note = f"a workflow run has not reached this job yet: {url}"
     elif status == "missing":
         note = f"a workflow run ended before it reached this job: {url}"
