@@ -16,6 +16,7 @@ import pytest
 
 from recursion_foundry_ci.config import (
     DEPENDENCY_BOT_LOGINS,
+    ChecksConfig,
     Config,
     LabelsConfig,
     LinearConfig,
@@ -3519,6 +3520,7 @@ def test_w5_worker_only_touches_prs_that_opted_in(
     red = {
         "steps.gate-state.outputs.process_ci": "true",
         "steps.ci.outputs.all_green": "false",
+        "steps.ci.outputs.any_failed": "true",
     }
     assert _eval_if(budget["if"], {**values, **red})
     allowed_expr = budget["env"]["FIXES_ALLOWED"].removeprefix("${{ ").removesuffix(" }}")
@@ -3549,6 +3551,114 @@ def test_w5_worker_only_touches_prs_that_opted_in(
     assert not _steps_that_run(name, {**values, **red}) & after_budget
     ran = _steps_that_run(name, {**values, **red, "steps.budget.outputs.run_fix": "true"})
     assert "Run worker agent to fix failing CI" in ran
+
+
+def test_w5_only_fixes_a_check_that_failed(sample_config: Config) -> None:
+    name = "reusable-ci-review-gate.yml"
+    names = [str(s.get("name")) for s in _reusable_steps(name)]
+    evaluate = names.index("Evaluate required CI checks at head SHA")
+    values = _preflight_values(sample_config, "label", "ai-pr")
+    values["steps.gate-state.outputs.process_ci"] = "true"
+
+    def ran(all_green: str, any_failed: str) -> set[str]:
+        ci = {
+            "steps.ci.outputs.all_green": all_green,
+            "steps.ci.outputs.any_failed": any_failed,
+        }
+        return _steps_that_run(name, {**values, **ci}) & set(names[evaluate + 1 :])
+
+    explain = "Explain why unfinished checks get no CI fix"
+    assert ran("false", "false") == {explain}
+    assert ran("false", "true") == {"Decide CI remediation budget when a check failed"}
+    assert ran("true", "false") == {"Request automated review when required checks are green"}
+
+
+def _checks_json(all_green: bool, any_failed: bool) -> str:
+    return json.dumps({"all_green": all_green, "any_failed": any_failed})
+
+
+@pytest.mark.parametrize(
+    ("checks", "exit_code", "preflight", "waits", "succeeds"),
+    [
+        pytest.param(_checks_json(True, False), 0, {}, False, True, id="green"),
+        pytest.param(_checks_json(False, True), 1, {}, False, True, id="red"),
+        pytest.param(_checks_json(False, False), 1, {}, True, True, id="unfinished"),
+        pytest.param("", 2, {}, False, False, id="outage"),
+        pytest.param(
+            _checks_json(False, False), 1, {"head_sha": "new"}, False, True, id="outdated-run"
+        ),
+        pytest.param(
+            _checks_json(False, False),
+            1,
+            {"proceed": False, "reason": "not_admitted:missing_label"},
+            False,
+            True,
+            id="not-admitted",
+        ),
+        # The approval may be for an older commit. W5 decides that after the wait.
+        pytest.param(
+            _checks_json(False, False),
+            1,
+            {"proceed": False, "reason": "blocked_label:lgtm"},
+            True,
+            True,
+            id="approved",
+        ),
+    ],
+)
+def test_w5_waits_for_unfinished_checks_before_it_reads_the_pr(
+    tmp_path: Path,
+    checks: str,
+    exit_code: int,
+    preflight: dict[str, Any],
+    waits: bool,
+    succeeds: bool,
+) -> None:
+    steps = _reusable_steps("reusable-ci-review-gate.yml")
+    names = [str(s.get("name")) for s in steps]
+    step = steps[names.index("Wait for required checks that are still running")]
+    # The head and labels may change during the wait, so everything else comes after it.
+    ids = [s.get("id") for s in steps]
+    assert ids.index("pr") < steps.index(step) < ids.index("preflight") < ids.index("ci")
+    assert not _eval_if(step["if"], {"steps.pr.outputs.skip": "true"})
+    assert _eval_if(step["if"], {"steps.pr.outputs.skip": "false"})
+
+    log = tmp_path / "log"
+    pr = {"head_sha": "sha-1", "proceed": True, "reason": "ok", **preflight}
+    stub = tmp_path / "rf-ci"
+    stub.write_text(
+        f"""#!/bin/bash
+echo "$*" >> "{log}"
+case "$*" in
+  *preflight-pr*) echo '{json.dumps(pr)}' ;;
+  *) echo '{checks}'; exit {exit_code} ;;
+esac
+""",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    env = dict.fromkeys(step["env"], "x") | {
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "RF_CI_CONFIG": "cfg",
+        "GH_REPO": "org/repo",
+        "RUN_SHA": "sha-1",
+        "LABEL_APPROVED": "lgtm",
+    }
+    result = subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True, text=True)
+    assert (result.returncode == 0) is succeeds, result.stderr
+    calls = log.read_text(encoding="utf-8").splitlines()
+    assert calls[0] == "--config cfg evaluate-checks --repo org/repo --ref sha-1"
+    assert (calls[-1] == f"{calls[0]} --wait") is waits
+
+
+def test_w5_job_has_time_for_the_wait_and_the_worker() -> None:
+    (job,) = _load_yaml_if_available(WORKFLOWS_DIR / "reusable-ci-review-gate.yml")["jobs"].values()
+    steps = {s.get("name"): s for s in job["steps"]}
+    wait = steps["Wait for required checks that are still running"]["timeout-minutes"]
+    worker = steps["Run worker agent to fix failing CI"]["timeout-minutes"]
+    # The step limit must not cut off the default poll timeout.
+    assert wait * 60 > ChecksConfig().poll_timeout_seconds
+    assert job["timeout-minutes"] >= wait + worker + 30
 
 
 @pytest.mark.parametrize(

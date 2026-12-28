@@ -432,6 +432,7 @@ def _waits_for_author(
     repo: str,
     get_issue_events: Callable[[], Sequence[dict[str, Any]]],
     get_check_runs: Callable[[], Sequence[dict[str, Any]]],
+    get_workflow_runs: Callable[[], Sequence[dict[str, Any]]],
 ) -> bool:
     """True when W3 and W5 may not push to this PR and its author has work to do.
 
@@ -445,7 +446,10 @@ def _waits_for_author(
     if signature not in (STUCK_NO_VERDICT, STUCK_CHANGES_REQUESTED, STUCK_OUTDATED_APPROVAL):
         return False
     checks = evaluate_checks(
-        get_check_runs(), config.checks.required, config.checks.green_conclusions
+        get_check_runs(),
+        config.checks.required,
+        config.checks.green_conclusions,
+        get_workflow_runs,
     )
     if checks.any_failed or checks.all_green:
         return checks.any_failed
@@ -575,6 +579,7 @@ def evaluate_watchdog_candidate(
         repo=repo,
         get_issue_events=lambda: issue_events,
         get_check_runs=lambda: check_runs,
+        get_workflow_runs=lambda: workflow_runs,
     ):
         return WatchdogCandidateEvaluation(
             pr_number=pr_number,
@@ -849,6 +854,7 @@ def run_watchdog_scan(
             signature = _stuck_signature(verdict, labels, head_sha, config, w4_installed=True)
             issue_events: list[dict[str, Any]] | None = None
             check_runs: list[dict[str, Any]] | None = None
+            sha_workflow_runs: list[dict[str, Any]] | None = None
 
             # Bound to this iteration and called before the next one starts.
             def load_issue_events(number: int = pr_number) -> list[dict[str, Any]]:
@@ -862,6 +868,12 @@ def run_watchdog_scan(
                 if check_runs is None:
                     check_runs = client.list_check_runs(repo, sha)
                 return check_runs
+
+            def load_workflow_runs(sha: str = head_sha) -> list[dict[str, Any]]:
+                nonlocal sha_workflow_runs
+                if sha_workflow_runs is None:
+                    sha_workflow_runs = client.list_workflow_runs(repo, head_sha=sha, per_page=100)
+                return sha_workflow_runs
 
             w3_installed = not _may_rest_without_w3(
                 signature, labels, reviews, config
@@ -879,6 +891,7 @@ def run_watchdog_scan(
                 repo=repo,
                 get_issue_events=load_issue_events,
                 get_check_runs=load_check_runs,
+                get_workflow_runs=load_workflow_runs,
             ):
                 waiting = "waiting_for_author"
             if waiting:
@@ -920,7 +933,7 @@ def run_watchdog_scan(
                 )
                 continue
 
-            workflow_runs = client.list_workflow_runs(repo, head_sha=head_sha, per_page=30)
+            workflow_runs = load_workflow_runs()
             if not workflow_runs and branch:
                 workflow_runs = client.list_workflow_runs(repo, branch=branch, per_page=30)
 

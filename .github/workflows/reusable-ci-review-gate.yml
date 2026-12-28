@@ -100,7 +100,8 @@ jobs:
       # shipped default. Consumed via `--config "$RF_CI_CONFIG"` (rf-ci also
       # honors $RF_CI_CONFIG natively when --config is omitted).
       RF_CI_CONFIG: ${{ format('_control_plane/{0}', vars.RF_CI_CONFIG_PATH || '.agentic-ci.toml') }}
-    timeout-minutes: 180
+    # Up to 35 minutes waiting for checks, 150 for the worker, and the steps around them.
+    timeout-minutes: 215
     # Defense-in-depth same-repo fork-PR gate (mirrors the caller gate so
     # external consumers that omit the caller `if:` still fail closed).
     if: >-
@@ -164,6 +165,48 @@ jobs:
             echo "run_sha=${RUN_SHA}"
             echo "run_url=${RUN_URL}"
           } >> "$GITHUB_OUTPUT"
+
+      # A required check can still be running in another workflow run, such as the one
+      # for the `push` event, whose completion does not start W5. Waiting here, before
+      # the preflight, means every decision below reads the PR as it is after the wait.
+      # The caller's concurrency group ends the wait early when CI completes again.
+      - name: Wait for required checks that are still running
+        if: steps.pr.outputs.skip != 'true'
+        timeout-minutes: 35
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # For the linked-issue lookup of preflight-pr, as in the next step.
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+          PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
+          RUN_SHA: ${{ steps.pr.outputs.run_sha }}
+          LABEL_APPROVED: ${{ steps.cfg.outputs.label_approved }}
+        run: |
+          set -euo pipefail
+          evaluate() {
+            local code=0
+            CHECKS="$(rf-ci --config "$RF_CI_CONFIG" evaluate-checks --repo "$GH_REPO" --ref "$RUN_SHA" "$@")" || code=$?
+            # Exit 1 means that the checks are not green.
+            if [ "$code" -gt 1 ]; then
+              echo "::error::evaluate-checks failed unexpectedly (exit ${code})" >&2
+              exit 1
+            fi
+          }
+
+          evaluate
+          if jq -e '.all_green or .any_failed' <<< "$CHECKS" >/dev/null; then
+            exit 0
+          fi
+          # Hold the runner only for a PR that W5 would act on. An approved PR counts,
+          # because its approval may be for an older commit.
+          PREFLIGHT="$(rf-ci --config "$RF_CI_CONFIG" preflight-pr --repo "$GH_REPO" --pr "$PR_NUMBER")"
+          if ! jq -e --arg sha "$RUN_SHA" --arg approved "blocked_label:${LABEL_APPROVED}" \
+            '.head_sha == $sha and (.proceed or .reason == $approved)' <<< "$PREFLIGHT" >/dev/null; then
+            exit 0
+          fi
+          echo "No required check failed, but some are not finished. Waiting for them."
+          evaluate --wait
 
       - name: Live-API PR preflight guard (admission, terminal labels, workflow-changes)
         id: preflight
@@ -315,11 +358,23 @@ jobs:
           steps.gate-state.outputs.awaiting_fix == 'true'
         run: echo "::notice::The reviewer already requested changes on this commit. Push a fix, or add the ${{ steps.cfg.outputs.label_review_requested }} label to review it again."
 
-      - name: Decide CI remediation budget when checks are not green
+      # Nothing to fix yet. If the checks never finish, W6 flags the PR.
+      - name: Explain why unfinished checks get no CI fix
+        if: >-
+          steps.gate-state.outputs.process_ci == 'true' &&
+          steps.ci.outputs.all_green != 'true' &&
+          steps.ci.outputs.any_failed != 'true'
+        env:
+          CI_DETAILS: ${{ steps.ci.outputs.details }}
+        run: |
+          echo "::notice::No required check failed, but some are missing or not finished, so W5 does nothing."
+          printf '%s\n' "$CI_DETAILS"
+
+      - name: Decide CI remediation budget when a check failed
         id: budget
         if: >-
           steps.gate-state.outputs.process_ci == 'true' &&
-          steps.ci.outputs.all_green != 'true'
+          steps.ci.outputs.any_failed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ steps.pr.outputs.pr_number }}

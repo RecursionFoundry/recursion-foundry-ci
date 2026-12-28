@@ -2306,6 +2306,40 @@ def test_watchdog_review_only_uses_configured_green_conclusions(
     assert cand.reason == "waiting_for_author"
 
 
+def test_watchdog_review_only_reopened_pr_no_longer_waits_for_its_author(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    """W6 can read workflow runs, so it sees that the reopened PR replaced the failure."""
+    fake_client.prs[1] = {**_open_pr(1), "mergeable": True}
+    failed, passed = _checks("failure"), _checks("success")
+    for suite, checks in ((1, failed), (2, passed)):
+        for check in checks:
+            check |= {"id": suite, "check_suite": {"id": suite}}
+    fake_client.check_runs["sha-1"] = failed + passed
+    # More runs than the 30 that W6 used to read; the oldest are listed last.
+    runs = [{"check_suite_id": n, "workflow_id": n, "event": "push"} for n in range(100, 140)]
+    runs += [{"check_suite_id": n, "workflow_id": 1, "event": "pull_request"} for n in (2, 1)]
+    fake_client.workflow_runs_by_sha["sha-1"] = [
+        {**run, "status": "completed", "updated_at": OLD_TS} for run in runs
+    ]
+    config = _capped(sample_config, 5, mode="same_repo")
+    report = run_watchdog_scan(fake_client, "org/repo", config, now=NOW)
+    assert report.flagged_prs == (1,)
+    assert fake_client.workflow_run_queries == [("sha-1", None)]
+
+
+def test_watchdog_flags_pr_whose_required_check_never_registers(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    """W5 only reports this, so W6 has to pick it up."""
+    fake_client.prs[1] = _open_pr(1, "ai-pr")
+    fake_client.check_runs["sha-1"] = _checks("success")[:1]
+    config = _capped(sample_config, 5)
+    required = replace(config.checks, required=("Unit Tests", "Never Registers"))
+    config = replace(config, checks=required)
+    assert run_watchdog_scan(fake_client, "org/repo", config, now=NOW).flagged_prs == (1,)
+
+
 def test_watchdog_authors_mode_expects_fixes_for_allowed_authors(
     fake_client: FakeGitHubClient, sample_config: Config
 ) -> None:
