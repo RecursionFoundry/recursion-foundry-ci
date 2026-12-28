@@ -253,13 +253,14 @@ jobs:
       # W5 does this where it is installed. Preflight rejects a PR with this label,
       # so commits pushed after an approval would never be reviewed.
       - name: Clear outdated ai-approved label (no Worker App)
+        id: rounds
         if: env.HAS_WORKER_APP != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ steps.ctx.outputs.pr_number }}
         run: |
           set -euo pipefail
-          STATE="$(rf-ci --config "$RF_CI_CONFIG" review-state \
+          STATE="$(rf-ci --config "$RF_CI_CONFIG" --github-output "$GITHUB_OUTPUT" review-state \
             --repo "$GH_REPO" --pr "$PR_NUMBER" --check-stale-approved)"
           STALE="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["approved_label_stale"])' <<< "$STATE")"
           if [ "$STALE" = "True" ]; then
@@ -386,6 +387,43 @@ jobs:
             --reason "W2: PR conflicts with the base branch" >/dev/null || true
           rf-ci --config "$RF_CI_CONFIG" hitl-notify \
             "W2: PR #${PR_NUMBER} conflicts with the base branch. Human conflict resolution required." \
+            --repo "$GH_REPO" --issue "$PR_NUMBER" || true
+          exit 1
+
+      # W3 enforces the limit where it is installed. A review that someone requests still runs.
+      - name: Stop automatic reviews at the round limit (no Worker App)
+        if: >-
+          env.HAS_WORKER_APP != 'true' &&
+          steps.preflight.outputs.proceed == 'true' &&
+          steps.rounds.outputs.round_limit_reached == 'true' &&
+          github.event_name != 'workflow_dispatch' &&
+          github.event.label.name != 'ai-review-requested'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ steps.ctx.outputs.pr_number }}
+          ROUNDS: ${{ steps.rounds.outputs.bot_changes_requested_rounds }}
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+          LINKED_ISSUE_ID: ${{ steps.preflight.outputs.linked_issue_id }}
+          RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          HITL_WEBHOOK_URL: ${{ secrets.HITL_WEBHOOK_URL }}
+          PR_URL: ${{ steps.ctx.outputs.pr_url }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_needs_human }}"
+          gh pr comment "$PR_NUMBER" \
+            --body "The automated reviewer has requested changes ${ROUNDS} times, so new commits are no longer reviewed automatically. Please review this PR yourself. For one more automated review, remove \`${{ steps.cfg.outputs.label_needs_human }}\` (from the linked issue too, if set there), then add \`${{ steps.cfg.outputs.label_review_requested }}\`."
+          rf-ci --config "$RF_CI_CONFIG" tracker-mirror-outcome \
+            --issue "$LINKED_ISSUE_ID" --outcome needs-human \
+            --pr "$PR_NUMBER" --pr-url "$PR_URL" \
+            --reason "The automated review loop reached its round limit (${ROUNDS} bot changes-requested rounds)" >/dev/null || true
+          rf-ci --config "$RF_CI_CONFIG" hitl-notify \
+            "PR #${PR_NUMBER} escalated after ${ROUNDS} bot review rounds. Human review required." \
             --repo "$GH_REPO" --issue "$PR_NUMBER" || true
           exit 1
 
@@ -628,13 +666,17 @@ jobs:
           if [ "$PRIMARY_OUTCOME" = "success" ]; then
             EXIT_CODE=0
           fi
-          rf-ci --config "$RF_CI_CONFIG" --github-output "$GITHUB_OUTPUT" \
-            decide-no-verdict \
-            --repo "$GH_REPO" \
-            --pr "$PR_NUMBER" \
-            --head-sha "$HEAD_SHA" \
-            --primary-exit-code "$EXIT_CODE" \
-            --after-review-id "$BASELINE_REVIEW_ID"
+          CMD=(rf-ci --config "$RF_CI_CONFIG" --github-output "$GITHUB_OUTPUT"
+            decide-no-verdict
+            --repo "$GH_REPO"
+            --pr "$PR_NUMBER"
+            --head-sha "$HEAD_SHA"
+            --primary-exit-code "$EXIT_CODE"
+            --after-review-id "$BASELINE_REVIEW_ID")
+          if [ "$HAS_WORKER_APP" != "true" ]; then
+            CMD+=(--no-worker-app)
+          fi
+          "${CMD[@]}"
 
       # Tier 1 free in-job retry when primary reviewer exited 0 without posting a verdict on an unchanged head.
       - name: Run reviewer agent (Tier 1 in-job retry)
@@ -820,7 +862,7 @@ jobs:
           Run: ${RUN_URL}"
                 exit 0
               fi
-              echo "No live verdict for ${HEAD_SHA}, but the PR left the review loop (${REASON}); nothing to retry."
+              echo "No live verdict for ${HEAD_SHA}, and nothing to retry (${REASON})."
               ;;
 
             escalate)

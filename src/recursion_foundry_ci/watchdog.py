@@ -52,7 +52,8 @@ W4_WORKFLOW_FILE = "pr-approved.yml"
 # Likewise for W3: under another name, a PR with requested changes and a leftover
 # `ai-review-pending` counts as waiting for its author.
 W3_WORKFLOW_FILE = "address-feedback.yml"
-# Without W3 and W5 nothing pushes fixes, so every PR waits for its author.
+# If neither this nor W3 is found under its filename, nothing pushes fixes, so every PR
+# waits for its author, except the worker's own.
 W5_WORKFLOW_FILE = "ci-review-gate.yml"
 
 # Starts the line that only approval-problem flag comments contain.
@@ -99,7 +100,7 @@ class WatchdogCandidateEvaluation:
     # What is wrong with the approval, for the flag comment and notification;
     # "" for the CHANGES_REQUESTED and no-verdict signatures.
     approval_problem: str = ""
-    # W3 and W5 may not push to this PR, so its author needs to know how to go on.
+    # W3 and W5 do not push to this PR, so its author needs to know how to go on.
     review_only: bool = False
 
     def to_dict(self) -> dict[str, Any]:
@@ -434,7 +435,7 @@ def _waits_for_author(
     repo: str,
     get_issue_events: Callable[[], Sequence[dict[str, Any]]],
     get_check_runs: Callable[[], Sequence[dict[str, Any]]],
-    fixers_installed: Callable[[], bool],
+    fixers_installed: Callable[[], bool] = lambda: True,
 ) -> bool:
     """True when W3 and W5 do not push to this PR and its author has work to do.
 
@@ -446,8 +447,17 @@ def _waits_for_author(
         and _author_has_work(
             pr_data, signature, reviews, head_sha, config, get_issue_events, get_check_runs
         )
-        and not (is_pr_admitted(pr_data, config, repo).fixes_allowed and fixers_installed())
+        and not (
+            is_pr_admitted(pr_data, config, repo).fixes_allowed
+            # The worker bot does nothing by itself, so its PR never waits for it.
+            and (_is_worker_pr(pr_data, config) or fixers_installed())
+        )
     )
+
+
+def _is_worker_pr(pr_data: dict[str, Any], config: Config) -> bool:
+    author = str((pr_data.get("user") or {}).get("login") or "")
+    return author.lower() == config.bots.worker_login.lower()
 
 
 def _author_has_work(
@@ -498,7 +508,6 @@ def evaluate_watchdog_candidate(
     config: Config,
     w4_installed: bool = True,
     w3_installed: bool = True,
-    fixers_installed: bool = True,
     now: datetime | None = None,
 ) -> WatchdogCandidateEvaluation:
     """Pure W6 evaluation for a single candidate PR."""
@@ -595,7 +604,6 @@ def evaluate_watchdog_candidate(
         repo=repo,
         get_issue_events=lambda: issue_events,
         get_check_runs=lambda: check_runs,
-        fixers_installed=lambda: fixers_installed,
     ):
         return WatchdogCandidateEvaluation(
             pr_number=pr_number,
@@ -786,6 +794,9 @@ def run_watchdog_scan(
             raise state
         return state
 
+    def fixers_installed() -> bool:
+        return is_installed(W3_WORKFLOW_FILE) or is_installed(W5_WORKFLOW_FILE)
+
     for item in listing:
         raw_number = item.get("number") if isinstance(item, dict) else None
         try:
@@ -900,9 +911,7 @@ def run_watchdog_scan(
                 repo=repo,
                 get_issue_events=load_issue_events,
                 get_check_runs=load_check_runs,
-                fixers_installed=lambda: (
-                    is_installed(W3_WORKFLOW_FILE) or is_installed(W5_WORKFLOW_FILE)
-                ),
+                fixers_installed=fixers_installed,
             ):
                 waiting = "waiting_for_author"
             if waiting:
@@ -980,6 +989,10 @@ def run_watchdog_scan(
                             fetch_error=f"needs-human label mutation failed: {exc}",
                         )
                 if evaluation.should_notify:
+                    if not evaluation.review_only:
+                        # Only changes the wording, so a failed lookup must not stop the flag.
+                        with contextlib.suppress(GitHubAPIError):
+                            evaluation = replace(evaluation, review_only=not fixers_installed())
                     comment_body = format_watchdog_comment(evaluation, config, cutoff_iso)
                     try:
                         client.post_issue_comment(repo, pr_number, comment_body)

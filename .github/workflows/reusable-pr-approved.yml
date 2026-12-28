@@ -345,7 +345,7 @@ jobs:
           fi
 
           # Label removal and comment stay on GITHUB_TOKEN (non-triggering by design).
-          # The ai-approved POST uses the Worker App token so downstream merge policies
+          # The ai-approved POST uses the Worker App token, if there is one, so downstream merge policies
           # listening for pull_request: [labeled] actually fire (GITHUB_TOKEN suppresses
           # workflow triggers).
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_pending }}" --method DELETE 2>/dev/null || true
@@ -383,7 +383,7 @@ jobs:
             --silent; then
             echo "Dismissed bot approval review #${REVIEW_ID} (CI not green)."
           else
-            echo "::warning::Failed to dismiss review #${REVIEW_ID}; W5 staleness checks remain the backstop." >&2
+            echo "::warning::Failed to dismiss review #${REVIEW_ID}; W5 (if installed) and W6 remain the backstop." >&2
           fi
           NEXT=""
           if [ "$HAS_WORKER_APP" != "true" ]; then

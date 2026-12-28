@@ -3910,6 +3910,77 @@ def test_w2_reviews_commits_pushed_after_an_approval_without_w5(
     assert _removed(calls) == ({"ai-approved"} if stale else set())
 
 
+@pytest.mark.parametrize("has_app", ["true", "false"])
+def test_w2_tells_both_decisions_about_a_missing_worker_app(tmp_path: Path, has_app: str) -> None:
+    """Otherwise Tier 1 pays for a second review after W4 dismissed the first one."""
+    calls = _run_step(
+        tmp_path,
+        "reusable-pr-auto-review.yml",
+        "Evaluate Tier 1 no-verdict recovery decision",
+        HAS_WORKER_APP=has_app,
+    )
+    (call,) = calls
+    assert "--after-review-id baseline_review_id" in call
+    assert ("--no-worker-app" in call) is (has_app == "false")
+
+
+def test_w2_stays_quiet_when_w4_dismissed_the_verdict(tmp_path: Path) -> None:
+    decision = _decision(has_worker_app=False, blocked_by="verdict_dismissed")
+    env = {"HAS_WORKER_APP": "false", "RETRY_TOKEN": "", "HEAD_SHA": "sha-1"}
+    calls = _run_step(tmp_path, "reusable-pr-auto-review.yml", FINAL_STEP, decision, **env)
+    assert _added(calls) == [] and _comments(calls) == ""
+
+
+ROUND_LIMIT_STEP = "Stop automatic reviews at the round limit (no Worker App)"
+
+
+def test_w2_caps_only_automatic_reviews(tmp_path: Path, sample_config: Config) -> None:
+    steps = _reusable_steps("reusable-pr-auto-review.yml")
+    names = [s.get("name") for s in steps]
+    conflict = names.index("Escalate when PR conflicts with base branch")
+    assert conflict < names.index(ROUND_LIMIT_STEP) < names.index("Wait for required CI checks")
+
+    def capped(event: str = "pull_request_target", label: str = "", **changes: str) -> bool:
+        values = {
+            **_preflight_values(sample_config, "label", "ai-pr"),
+            "env.HAS_WORKER_APP": "false",
+            "github.event_name": event,
+            "github.event.label.name": label,
+            "steps.rounds.outputs.round_limit_reached": "true",
+            **{key.replace("__", "."): value for key, value in changes.items()},
+        }
+        return ROUND_LIMIT_STEP in _steps_that_run("reusable-pr-auto-review.yml", values)
+
+    assert capped()  # opened, pushed to, ...
+    assert capped(label="ai-pr")
+    assert not capped(label="ai-review-requested")
+    assert not capped(event="workflow_dispatch")
+    assert not capped(env__HAS_WORKER_APP="true")
+    assert not capped(steps__rounds__outputs__round_limit_reached="false")
+    assert not capped(steps__preflight__outputs__proceed="false")
+
+    # The outputs that the condition reads.
+    (state,) = [s for s in steps if s.get("id") == "rounds"]
+    calls = _run_step(
+        tmp_path,
+        "reusable-pr-auto-review.yml",
+        str(state["name"]),
+        json.dumps({"approved_label_stale": False}),
+    )
+    assert f"--github-output {tmp_path / 'out'} review-state" in calls[0]
+
+
+def test_w2_round_limit_hands_the_pr_to_a_human(tmp_path: Path) -> None:
+    calls = _run_step(tmp_path, "reusable-pr-auto-review.yml", ROUND_LIMIT_STEP, code=1, ROUNDS="7")
+    assert _added(calls) == ["github needs-human"]
+    text = _comments(calls)
+    assert "requested changes 7 times" in text
+    assert "remove `needs-human` (from the linked issue too" in text
+    assert "then add `ai-review-requested`" in text
+    assert any("hitl-notify PR #1 escalated after 7 bot review rounds" in c for c in calls)
+    assert any("tracker-mirror-outcome" in c and "--outcome needs-human" in c for c in calls)
+
+
 def _documented_auto_start_caller() -> Any:
     yaml = pytest.importorskip("yaml")
     text = (REPO_ROOT / "docs" / "architecture.md").read_text(encoding="utf-8")

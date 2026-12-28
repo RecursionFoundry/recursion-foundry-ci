@@ -2361,3 +2361,48 @@ def test_watchdog_without_w3_and_w5_every_pr_may_wait_for_its_author(
     assert flagged({"address-feedback.yml": "active"})
     # W5 alone still pushes CI fixes.
     assert flagged({"ci-review-gate.yml": "active"})
+
+
+@pytest.mark.parametrize(
+    ("workflows", "lookup_fails", "explained"),
+    [
+        ({}, False, True),
+        ({"address-feedback.yml": "active"}, False, False),
+        ({"ci-review-gate.yml": "active"}, False, False),
+        ({}, True, False),
+    ],
+)
+def test_watchdog_tells_every_author_how_to_restart_without_w3_and_w5(
+    fake_client: FakeGitHubClient,
+    sample_config: Config,
+    workflows: dict[str, str],
+    lookup_fails: bool,
+    explained: bool,
+) -> None:
+    fake_client.workflows = workflows
+    if lookup_fails:
+        fake_client.errors["is_workflow_active"] = GitHubAPIError("503", status_code=503)
+    fake_client.prs[1] = _open_pr(1, "ai-pr")
+    fake_client.check_runs["sha-1"] = GREEN
+    report = run_watchdog_scan(fake_client, "org/repo", sample_config, dry_run=False, now=NOW)
+    # The lookup only changes the wording, so its failure must not stop the flag.
+    assert (report.flagged_prs, report.fetch_errors) == ((1,), 0)
+    assert fake_client.added_labels == [("org/repo", 1, ["needs-human"])]
+    ((_, _, body),) = fake_client.posted_comments
+    assert ("then add `ai-review-requested`" in body) is explained
+
+
+@pytest.mark.parametrize("reviews", [[], CR_HEAD], ids=["ci-red", "changes-requested"])
+def test_watchdog_never_waits_for_the_worker_bot(
+    fake_client: FakeGitHubClient, sample_config: Config, reviews: list[dict[str, object]]
+) -> None:
+    """W3 and W5 may be renamed or disabled, and the bot does nothing without them."""
+    fake_client.workflows = {}
+    fake_client.prs = {
+        1: _open_pr(1, "ai-pr", author="CI-Worker[bot]"),
+        2: _open_pr(2, "ai-pr"),
+    }
+    fake_client.check_runs = {"sha-1": RED, "sha-2": RED}
+    fake_client.reviews[1] = reviews
+    report = run_watchdog_scan(fake_client, "org/repo", sample_config, now=NOW)
+    assert report.flagged_prs == (1,)
