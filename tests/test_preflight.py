@@ -1297,7 +1297,9 @@ ALL_MODES = (LABEL_MODE, AUTHORS_MODE, SAME_REPO_MODE)
         (AUTHORS_MODE, _admission_pr(author=None), "author_not_allowed:unknown"),
         (AUTHORS_MODE, _admission_pr(author=""), "author_not_allowed:unknown"),
         (SAME_REPO_MODE, _admission_pr(), "ok"),
-        (SAME_REPO_MODE, _admission_pr(author="dependabot[bot]"), "ok"),
+        (SAME_REPO_MODE, _admission_pr(author="Dependabot[bot]"), "dependency_bot:Dependabot[bot]"),
+        (SAME_REPO_MODE, _admission_pr(author="renovate[bot]"), "dependency_bot:renovate[bot]"),
+        (SAME_REPO_MODE, _admission_pr("ai-pr", author="dependabot[bot]"), "ok"),
         # A mode that bypassed parse_config must not admit unlabelled PRs.
         (PrAdmissionConfig(mode="bogus"), _admission_pr(), "missing_label:ai-pr"),
     ],
@@ -1369,13 +1371,103 @@ def test_pr_preflight_rejects_before_escalation_and_linked_issue_lookup(
     assert (res.head_ref, res.head_sha, res.is_fork) == ("agent/issue-42", "sha-1", is_fork)
 
 
-def test_pr_preflight_require_ai_pr_still_restricts_other_modes(
-    fake_client: FakeGitHubClient, sample_config: Config
-) -> None:
-    config = replace(sample_config, pr_admission=SAME_REPO_MODE)
-    fake_client.prs[1] = _admission_pr()
-    assert check_pr_preflight(fake_client, "org/repo", 1, config).proceed is True
+def _labeled(label: str, actor: str | None, event: str = "labeled") -> dict[str, object]:
+    return {
+        "event": event,
+        "label": {"name": label},
+        "actor": {"login": actor} if actor is not None else None,
+    }
 
-    res = check_pr_preflight(fake_client, "org/repo", 1, config, require_ai_pr=True)
-    assert (res.proceed, res.blocked, res.escalate) == (False, True, False)
-    assert res.reason == "missing_label:ai-pr"
+
+@pytest.mark.parametrize(
+    ("events", "fixes_allowed"),
+    [
+        ([_labeled("ai-pr", "octocat")], True),
+        ([_labeled("ai-pr", "ci-worker[bot]")], True),
+        ([_labeled("ai-pr", "CI-Reviewer[bot]")], False),
+        ([_labeled("ai-pr", "octocat"), _labeled("ai-pr", "ci-reviewer[bot]")], False),
+        ([_labeled("ai-pr", "ci-reviewer[bot]"), _labeled("ai-pr", "octocat")], True),
+        # Other events say nothing about who opted the PR in.
+        ([_labeled("ai-pr", "ci-reviewer[bot]"), _labeled("bug", "octocat")], False),
+        ([_labeled("ai-pr", "ci-reviewer[bot]"), _labeled("ai-pr", "me", "unlabeled")], False),
+        ([_labeled("ai-pr", None)], False),
+        ([], False),
+    ],
+)
+def test_reviewer_cannot_opt_a_pr_into_fixes(
+    fake_client: FakeGitHubClient,
+    sample_config: Config,
+    events: list[dict[str, object]],
+    fixes_allowed: bool,
+) -> None:
+    """In `same_repo` mode the reviewer reads untrusted PRs with a token that can label."""
+    config = replace(sample_config, pr_admission=SAME_REPO_MODE)
+    fake_client.prs[1] = _admission_pr("ai-pr")
+    fake_client.issue_events[1] = events
+    result = check_pr_preflight(fake_client, "org/repo", 1, config)
+    assert (result.proceed, result.fixes_allowed) == (True, fixes_allowed)
+
+    fake_client.errors["list_issue_events"] = GitHubAPIError("boom", status_code=500)
+    with pytest.raises(GitHubAPIError):
+        check_pr_preflight(fake_client, "org/repo", 1, config)
+    # The other modes review only PRs that were already opted in.
+    assert check_pr_preflight(fake_client, "org/repo", 1, sample_config).fixes_allowed is True
+
+
+@pytest.mark.parametrize(
+    ("policy", "pr", "admitted", "fixes_allowed"),
+    [
+        (LABEL_MODE, _admission_pr("ai-pr"), True, True),
+        (LABEL_MODE, _admission_pr(), False, False),
+        (AUTHORS_MODE, _admission_pr("ai-pr"), True, True),
+        (AUTHORS_MODE, _admission_pr(author="Copilot"), True, True),
+        (SAME_REPO_MODE, _admission_pr("ai-pr"), True, True),
+        (SAME_REPO_MODE, _admission_pr(), True, False),
+        (SAME_REPO_MODE, _admission_pr(author="dependabot[bot]"), False, False),
+        (SAME_REPO_MODE, _admission_pr("ai-pr", draft=True), False, False),
+    ],
+)
+def test_pr_preflight_allows_fixes_only_on_prs_that_opted_in(
+    fake_client: FakeGitHubClient,
+    sample_config: Config,
+    policy: PrAdmissionConfig,
+    pr: dict[str, object],
+    admitted: bool,
+    fixes_allowed: bool,
+) -> None:
+    """REC-102: `same_repo` reviews every PR but does not invite commits to them."""
+    config = replace(sample_config, pr_admission=policy)
+    fake_client.issue_events[1] = [_labeled("ai-pr", "octocat")]
+
+    def flags(*extra: str) -> tuple[bool, object, object]:
+        labels = [*pr["labels"], *({"name": name} for name in extra)]  # type: ignore[misc]
+        fake_client.prs[1] = {**pr, "labels": labels}
+        result = check_pr_preflight(fake_client, "org/repo", 1, config)
+        out = result.to_dict()
+        return result.proceed, out["admitted"], out["fixes_allowed"]
+
+    assert flags() == (admitted, admitted, fixes_allowed)
+    # A blocked PR still reports how it was admitted (W4 and W5 read it).
+    for label in ("needs-human", "ai-approved", "workflow-changes"):
+        assert flags(label) == (False, admitted, fixes_allowed)
+
+
+@pytest.mark.parametrize("with_tracker", [False, True])
+@pytest.mark.parametrize("label", ["workflow-changes", "needs-human"])
+def test_pr_preflight_blocked_by_linked_issue_reports_admission(
+    fake_client: FakeGitHubClient, sample_config: Config, label: str, with_tracker: bool
+) -> None:
+    """W4 ignores blocked approvals on PRs that preflight does not report as admitted."""
+    fake_client.prs[1] = _admission_pr("ai-pr", ref="agent/issue-42")
+    fake_client.issues[42] = {"number": 42, "state": "open", "labels": [{"name": label}]}
+    tracker = FakeIssueTrackerClient()
+    tracker.issues["42"] = make_tracker_issue("42", labels=(label,))
+    result = check_pr_preflight(
+        fake_client,
+        "org/repo",
+        1,
+        sample_config,
+        tracker_client=tracker if with_tracker else None,
+    )
+    assert "issue" in result.reason
+    assert (result.proceed, result.admitted, result.fixes_allowed) == (False, True, True)

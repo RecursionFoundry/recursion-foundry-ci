@@ -83,10 +83,16 @@ jobs:
     timeout-minutes: 15
     # Defense-in-depth same-repo fork-PR gate (mirrors the caller gate so
     # external consumers that omit the caller `if:` still fail closed).
+    # This event runs the workflow file from the PR itself, with this repository's
+    # secrets. So PRs without `ai-pr` need an admin's opt-in, and dependency bots
+    # always need the label: their unmerged action bumps would run here.
     if: >-
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.review.state == 'approved' &&
-      contains(github.event.pull_request.labels.*.name, 'ai-pr')
+      (contains(github.event.pull_request.labels.*.name, 'ai-pr') ||
+      (vars.RF_CI_REVIEW_UNLABELED_PRS == 'true' &&
+      github.event.pull_request.user.login != 'dependabot[bot]' &&
+      github.event.pull_request.user.login != 'renovate[bot]'))
     permissions:
       contents: read
       pull-requests: write
@@ -130,7 +136,7 @@ jobs:
             echo "is_bot_reviewer=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Live-API PR preflight guard (fork & ai-pr check)
+      - name: Live-API PR preflight guard (admission & terminal labels)
         id: preflight
         if: steps.cfg.outputs.is_bot_reviewer == 'true'
         env:
@@ -146,7 +152,12 @@ jobs:
         run: |
           set -euo pipefail
           rf-ci --config "$RF_CI_CONFIG" --github-output "$GITHUB_OUTPUT" \
-            preflight-pr --repo "$GH_REPO" --pr "$PR_NUMBER" --require-ai-pr
+            preflight-pr --repo "$GH_REPO" --pr "$PR_NUMBER"
+          # An older engine may not enforce admission. Failing here dismisses the approval.
+          if ! grep -q '^admitted=' "$GITHUB_OUTPUT"; then
+            echo "::error::rf-ci is older than this workflow: set control-plane-ref to the same SHA as the reusable workflow." >&2
+            exit 1
+          fi
 
       - name: Mint scoped reviewer token for approval verification and dismissal
         id: app-token
@@ -161,18 +172,23 @@ jobs:
           permission-pull-requests: write
           permission-checks: read
 
-      # A PR that gained needs-human, lost ai-pr, or carries workflow-changes after
+      # A PR that gained needs-human, is no longer admitted, or carries workflow-changes after
       # the review was submitted must NOT be verified/labeled: consume only the
       # preflight's proceed verdict (never just is_fork) for every privileged step.
       # The preflight.outcome == 'success' guard matters: on an API outage the
       # proceed output is EMPTY (not 'false'), and dismissing a legitimate
       # approval because GitHub was briefly unreachable would be wrong — the
       # job-failure auto-dismissal handles that case instead.
+      # An approval on a PR that was never in the loop is none of W4's business.
+      # W2 leaves ai-review-pending on, so a loop approval normally carries it or ai-pr.
       - name: Handle blocked or escalated preflight
         if: >-
           steps.cfg.outputs.is_bot_reviewer == 'true' &&
           steps.preflight.outcome == 'success' &&
-          steps.preflight.outputs.proceed != 'true'
+          steps.preflight.outputs.proceed != 'true' &&
+          (steps.preflight.outputs.admitted == 'true' ||
+          contains(github.event.pull_request.labels.*.name, steps.cfg.outputs.label_ai_pr) ||
+          contains(github.event.pull_request.labels.*.name, steps.cfg.outputs.label_review_pending))
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}

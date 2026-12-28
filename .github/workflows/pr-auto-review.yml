@@ -41,8 +41,7 @@ jobs:
       github.event_name == 'workflow_dispatch' ||
       (
         github.event.pull_request.head.repo.full_name == github.repository &&
-        github.event.label.name == 'ai-review-requested' &&
-        contains(github.event.pull_request.labels.*.name, 'ai-pr')
+        github.event.label.name == 'ai-review-requested'
       )
     permissions:
       contents: read

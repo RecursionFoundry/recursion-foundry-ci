@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
+import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from recursion_foundry_ci.config import DEPENDENCY_BOT_LOGINS, Config, PrAdmissionConfig
+from recursion_foundry_ci.preflight import check_pr_preflight
 from recursion_foundry_ci.prompts import PromptRenderError, render_prompt
+from tests.conftest import FakeGitHubClient
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 GITHUB_DIR = REPO_ROOT / ".github"
@@ -2001,7 +2007,9 @@ def test_w4_pr_approved_conversion_invariants() -> None:
     assert set(caller_on) == {"pull_request_review"}, sorted(caller_on)
     assert caller_on["pull_request_review"] == {"types": ["submitted"]}
     assert caller_job["concurrency"] == {
-        "group": "pr-approved-${{ github.event.pull_request.number }}",
+        # Per reviewer, so a human approval never cancels the bot approval's check.
+        "group": "pr-approved-${{ github.event.pull_request.number }}"
+        "-${{ github.event.review.user.login }}",
         "cancel-in-progress": True,
     }
 
@@ -3094,3 +3102,463 @@ def test_deploy_arc_yaml_manifests_parse_cleanly() -> None:
         assert docs, f"No YAML documents parsed from {path}"
         for doc in docs:
             assert isinstance(doc, dict), f"Expected mapping document in {path}"
+
+
+# ---------------------------------------------------------------------------
+# PRs admitted by [pr_admission] (REC-102)
+# ---------------------------------------------------------------------------
+
+
+def _eval_if(expression: str, values: dict[str, Any]) -> bool:
+    """Evaluate the subset of GitHub `if:` expressions used by W2-W5.
+
+    Unknown contexts are empty strings, as on GitHub.
+    """
+
+    def lookup(match: re.Match[str]) -> str:
+        return f"value({match.group(0)!r})"
+
+    code = []
+    # Odd parts are string literals and must stay untouched.
+    for i, part in enumerate(re.split(r"('[^']*')", " ".join(expression.split()))):
+        if i % 2 == 0:
+            part = re.sub(r"\b(?:github|steps|inputs|env|vars)\.[\w.*-]+", lookup, part)
+            part = part.replace("&&", " and ").replace("||", " or ")
+            part = re.sub(r"!(?!=)", " not ", part)
+        code.append(part)
+    scope = {
+        "__builtins__": {},
+        "value": lambda name: values.get(name, ""),
+        "contains": lambda items, item: item in items,
+        "format": lambda fmt, *args: fmt.format(*args),
+        "always": lambda: True,
+        "cancelled": lambda: False,
+        "failure": lambda: False,
+    }
+    return bool(eval("".join(code), scope))
+
+
+def _reusable_steps(name: str) -> list[dict[str, Any]]:
+    return _iter_steps_from_parsed(_load_yaml_if_available(WORKFLOWS_DIR / name))
+
+
+def _steps_that_run(name: str, values: dict[str, Any]) -> set[str]:
+    return {
+        str(s.get("name"))
+        for s in _reusable_steps(name)
+        if _eval_if(str(s.get("if") or "always()"), values)
+    }
+
+
+ADMISSION_POLICIES = {
+    "label": PrAdmissionConfig(),
+    "authors": PrAdmissionConfig(mode="authors", allowed_authors=("claude[bot]",)),
+    "same_repo": PrAdmissionConfig(mode="same_repo"),
+}
+
+
+def _preflight_values(
+    config: Config, mode: str, *labels: str, author: str = "octocat", draft: bool = False
+) -> dict[str, Any]:
+    """What a workflow sees after the config, preflight and reviewer steps for this PR."""
+    client = FakeGitHubClient()
+    repo = {"repo": {"full_name": "org/repo"}}
+    client.prs[1] = {
+        "number": 1,
+        "state": "open",
+        "draft": draft,
+        "user": {"login": author},
+        "labels": [{"name": name} for name in labels],
+        "head": {"ref": "feature/x", "sha": "sha-1", **repo},
+        "base": {"ref": "main", **repo},
+    }
+    client.issue_events[1] = [
+        {"event": "labeled", "label": {"name": name}, "actor": {"login": "octocat"}}
+        for name in labels
+    ]
+    policy = ADMISSION_POLICIES[mode]
+    result = check_pr_preflight(client, "org/repo", 1, replace(config, pr_admission=policy))
+    outputs = {
+        f"steps.preflight.outputs.{key}": str(value).lower() if isinstance(value, bool) else value
+        for key, value in result.to_dict().items()
+    }
+    return {
+        **outputs,
+        "steps.preflight.outcome": "success",
+        "steps.cfg.outputs.pr_admission_mode": mode,
+        "vars.RF_CI_REVIEW_UNLABELED_PRS": "true",
+        "steps.cfg.outputs.label_ai_pr": "ai-pr",
+        "steps.cfg.outputs.label_review_pending": "ai-review-pending",
+        "steps.cfg.outputs.is_bot_reviewer": "true",
+        "steps.reviewer-gate.outputs.allowed": "true",
+        "github.event.pull_request.labels.*.name": list(labels),
+    }
+
+
+def _caller_and_reusable_ifs(name: str) -> list[str]:
+    docs = [
+        _load_yaml_if_available(WORKFLOWS_DIR / name),
+        _load_yaml_if_available(WORKFLOWS_DIR / CONVERTED_WORKFLOWS[name]),
+        _example_template_doc("full", name),
+        _example_template_doc("standalone-review", name),
+    ]
+    return [str(job["if"]) for doc in docs for job in doc["jobs"].values()]
+
+
+@pytest.mark.parametrize(
+    ("name", "event"),
+    [
+        ("pr-auto-review.yml", {"github.event.label.name": "ai-review-requested"}),
+        ("address-feedback.yml", {"github.event.review.state": "changes_requested"}),
+        ("pr-approved.yml", {"github.event.review.state": "approved"}),
+    ],
+)
+def test_job_gates_for_prs_without_ai_pr(name: str, event: dict[str, str]) -> None:
+    """W3 and W4 run the PR's own workflow files with secrets, so an admin must opt in."""
+    values: dict[str, Any] = {
+        "github.repository": "org/repo",
+        "github.event.pull_request.head.repo.full_name": "org/repo",
+        "github.event.pull_request.labels.*.name": [],
+        "github.event.pull_request.user.login": "octocat",
+        "vars.RF_CI_REVIEW_UNLABELED_PRS": "true",
+        **event,
+    }
+    labelled = {**values, "github.event.pull_request.labels.*.name": ["ai-pr"]}
+    fork = {**values, "github.event.pull_request.head.repo.full_name": "attacker/repo"}
+    other_event = {**values, **dict.fromkeys(event, "something-else")}
+    for expression in _caller_and_reusable_ifs(name):
+        assert _eval_if(expression, values)
+        assert not _eval_if(expression, fork)
+        assert not _eval_if(
+            expression, {**fork, **{k: labelled[k] for k in labelled if "labels" in k}}
+        )
+        assert not _eval_if(expression, other_event)
+        # W2 runs the default branch's workflow and lets preflight decide.
+        from_pr = name != "pr-auto-review.yml"
+        not_enabled = {"vars.RF_CI_REVIEW_UNLABELED_PRS": ""}
+        assert _eval_if(expression, {**values, **not_enabled}) is not from_pr
+        assert _eval_if(expression, {**labelled, **not_enabled})
+        for bot in DEPENDENCY_BOT_LOGINS:
+            author = {"github.event.pull_request.user.login": bot}
+            assert _eval_if(expression, {**values, **author}) is not from_pr
+            assert _eval_if(expression, {**labelled, **author})
+
+
+def test_require_ai_pr_flag_is_gone() -> None:
+    for path in WORKFLOWS_DIR.glob("*.yml"):
+        assert "--require-ai-pr" not in path.read_text(encoding="utf-8"), path.name
+
+
+def test_w2_refuses_a_mode_that_w3_and_w4_would_ignore(sample_config: Config) -> None:
+    step = "Require the opt-in variable for modes that admit unlabeled PRs"
+    names = [s.get("name") for s in _reusable_steps("reusable-pr-auto-review.yml")]
+    assert names.index(step) < names.index("Consume trigger label")
+    for mode in ADMISSION_POLICIES:
+        values = _preflight_values(sample_config, mode, "ai-pr")
+        assert step not in _steps_that_run("reusable-pr-auto-review.yml", values)
+        values["vars.RF_CI_REVIEW_UNLABELED_PRS"] = ""
+        ran = _steps_that_run("reusable-pr-auto-review.yml", values)
+        assert (step in ran) is (mode != "label")
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["reusable-address-feedback.yml", "reusable-pr-approved.yml", "reusable-ci-review-gate.yml"],
+)
+@pytest.mark.parametrize("engine_output", ["admitted=false\\nfixes_allowed=false", "proceed=true"])
+def test_preflight_step_rejects_an_older_engine(
+    tmp_path: Path, name: str, engine_output: str
+) -> None:
+    """Otherwise W3 and W5 would silently stop fixing, and W4 would not enforce admission."""
+    (step,) = [s for s in _reusable_steps(name) if s.get("id") == "preflight"]
+    output = tmp_path / "out"
+    stub = tmp_path / "rf-ci"
+    stub.write_text(f'#!/bin/bash\necho -e "{engine_output}" >> "{output}"\n', encoding="utf-8")
+    stub.chmod(0o755)
+    env = {
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "RF_CI_CONFIG": "cfg",
+        "GH_REPO": "org/repo",
+        "PR_NUMBER": "1",
+        "GITHUB_OUTPUT": str(output),
+    }
+    result = subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True, text=True)
+    assert (result.returncode == 0) is engine_output.startswith("admitted")
+    assert ("set control-plane-ref" in result.stderr) is (result.returncode != 0)
+
+
+@pytest.mark.parametrize("fixes_allowed", ["true", "false"])
+def test_w5_gate_step_passes_on_whether_fixes_are_allowed(
+    tmp_path: Path, fixes_allowed: str
+) -> None:
+    """Without the flag, re-running CI would review a review-only commit again."""
+    (step,) = [
+        s for s in _reusable_steps("reusable-ci-review-gate.yml") if s.get("id") == "gate-state"
+    ]
+    values = {"steps.preflight.outputs.fixes_allowed": fixes_allowed}
+    env = {
+        key: values.get(str(expr).removeprefix("${{ ").removesuffix(" }}"), "x")
+        for key, expr in step["env"].items()
+    }
+    log = tmp_path / "log"
+    stub = tmp_path / "rf-ci"
+    stub.write_text(f'#!/bin/bash\necho "$*" > "{log}"\n', encoding="utf-8")
+    stub.chmod(0o755)
+    env |= {
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "RF_CI_CONFIG": "cfg",
+        "GITHUB_OUTPUT": "out",
+        "GH_REPO": "org/repo",
+    }
+    subprocess.run(["bash", "-c", step["run"]], env=env, check=True, capture_output=True)
+    assert f"--preflight-fixes-allowed {fixes_allowed}" in log.read_text(encoding="utf-8")
+
+
+def test_w2_red_ci_comment_promises_fixes_only_where_they_happen(tmp_path: Path) -> None:
+    (step,) = [
+        s
+        for s in _reusable_steps("reusable-pr-auto-review.yml")
+        if s.get("name") == "Handle non-green CI wait failure"
+    ]
+    assert step["env"]["FIXES_ALLOWED"] == "${{ steps.preflight.outputs.fixes_allowed }}"
+    log = tmp_path / "log"
+    stub = tmp_path / "gh"
+    stub.write_text(f'#!/bin/bash\necho "$*" >> "{log}"\n', encoding="utf-8")
+    stub.chmod(0o755)
+    script = re.sub(r"\$\{\{ steps\.cfg\.outputs\.(\w+) \}\}", r"\1", step["run"])
+
+    def calls(fixes_allowed: str) -> str:
+        log.unlink(missing_ok=True)
+        env = {
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+            "GH_REPO": "org/repo",
+            "PR_NUMBER": "1",
+            "FIXES_ALLOWED": fixes_allowed,
+        }
+        subprocess.run(["bash", "-c", script], env=env, check=True, capture_output=True)
+        return log.read_text(encoding="utf-8")
+
+    assert "will attempt remediation" in calls("true")
+    assert "does not push fixes to this PR" in calls("false")
+    # The label event tells W5 and W6 that a review is owed; the label must not stay.
+    add = "issues/1/labels --method POST -f labels[]=label_review_pending"
+    remove = "label_review_pending --method DELETE"
+    assert -1 < calls("false").find(add) < calls("false").find(remove)
+    assert add not in calls("true") and remove in calls("true")
+
+
+ADMITTED_PRS = [
+    pytest.param("label", ("ai-pr",), "octocat", True, id="label"),
+    pytest.param("authors", (), "claude[bot]", True, id="authors"),
+    pytest.param("same_repo", (), "octocat", False, id="same_repo-human"),
+    pytest.param("same_repo", ("ai-pr",), "octocat", True, id="same_repo-opted-in"),
+]
+
+
+@pytest.mark.parametrize(("mode", "labels", "author", "fixes"), ADMITTED_PRS)
+def test_admitted_pr_is_reviewed_and_approved_in_every_mode(
+    sample_config: Config, mode: str, labels: tuple[str, ...], author: str, fixes: bool
+) -> None:
+    values = _preflight_values(sample_config, mode, *labels, author=author)
+    green = {
+        "steps.gate-state.outputs.process_ci": "true",
+        "steps.ci.outputs.all_green": "true",
+        "steps.wait-ci.outcome": "success",
+        "steps.review-state.outputs.approval_fresh": "true",
+    }
+    w5 = _steps_that_run("reusable-ci-review-gate.yml", {**values, **green})
+    request, explain = (
+        "Request automated review when required checks are green",
+        "Explain why this commit gets no second review",
+    )
+    assert request in w5 and explain not in w5
+    green["steps.gate-state.outputs.awaiting_fix"] = "true"
+    w5 = _steps_that_run("reusable-ci-review-gate.yml", {**values, **green})
+    assert request not in w5 and explain in w5
+    green["steps.ci.outputs.all_green"] = "false"
+    assert explain not in _steps_that_run("reusable-ci-review-gate.yml", {**values, **green})
+    green["steps.ci.outputs.all_green"] = "true"
+    w2 = _steps_that_run("reusable-pr-auto-review.yml", {**values, **green})
+    assert {"Consume trigger label", "Mark review in progress"} <= w2
+    w4 = _steps_that_run("reusable-pr-approved.yml", {**values, **green})
+    assert "Apply ai-approved label when fresh and CI-green" in w4
+    assert "Handle blocked or escalated preflight" not in w4
+
+
+@pytest.mark.parametrize(("mode", "labels", "author", "fixes"), ADMITTED_PRS)
+def test_w3_worker_only_touches_prs_that_opted_in(
+    sample_config: Config, mode: str, labels: tuple[str, ...], author: str, fixes: bool
+) -> None:
+    values = _preflight_values(sample_config, mode, *labels, author=author)
+    name = "reusable-address-feedback.yml"
+    values |= {
+        "github.event.review.user.login": "ci-reviewer[bot]",
+        "steps.cfg.outputs.reviewer_login": "ci-reviewer[bot]",
+        "steps.head-before.outcome": "success",
+        "steps.worker.outcome": "success",
+        "steps.safety-net.outcome": "success",
+    }
+    notice = "Leave review-only PR to its author"
+    names = [str(s.get("name")) for s in _reusable_steps(name)]
+    after_notice = set(names[names.index(notice) + 1 :])
+    ran = _steps_that_run(name, values)
+    assert "Clear pending review state" in ran
+    assert (notice in ran) is not fixes
+    if fixes:
+        assert {
+            "Checkout PR branch into isolated worktree",
+            "Run worker agent to address feedback",
+            "Reset control plane and rf-ci to origin state (post-agent tamper sweep)",
+            "Safety net — scan live PR files for protected-path violations",
+            "Decide no-op bot review round recovery",
+        } <= ran
+    else:
+        assert not ran & after_notice
+
+    # The round limit bounds the loop whoever pushes the fixes.
+    values["steps.review-state.outputs.round_limit_reached"] = "true"
+    ran = _steps_that_run(name, values)
+    assert "Escalate if bot review round limit reached" in ran
+    assert not ran & after_notice
+
+
+@pytest.mark.parametrize(("mode", "labels", "author", "fixes"), ADMITTED_PRS)
+def test_w5_worker_only_touches_prs_that_opted_in(
+    sample_config: Config,
+    tmp_path: Path,
+    mode: str,
+    labels: tuple[str, ...],
+    author: str,
+    fixes: bool,
+) -> None:
+    """Runs the real budget script; its outputs switch every later worker step."""
+    values = _preflight_values(sample_config, mode, *labels, author=author)
+    name = "reusable-ci-review-gate.yml"
+    (budget,) = [s for s in _reusable_steps(name) if s.get("id") == "budget"]
+    red = {
+        "steps.gate-state.outputs.process_ci": "true",
+        "steps.ci.outputs.all_green": "false",
+    }
+    assert _eval_if(budget["if"], {**values, **red})
+    allowed_expr = budget["env"]["FIXES_ALLOWED"].removeprefix("${{ ").removesuffix(" }}")
+
+    log = tmp_path / "log"
+    for tool in ("gh", "rf-ci"):
+        stub = tmp_path / tool
+        stub.write_text(f'#!/bin/bash\necho "{tool} $*" >> "{log}"\n', encoding="utf-8")
+        stub.chmod(0o755)
+    script = re.sub(r"\$\{\{ steps\.cfg\.outputs\.(\w+) \}\}", r"\1", budget["run"])
+    env = {
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "GH_REPO": "org/repo",
+        "PR_NUMBER": "1",
+        "RF_CI_CONFIG": "cfg",
+        "GITHUB_OUTPUT": "out",
+        "FIXES_ALLOWED": values[allowed_expr],
+    }
+    subprocess.run(["bash", "-c", script], env=env, check=True, capture_output=True)
+    calls = log.read_text(encoding="utf-8")
+    assert "label_review_requested --method DELETE" in calls
+    assert "label_review_pending --method DELETE" in calls
+    assert ("decide-ci-budget" in calls) is fixes
+
+    # With no budget outputs, nothing after the budget step may act on the PR.
+    names = [s.get("name") for s in _reusable_steps(name)]
+    after_budget = set(names[names.index(budget["name"]) + 1 :])
+    assert not _steps_that_run(name, {**values, **red}) & after_budget
+    ran = _steps_that_run(name, {**values, **red, "steps.budget.outputs.run_fix": "true"})
+    assert "Run worker agent to fix failing CI" in ran
+
+
+@pytest.mark.parametrize(
+    ("mode", "labels", "draft"),
+    [
+        ("label", ("ai-review-requested", "ai-review-pending"), False),
+        ("same_repo", ("ai-review-requested",), True),
+        ("same_repo", ("ai-review-requested", "needs-human"), False),
+        ("same_repo", ("ai-review-requested", "ai-approved"), False),
+    ],
+)
+def test_rejected_pr_keeps_no_review_label(
+    sample_config: Config, mode: str, labels: tuple[str, ...], draft: bool
+) -> None:
+    values = _preflight_values(sample_config, mode, *labels, draft=draft)
+    assert values["steps.preflight.outputs.proceed"] == "false"
+    ran = _steps_that_run("reusable-pr-auto-review.yml", values)
+    assert "Consume trigger label" in ran
+    assert not {"Mark review in progress", "Escalate when PR conflicts with base branch"} & ran
+    assert "Clear pending review state" in _steps_that_run("reusable-address-feedback.yml", values)
+    # A failed preflight says nothing about the PR.
+    crashed = {"steps.preflight.outcome": "failure", "steps.reviewer-gate.outputs.allowed": "true"}
+    assert "Consume trigger label" not in _steps_that_run("reusable-pr-auto-review.yml", crashed)
+    assert "Clear pending review state" not in _steps_that_run(
+        "reusable-address-feedback.yml", crashed
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "event_labels", "live_labels", "draft", "dismissed"),
+    [
+        # Never in the loop: someone used the reviewer App directly.
+        ("label", (), (), False, False),
+        ("same_repo", (), (), True, False),
+        # Left the loop during the review.
+        ("label", ("ai-pr", "ai-review-pending"), (), False, True),
+        ("label", ("ai-pr",), (), False, True),
+        ("same_repo", ("ai-review-pending",), (), True, True),
+        ("same_repo", (), ("needs-human",), False, True),
+    ],
+)
+def test_w4_dismisses_only_approvals_from_the_loop(
+    sample_config: Config,
+    mode: str,
+    event_labels: tuple[str, ...],
+    live_labels: tuple[str, ...],
+    draft: bool,
+    dismissed: bool,
+) -> None:
+    values = _preflight_values(sample_config, mode, *live_labels, draft=draft)
+    values["github.event.pull_request.labels.*.name"] = list(event_labels)
+    ran = _steps_that_run("reusable-pr-approved.yml", values)
+    assert ("Handle blocked or escalated preflight" in ran) is dismissed
+    assert "Apply ai-approved label when fresh and CI-green" not in ran
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_w6_summary_lists_flagged_and_already_explained_prs(tmp_path: Path, dry_run: bool) -> None:
+    (scan,) = [
+        s for s in _reusable_steps("reusable-ai-review-watchdog.yml") if s.get("id") == "scan"
+    ]
+    script = scan["run"].split("<<'PY'\n", 1)[1].rsplit("PY", 1)[0]
+
+    def summary(flagged: list[int], quiet: list[int]) -> str:
+        candidates = [{"pr_number": n, "stuck": True, "should_notify": True} for n in flagged]
+        candidates += [{"pr_number": n, "stuck": True, "should_notify": False} for n in quiet]
+        candidates.append(
+            {"pr_number": 98, "stuck": False, "reason": "waiting_for_author"},
+        )
+        candidates.append({"pr_number": 97, "stuck": False, "reason": "waiting_without_w3"})
+        candidates.append({"pr_number": 99, "stuck": False, "reason": "latest_verdict:APPROVED"})
+        report = {
+            "dry_run": dry_run,
+            "scanned": len(candidates),
+            "flagged_prs": flagged,
+            "candidates": candidates,
+        }
+        return subprocess.run(
+            [sys.executable, "-c", script, json.dumps(report)],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+
+    nothing = "No PR matched the stuck signature"
+    flag, add = ("Would flag", "Would re-add") if dry_run else ("Flagged", "Re-added")
+    text = summary([1], [2, 3])
+    assert "- PRs checked: 6\n" in text
+    assert "- Waiting for their author: #98, #97\n" in text
+    assert f"- {flag}: #1\n" in text
+    assert f"- {add} the needs-human label" in text and "): #2, #3\n" in text
+    assert nothing not in text
+    assert nothing not in summary([], [2])
+    assert nothing in summary([], [])

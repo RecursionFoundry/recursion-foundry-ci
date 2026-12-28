@@ -65,6 +65,7 @@ from recursion_foundry_ci.tracker import (
 from recursion_foundry_ci.watchdog import (
     OrphanSweepReport,
     WatchdogAllFetchesFailedError,
+    awaits_fix_for_head,
     run_orphan_sweep,
     run_watchdog_scan,
 )
@@ -316,11 +317,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pr = sub.add_parser("preflight-pr", help="Run live-API PR preflight guard.")
     p_pr.add_argument("--repo", default=None, help="Repository owner/name.")
     p_pr.add_argument("--pr", type=int, required=True, help="Pull request number.")
-    p_pr.add_argument(
-        "--require-ai-pr",
-        action="store_true",
-        help="Require the configured ai_pr label to be present.",
-    )
 
     # 4. scan-protected-paths
     p_scan = sub.add_parser(
@@ -448,6 +444,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--preflight-labels",
         required=True,
         help="JSON array of live PR label names from preflight.",
+    )
+    p_gate.add_argument(
+        "--preflight-fixes-allowed",
+        default="true",
+        help="Preflight fixes_allowed flag; 'false' enables the awaiting_fix check.",
     )
 
     # 9c. decide-ci-budget
@@ -992,7 +993,6 @@ def run_cli(
                 repo,
                 args.pr,
                 config,
-                require_ai_pr=args.require_ai_pr,
                 tracker_client=pr_tracker,
             )
             _emit_json(result.to_dict(), stdout=out, github_output=args.github_output)
@@ -1214,6 +1214,18 @@ def run_cli(
                 )
             )
 
+            # W3 and W5 push nothing to a review-only PR, so the same commit would
+            # get the same review again whenever someone re-runs CI.
+            awaiting_fix = False
+            if process_ci and args.preflight_fixes_allowed.strip().lower() == "false":
+                gh = get_client()
+                awaiting_fix = awaits_fix_for_head(
+                    gh.list_pr_reviews(repo, args.pr),
+                    preflight_head_sha,
+                    config,
+                    lambda: gh.list_issue_events(repo, args.pr),
+                )
+
             payload = {
                 "stale_run": stale_run,
                 "has_approved": has_approved,
@@ -1221,6 +1233,7 @@ def run_cli(
                 "has_pending": has_pending,
                 "has_requested": has_requested,
                 "process_ci": process_ci,
+                "awaiting_fix": awaiting_fix,
             }
             _emit_json(payload, stdout=out, github_output=args.github_output)
             return 0

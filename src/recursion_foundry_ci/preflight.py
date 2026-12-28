@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from collections.abc import Sequence
+from dataclasses import dataclass, field, replace
 from typing import Any
 
-from recursion_foundry_ci.config import VALID_TRACKER_BACKENDS, Config
+from recursion_foundry_ci.config import DEPENDENCY_BOT_LOGINS, VALID_TRACKER_BACKENDS, Config
 from recursion_foundry_ci.github import GitHubAPIError, GitHubClient
 from recursion_foundry_ci.tracker import (
     DECIMAL_ISSUE_ID_RE,
@@ -60,6 +61,8 @@ class PrPreflightResult:
     head_ref: str = ""
     head_sha: str = ""
     is_fork: bool = False
+    admitted: bool = False
+    fixes_allowed: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -75,6 +78,8 @@ class PrPreflightResult:
             "head_ref": self.head_ref,
             "head_sha": self.head_sha,
             "is_fork": self.is_fork,
+            "admitted": self.admitted,
+            "fixes_allowed": self.fixes_allowed,
         }
 
 
@@ -82,6 +87,8 @@ class PrPreflightResult:
 class PrAdmission:
     admitted: bool
     reason: str
+    # Whether W3 and W5 may push commits to the PR. False means review only.
+    fixes_allowed: bool = False
 
 
 def extract_label_names(obj: dict[str, Any]) -> tuple[str, ...]:
@@ -218,6 +225,9 @@ def is_pr_admitted(
 
     Pass `check_fork=False` only to pre-filter Issues API payloads, which carry
     no `head`; the fork check must then be repeated on the full PR payload.
+
+    `same_repo` mode admits every PR for review, but nobody asked for commits on
+    those branches: only the `ai_pr` label allows them.
     """
     policy = config.pr_admission
     labels = extract_label_names(pr)
@@ -238,13 +248,30 @@ def is_pr_admitted(
         if label.lower() in lowered_labels:
             return PrAdmission(False, f"excluded_label:{label}")
 
-    if policy.mode == "same_repo" or config.labels.ai_pr in labels:
+    if config.labels.ai_pr in labels:
+        return PrAdmission(True, "ok", fixes_allowed=True)
+    if author.lower() in DEPENDENCY_BOT_LOGINS:
+        return PrAdmission(False, f"dependency_bot:{author}")
+    if policy.mode == "same_repo":
         return PrAdmission(True, "ok")
     if policy.mode == "authors":
         if author and author.lower() in {a.lower() for a in policy.allowed_authors}:
-            return PrAdmission(True, "ok")
+            return PrAdmission(True, "ok", fixes_allowed=True)
         return PrAdmission(False, f"author_not_allowed:{author or 'unknown'}")
     return PrAdmission(False, f"missing_label:{config.labels.ai_pr}")
+
+
+def _label_added_by(events: Sequence[dict[str, Any]], label: str) -> str:
+    """Login that most recently added `label`, or "" if unknown."""
+    login = ""
+    for event in events:
+        added = event.get("label")
+        if event.get("event") != "labeled" or not isinstance(added, dict):
+            continue
+        if added.get("name") == label:
+            actor = event.get("actor")
+            login = str(actor.get("login") or "") if isinstance(actor, dict) else ""
+    return login
 
 
 def check_issue_preflight(
@@ -392,7 +419,6 @@ def check_pr_preflight(
     pr_number: int,
     config: Config,
     *,
-    require_ai_pr: bool = False,
     tracker_client: IssueTrackerClient | None = None,
 ) -> PrPreflightResult:
     """Live-API PR guard covering admission, terminal labels, and workflow-changes.
@@ -401,10 +427,9 @@ def check_pr_preflight(
     1. `[pr_admission]` policy (`is_pr_admitted`): drafts, forks, reviewer-authored
        PRs, excluded labels, and the admission mode — returns `blocked=True`,
        `escalate=False`, before any linked-issue lookup.
-    2. `ai_pr` membership in every mode when `require_ai_pr=True`.
-    3. Terminal/blocking labels (`needs_human`, `approved`) — returns `blocked=True`,
+    2. Terminal/blocking labels (`needs_human`, `approved`) — returns `blocked=True`,
        `escalate=False` (silent skip).
-    4. `workflow_changes` on the PR OR on the linked issue parsed from
+    3. `workflow_changes` on the PR OR on the linked issue parsed from
        `<branch_prefix><ID>` (`"42"` GitHub / `"REC-42"` Linear / `"PROJ-42"` Jira) —
        returns `blocked=True`, `escalate=True` (hard fail + escalate).
 
@@ -440,8 +465,12 @@ def check_pr_preflight(
     is_fork = is_fork_pr(pr, repo)
 
     admission = is_pr_admitted(pr, config, repo)
-    if admission.admitted and require_ai_pr and config.labels.ai_pr not in label_set:
-        admission = PrAdmission(False, f"missing_label:{config.labels.ai_pr}")
+    if admission.fixes_allowed and config.pr_admission.mode == "same_repo":
+        # The reviewer can label PRs and reads untrusted ones in this mode, so its own
+        # label must not start the worker. Unknown also means no.
+        added_by = _label_added_by(client.list_issue_events(repo, pr_number), config.labels.ai_pr)
+        if added_by.lower() in ("", config.bots.reviewer_login.lower()):
+            admission = replace(admission, fixes_allowed=False)
     if not admission.admitted:
         return PrPreflightResult(
             pr_number=pr_number,
@@ -488,6 +517,8 @@ def check_pr_preflight(
             head_ref=head_ref,
             head_sha=head_sha,
             is_fork=is_fork,
+            admitted=True,
+            fixes_allowed=admission.fixes_allowed,
         )
 
     if linked_issue_id is not None:
@@ -516,6 +547,8 @@ def check_pr_preflight(
                         head_ref=head_ref,
                         head_sha=head_sha,
                         is_fork=is_fork,
+                        admitted=True,
+                        fixes_allowed=admission.fixes_allowed,
                     )
                 if config.labels.needs_human in linked_issue_label_set:
                     # The source issue is human-parked; pause the PR loop too.
@@ -532,6 +565,8 @@ def check_pr_preflight(
                         head_ref=head_ref,
                         head_sha=head_sha,
                         is_fork=is_fork,
+                        admitted=True,
+                        fixes_allowed=admission.fixes_allowed,
                     )
         elif tracker_backend in ("linear", "jira"):
             # A Linear- or Jira-linked branch cannot be verified without an
@@ -569,6 +604,8 @@ def check_pr_preflight(
                         head_ref=head_ref,
                         head_sha=head_sha,
                         is_fork=is_fork,
+                        admitted=True,
+                        fixes_allowed=admission.fixes_allowed,
                     )
                 if config.labels.needs_human in linked_issue_label_set:
                     # The source issue is human-parked; pause the PR loop too.
@@ -585,6 +622,8 @@ def check_pr_preflight(
                         head_ref=head_ref,
                         head_sha=head_sha,
                         is_fork=is_fork,
+                        admitted=True,
+                        fixes_allowed=admission.fixes_allowed,
                     )
 
     if config.labels.needs_human in label_set:
@@ -601,6 +640,8 @@ def check_pr_preflight(
             head_ref=head_ref,
             head_sha=head_sha,
             is_fork=is_fork,
+            admitted=True,
+            fixes_allowed=admission.fixes_allowed,
         )
 
     if config.labels.approved in label_set:
@@ -617,6 +658,8 @@ def check_pr_preflight(
             head_ref=head_ref,
             head_sha=head_sha,
             is_fork=is_fork,
+            admitted=True,
+            fixes_allowed=admission.fixes_allowed,
         )
 
     return PrPreflightResult(
@@ -632,4 +675,6 @@ def check_pr_preflight(
         head_ref=head_ref,
         head_sha=head_sha,
         is_fork=is_fork,
+        admitted=True,
+        fixes_allowed=admission.fixes_allowed,
     )

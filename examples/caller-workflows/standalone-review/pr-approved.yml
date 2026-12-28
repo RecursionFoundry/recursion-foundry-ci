@@ -31,17 +31,24 @@ jobs:
     # Same-repo fork-PR gate: avoid dispatching the reusable workflow on fork
     # PRs or non-approval reviews (the reusable workflow also enforces the same
     # gate as defense-in-depth).
+    # This event runs the workflow file from the PR itself, with this repository's
+    # secrets. So PRs without `ai-pr` need an admin's opt-in, and dependency bots
+    # always need the label: their unmerged action bumps would run here.
     if: >-
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.review.state == 'approved' &&
-      contains(github.event.pull_request.labels.*.name, 'ai-pr')
+      (contains(github.event.pull_request.labels.*.name, 'ai-pr') ||
+      (vars.RF_CI_REVIEW_UNLABELED_PRS == 'true' &&
+      github.event.pull_request.user.login != 'dependabot[bot]' &&
+      github.event.pull_request.user.login != 'renovate[bot]'))
     permissions:
       contents: read
       pull-requests: write
       issues: write
       checks: read
     concurrency:
-      group: pr-approved-${{ github.event.pull_request.number }}
+      # Per reviewer: a human approval must not cancel the bot approval's check.
+      group: pr-approved-${{ github.event.pull_request.number }}-${{ github.event.review.user.login }}
       cancel-in-progress: true
     uses: RecursionFoundry/recursion-foundry-ci/.github/workflows/reusable-pr-approved.yml@5b764165a799b14e15890f5c44f1ff9b4e6bc5df # re-pin to the latest release SHA
     with:

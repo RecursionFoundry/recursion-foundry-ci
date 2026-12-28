@@ -160,17 +160,33 @@ jobs:
 
           report = json.loads(sys.argv[1])
           flagged = report.get("flagged_prs", [])
+          quiet = [
+              c.get("pr_number")
+              for c in report.get("candidates") or []
+              if c.get("stuck") and not c.get("should_notify")
+          ]
+          waiting = [
+              c.get("pr_number")
+              for c in report.get("candidates") or []
+              if str(c.get("reason") or "").startswith("waiting_")
+          ]
           print("## AI Review Watchdog (W6)")
           print("")
           print(f"- Dry run: `{report.get('dry_run')}`")
           print(f"- Grace cutoff: `{report.get('cutoff')}` (`{report.get('grace_minutes')}` min)")
-          print(f"- Open AI PRs scanned: {report.get('scanned')}")
+          print(f"- PRs checked: {report.get('scanned')}")
           print(f"- Candidate fetch errors: {report.get('fetch_errors')}")
           if flagged:
               prs = ", ".join(f"#{n}" for n in flagged)
               verb = "Would flag" if report.get("dry_run") else "Flagged"
               print(f"- {verb}: {prs}")
-          else:
+          if quiet:
+              prs = ", ".join(f"#{n}" for n in quiet)
+              verb = "Would re-add" if report.get("dry_run") else "Re-added"
+              print(f"- {verb} the needs-human label without a new comment (still stuck, already explained): {prs}")
+          if waiting:
+              print(f"- Waiting for their author: {', '.join(f'#{n}' for n in waiting)}")
+          if not flagged and not quiet:
               print("- No PR matched the stuck signature.")
           mirror_targets = [
               c.get("linked_issue_id")

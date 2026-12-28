@@ -97,6 +97,23 @@ GitHub Actions intentionally suppresses workflow triggers caused by `GITHUB_TOKE
 | **5. Safe `$GITHUB_OUTPUT` & prompt rendering** | Multi-line outputs use randomized `RF_CI_EOF_<16-hex>` heredoc delimiters (`write_github_outputs`). Prompt rendering substitutes ONLY allowlisted `${VAR}` tokens in a single pass (`rf-ci render-prompt`), preventing recursive expansion or shell injection. | `cli.py`, `prompts.py` |
 | **6. Static workflow supply-chain hygiene** | Workflows are linted with `actionlint`, audited for Actions security antipatterns with `zizmor`, scanned for leaked credentials with `gitleaks --redact`, and pin every third-party action to a 40-char commit SHA. | Repository CI + release checklist |
 
+### Which PRs reach the agents (`[pr_admission]`)
+
+Fork PRs stay blocked in every mode. Within the repository, the mode decides whose PRs reach the agents:
+
+| Mode | Who can start a review | Where the worker may run and push (W3, W5) |
+| --- | --- | --- |
+| `label` (default) | Anyone who can label a PR (triage or higher) | The same PRs |
+| `authors` | The same, plus every PR opened by a login in `allowed_authors` | The same PRs |
+| `same_repo` | Anyone who can push a branch and open a PR | Only PRs that someone other than the reviewer bot labelled `ai-pr` |
+
+- **The reviewer** reads the PR's text and diff while holding an LLM key and a `pull_requests: write` token. `same_repo` exposes it to more untrusted text and lets anyone with push access spend review budget. `exclude_labels` narrows this. That token can also add labels, so in `same_repo` mode `preflight-pr` ignores an `ai-pr` label that the reviewer bot added when it decides whether the worker may run. The token covers the whole repository, though, so a tricked reviewer could still label a different PR; `label` and `authors` mode do not check who added the label.
+- **`REVIEWER_SETUP_COMMAND` runs inside the PR checkout** before the reviewer starts. If it installs dependencies, it runs code chosen by the PR. Do not install dependencies there in `same_repo` mode.
+- **The worker** checks out the PR and runs its code while holding a `contents: write` token. That is why `same_repo` alone never starts it. Adding a login to `allowed_authors` does: list only agents whose code you would run with that token.
+- **W3 and W4 run the PR's own workflow files.** They start on `pull_request_review`, which takes the workflow from the PR's merge commit, and a review by our reviewer App counts as a trusted actor even on a Dependabot PR. Anyone who can push workflow changes to the repository can already reach its secrets, but Dependabot normally cannot: GitHub withholds secrets from the runs it triggers. So the job gates skip Dependabot and Renovate PRs without `ai-pr`, and skip every PR without it unless an admin sets `RF_CI_REVIEW_UNLABELED_PRS`. Do not add `ai-pr` to a PR that bumps an action. GitHub also holds workflow runs on the Copilot coding agent's PRs until someone approves them, and a review may start W3 or W4 without that approval, so check such a PR for `.github/` changes before reviewing it.
+- **Admission is not approval of the content.** The protected-path scans run only after the worker has. A PR that is approved without a fix round can carry its author's own changes to `.github/` or other protected paths and still get `ai-approved`. Do not auto-merge on that label alone; require human review of those paths with `CODEOWNERS` or rulesets.
+- The job gates are only a first filter. `rf-ci preflight-pr` enforces admission against the live API before any agent starts.
+
 ---
 
 ## 5. STRIDE Threat Matrix
