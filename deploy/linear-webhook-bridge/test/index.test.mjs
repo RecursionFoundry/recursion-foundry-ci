@@ -18,6 +18,8 @@ let env;
 let calls; // requests sent to GitHub
 let github; // step -> Response, or a function that may throw
 let logs;
+let background; // promises given to ctx.waitUntil
+const ctx = { waitUntil: (promise) => background.push(promise) };
 
 class FakeStorage {
   data = new Map();
@@ -62,6 +64,7 @@ beforeEach(() => {
     DELIVERIES: new FakeNamespace(),
   };
   calls = [];
+  background = [];
   github = {
     token: () => Response.json({ token: "ghs_secret_token" }, { status: 201 }),
     dispatch: () => new Response(null, { status: 204 }),
@@ -74,13 +77,15 @@ beforeEach(() => {
   console.log = (line) => logs.push(line);
 });
 
+const ago = (ms) => new Date(Date.now() - ms).toISOString();
+
 /** An update that adds the ready label. */
 function labeled({ data = {}, ...event } = {}) {
   return {
     action: "update",
     type: "Issue",
     actor: { id: "u1", type: "user", name: "ACTOR-NAME", email: "actor@example.test" },
-    createdAt: "2026-12-28T10:00:00.000Z",
+    createdAt: ago(0),
     data: {
       id: "2174add1-f7c8-44e3-bbf3-2d60b5ea8bc9",
       identifier: "REC-42",
@@ -109,7 +114,7 @@ async function send(event, headers = {}) {
   const all = { "linear-signature": sign(body), "linear-delivery": "delivery-1", ...headers };
   for (const name of Object.keys(all)) if (all[name] === undefined) delete all[name];
   const request = new Request("https://bridge.test/", { method: "POST", headers: all, body });
-  const response = await worker.fetch(request, env);
+  const response = await worker.fetch(request, env, ctx);
   return { status: response.status, text: (await response.text()).trim() };
 }
 
@@ -213,7 +218,7 @@ test("an oversized body is rejected", async () => {
 });
 
 test("other methods are rejected", async () => {
-  const response = await worker.fetch(new Request("https://bridge.test/"), env);
+  const response = await worker.fetch(new Request("https://bridge.test/"), env, ctx);
   assert.equal(response.status, 405);
   assert.equal(calls.length, 0);
 });
@@ -309,6 +314,27 @@ test("a missing or malformed delivery ID or change time is rejected", async () =
   }
 });
 
+test("a late retry of an old change is not dispatched, the first retry is", async () => {
+  // The webhook itself was sent just now; only the change is old.
+  for (const age of [3600_000, 6 * 3600_000, 5 * 60_000 + 1_000]) {
+    await expectNoCall(labeled({ createdAt: ago(age) }), {}, 200, "too_old");
+  }
+  assert.equal((await send(labeled({ createdAt: ago(70_000) }))).text, "dispatched");
+});
+
+test("the age is that of the change, not of the issue", async () => {
+  const event = labeled({ data: { createdAt: ago(30 * 24 * 3600_000) } });
+  assert.equal((await send(event)).text, "dispatched");
+  const old = labeled({ createdAt: ago(3600_000), data: { createdAt: ago(0) } });
+  assert.equal((await send(old, { "linear-delivery": "delivery-2" })).text, "too_old");
+});
+
+test("a missing or unreadable change date is rejected", async () => {
+  for (const createdAt of [undefined, null, "", 5, Date.now(), "soon", "2026-99-99T00:00:00Z"]) {
+    await expectNoCall(labeled({ createdAt }), {}, 400, "bad_delivery");
+  }
+});
+
 test("an abandoned claim runs out, and records are deleted after a day", async () => {
   await send(labeled());
   const { storage, guard } = env.DELIVERIES.objects.get("REC-42");
@@ -349,14 +375,57 @@ test("a failed GitHub call returns 502 and the retry dispatches", async () => {
   assert.equal((await send(event)).text, "dispatched");
 });
 
-test("a dispatch that cannot be recorded still answers 200", async () => {
-  const get = env.DELIVERIES.get.bind(env.DELIVERIES);
-  env.DELIVERIES.get = (id) => {
-    const stub = get(id);
-    return {
-      fetch: (url, init) => (url.endsWith("/done") ? Promise.reject(new Error("x")) : stub.fetch(url, init)),
-    };
+test("the time limits fit Linear's 5-second timeout and 1-minute retry", async (t) => {
+  let deadline;
+  t.mock.method(AbortSignal, "timeout", (ms) => {
+    deadline = ms;
+    return AbortSignal.abort(new DOMException("timed out", "TimeoutError"));
+  });
+  let leases;
+  globalThis.fetch = async (url, { signal }) => {
+    leases = [...env.DELIVERIES.objects.get("REC-42").storage.data.values()];
+    signal.throwIfAborted();
   };
+  const start = Date.now();
+  assert.deepEqual(await send(labeled()), { status: 502, text: "dispatch_failed" });
+  assert.equal(JSON.parse(logs.at(-1)).error, "TimeoutError");
+  assert.ok(deadline < 5_000);
+  assert.equal(leases.length, 2);
+  for (const lease of leases) {
+    assert.ok(lease > start + deadline, "the claim outlives the GitHub calls");
+    assert.ok(lease < start + 60_000, "the claim ends before the first retry");
+  }
+});
+
+/** Make one kind of call to the delivery guard fail. */
+function breakGuard(action) {
+  const get = env.DELIVERIES.get.bind(env.DELIVERIES);
+  env.DELIVERIES.get = (id) => ({
+    fetch: (url, init) =>
+      url.endsWith(`/${action}`) ? Promise.reject(new Error("UNTRUSTED")) : get(id).fetch(url, init),
+  });
+}
+
+test("a claim that cannot be released still answers 502", async () => {
+  breakGuard("release");
+  github.dispatch = () => new Response(null, { status: 500 });
+  assert.deepEqual(await send(labeled()), { status: 502, text: "dispatch_failed" });
+});
+
+test("the work outlives a disconnect", async () => {
+  const body = JSON.stringify(labeled());
+  const headers = { "linear-signature": sign(body), "linear-delivery": "delivery-1" };
+  const request = new Request("https://bridge.test/", { method: "POST", headers, body });
+  const response = worker.fetch(request, env, ctx); // not awaited: the client is gone
+  assert.equal(background.length, 1);
+  await background[0];
+  const { storage } = env.DELIVERIES.objects.get("REC-42");
+  assert.deepEqual([...storage.data.values()], ["done", "done"]);
+  assert.equal((await response).status, 200);
+});
+
+test("a dispatch that cannot be recorded still answers 200", async () => {
+  breakGuard("done");
   assert.deepEqual(await send(labeled()), { status: 200, text: "dispatched" });
 });
 
@@ -401,4 +470,15 @@ test("logs contain no secrets and no text from Linear", async () => {
   for (const text of ["UNTRUSTED", "ACTOR", "actor@", ...secrets]) {
     assert.ok(!logs.join("\n").includes(text), `logs contain ${text}`);
   }
+});
+
+test("logs name an error but never quote its message", async () => {
+  github.dispatch = () => {
+    throw new TypeError("UNTRUSTED");
+  };
+  assert.equal((await send(labeled())).status, 502);
+  breakGuard("claim");
+  assert.equal((await send(labeled())).status, 500);
+  assert.deepEqual(logs.map((line) => JSON.parse(line).error), ["TypeError", "Error"]);
+  assert.ok(!logs.join("\n").includes("UNTRUSTED"));
 });

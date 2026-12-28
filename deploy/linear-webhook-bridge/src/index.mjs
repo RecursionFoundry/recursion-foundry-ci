@@ -5,6 +5,8 @@
 
 const MAX_BODY_BYTES = 1024 * 1024;
 const MAX_SKEW_MS = 60_000;
+// Lets Linear's 1-minute retry through, but not the ones after 1 and 6 hours.
+const MAX_AGE_MS = 5 * 60_000;
 // Linear gives up on a delivery after 5 seconds, so both GitHub calls share 4.
 const GITHUB_DEADLINE_MS = 4_000;
 // Longer than the GitHub deadline, shorter than Linear's first retry (1 minute).
@@ -32,12 +34,14 @@ const CONFIG = {
 const encoder = new TextEncoder();
 
 export default {
-  async fetch(request, env) {
-    try {
-      return await handle(request, env);
-    } catch (error) {
-      return reply(500, "error", { error: error?.name });
-    }
+  async fetch(request, env, ctx) {
+    const work = handle(request, env).catch((error) =>
+      reply(500, "error", { error: error?.name }),
+    );
+    // Linear hangs up after 5 seconds. Without this, Cloudflare may then stop
+    // the Worker between a dispatch and the record of it.
+    ctx.waitUntil(work);
+    return work;
   },
 };
 
@@ -83,9 +87,20 @@ async function handle(request, env) {
 
   const deliveryId = request.headers.get("linear-delivery") ?? "";
   const updatedAt = event.data.updatedAt;
-  if (!DELIVERY_ID.test(deliveryId) || typeof updatedAt !== "string" || !TIMESTAMP.test(updatedAt)) {
+  // When the change happened. `webhookTimestamp` is when this copy was sent.
+  const changedAt = event.createdAt;
+  if (
+    !DELIVERY_ID.test(deliveryId) ||
+    !isTimestamp(updatedAt) ||
+    !isTimestamp(changedAt) ||
+    !Number.isFinite(Date.parse(changedAt))
+  ) {
     return reply(400, "bad_delivery");
   }
+
+  // The payload is a snapshot. The poller may have started W1 since then, and
+  // a dispatch now would cancel that run.
+  if (Date.now() - Date.parse(changedAt) > MAX_AGE_MS) return reply(200, "too_old", { issueId });
 
   // Seeing either key again is a duplicate. The delivery ID header is not
   // signed, so a replay could change it; the second key is all signed data.
@@ -101,8 +116,8 @@ async function handle(request, env) {
   try {
     await dispatch(env, issueId);
   } catch (error) {
-    // Forget the claim so that Linear's retry can dispatch. If this fails too,
-    // the lease runs out before that retry.
+    // Forget the claim so that Linear's first retry can dispatch. If this fails
+    // too, the lease runs out before that retry.
     await callGuard(guard, "release", keys).catch(() => {});
     return reply(502, "dispatch_failed", {
       issueId,
@@ -171,6 +186,10 @@ function readyIssueId(event, env) {
     if (!Array.isArray(before) || readyIds.some((id) => before.includes(id))) return null;
   }
   return issueId;
+}
+
+function isTimestamp(value) {
+  return typeof value === "string" && TIMESTAMP.test(value);
 }
 
 function list(value) {

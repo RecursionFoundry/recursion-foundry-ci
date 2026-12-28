@@ -241,7 +241,7 @@ How the reference bridge does it:
 | --- | --- |
 | Forged webhook | `crypto.subtle.verify` checks the HMAC over the raw bytes, before parsing. |
 | Replay | The signed `webhookTimestamp` must be within 60 seconds. Dispatched changes are remembered for a day by delivery ID and by issue, action and `updatedAt`. The delivery ID header is not signed, so it is not enough alone. |
-| Duplicate dispatch cancels a running worker | A Durable Object per issue lets one request claim a change. A failed dispatch releases the claim, so Linear's retry can succeed. |
+| Duplicate dispatch cancels a running worker | A Durable Object per issue lets one request claim a change. A failed dispatch releases the claim, so Linear's 1-minute retry can succeed. Changes older than 5 minutes are ignored, because the poller may have started W1 since. One gap remains: a poll shortly before a dispatch or that retry can still start W1 twice. |
 | Untrusted text in the workflow | Only an identifier that matches the grammar and the team key is sent. |
 | Stolen installation token | It is limited to one repository and `contents: write`, and is never stored or logged. |
 | Stolen App private key | It is not limited by the token's scope. Use an App for the bridge only, with one permission, installed on one repository, and protect the default branch. |

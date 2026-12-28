@@ -15,7 +15,7 @@ Keep the poller running as a fallback. It picks up whatever the bridge misses.
 1. Checks the `Linear-Signature` HMAC over the raw body, before parsing it.
 2. Rejects a `webhookTimestamp` more than 60 seconds from now.
 3. Ignores everything except an `Issue` of your team that was created with the ready label or just received it. It also ignores issues with a blocking label or in a state W1 does not accept.
-4. Checks that this change was not dispatched before.
+4. Ignores a change that is more than 5 minutes old, and one that was already dispatched.
 5. Creates a GitHub App token limited to one repository and `contents: write`.
 6. Sends this, and nothing else from Linear:
 
@@ -29,13 +29,14 @@ W1 reads the issue again from Linear and repeats the label and state checks. The
 | --- | --- | --- | --- |
 | `200 dispatched` | W1 was started. | yes | no |
 | `200 ignored` / `200 duplicate` | Nothing to do. | no | no |
-| `400`, `401`, `405`, `413` | Bad request, signature or timestamp. | no | yes |
+| `200 too_old` | The change is more than 5 minutes old. Left to the poller. | no | no |
+| `400`, `401`, `405`, `413` | Bad request, signature, timestamp or delivery data. | no | yes |
 | `409 in_progress` | Another copy of this event is being dispatched. | no | yes |
 | `500 misconfigured` | A setting is missing or malformed. The log names it. | no | yes |
 | `500 error` | Unexpected error, such as unavailable storage. | no | yes |
 | `502 dispatch_failed` | GitHub refused or did not answer within 4 seconds. | yes | yes |
 
-Linear [retries](https://linear.app/developers/webhooks) any answer other than 200 after 1 minute, 1 hour and 6 hours, and may disable a webhook that keeps failing.
+Linear [retries](https://linear.app/developers/webhooks) any answer other than 200 after 1 minute, 1 hour and 6 hours, and may disable a webhook that keeps failing. Only the 1-minute retry can still start W1; by the later ones the change is too old.
 
 ## Deploy
 
@@ -89,7 +90,8 @@ Once the bridge works, run the poller less often, for example hourly (`cron: '37
 - **A second dispatch is not harmless.** W1 runs one job per issue and cancels the older one. If the older run had already removed the ready label, the newer one finds nothing to do and the issue is stuck until someone adds the label again. This is why duplicates are tracked in a [Durable Object](https://developers.cloudflare.com/durable-objects/), which handles one claim at a time. [Workers KV](https://developers.cloudflare.com/kv/concepts/how-kv-works/) can take 60 seconds or more to show a write elsewhere, and the [Cache API](https://developers.cloudflare.com/workers/runtime-apis/cache/) is separate in each data center.
 - **What counts as a duplicate.** The same `Linear-Delivery` ID, or the same issue, action and `updatedAt`. The second check matters because the delivery ID is a header, which the signature does not cover. Records are deleted after a day.
 - **A timeout is retried.** If GitHub accepts a dispatch but its answer is lost, the retry starts W1 twice.
-- **Late retries may be rejected.** Linear does not document whether a retry gets a new `webhookTimestamp`. If it does not, retries fail the 60-second check and the poller picks the issue up.
+- **Late retries are ignored.** A retry carries the issue as it was when it changed. An hour later the poller may have started W1, and a dispatch would cancel that run. This has two costs. After an outage of more than a few minutes, the issue waits for the poller. And if a poll starts W1 between the first failure and the 1-minute retry, that retry can still start W1 a second time.
+- **The 1-minute retry may be rejected too.** Linear does not document whether a retry gets a new `webhookTimestamp`. If it does not, the retry fails the 60-second check and the poller picks the issue up.
 - **Left to the poller:** removing a blocking label from an issue that is already ready, moving a ready issue into an accepted state or into your team, renaming a label to the ready label, and issues that W6 puts back in the queue.
 - **Logs** contain the outcome, the issue identifier and GitHub's status code. They never contain secrets or issue text.
 - **Rotating the Linear secret** takes effect at once. Update `LINEAR_WEBHOOK_SECRET` right after.
