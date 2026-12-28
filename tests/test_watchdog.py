@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -2295,8 +2295,9 @@ def test_watchdog_waiting_review_only_prs_do_not_starve_stuck_pr(
     config = _capped(sample_config, 1, mode="same_repo")
     report = run_watchdog_scan(fake_client, "org/repo", config, now=NOW)
     assert report.flagged_prs == (3,)
-    # Nothing beyond what the decision needs is fetched for the waiting PRs.
-    assert {sha for sha, _ in fake_client.workflow_run_queries if sha} == {"sha-3"}
+    # Nothing beyond what the decision needs is fetched for the waiting PRs. For the red
+    # one that includes its workflow runs, because a newer run may replace the failure.
+    assert {sha for sha, _ in fake_client.workflow_run_queries if sha} == {"sha-2", "sha-3"}
 
 
 def test_watchdog_tells_review_only_author_how_to_restart(
@@ -2321,6 +2322,98 @@ def test_watchdog_review_only_uses_configured_green_conclusions(
     strict = replace(config, checks=replace(config.checks, green_conclusions=("success",)))
     (cand,) = run_watchdog_scan(fake_client, "org/repo", strict, now=NOW).candidates
     assert cand.reason == "waiting_for_author"
+
+
+def test_watchdog_review_only_reopened_pr_no_longer_waits_for_its_author(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    """W6 can read workflow runs, so it sees that the reopened PR replaced the failure."""
+    fake_client.prs[1] = {**_open_pr(1), "mergeable": True}
+    failed, passed = _checks("failure"), _checks("success")
+    for suite, checks in ((1, failed), (2, passed)):
+        for check in checks:
+            check |= {"id": suite, "check_suite": {"id": suite}}
+    fake_client.check_runs["sha-1"] = failed + passed
+    # More runs than the 30 that W6 used to read; the oldest are listed last.
+    runs = [{"check_suite_id": n, "workflow_id": n, "event": "push"} for n in range(100, 140)]
+    runs += [{"check_suite_id": n, "workflow_id": 1, "event": "pull_request"} for n in (2, 1)]
+    fake_client.workflow_runs_by_sha["sha-1"] = [
+        {**run, "status": "completed", "updated_at": OLD_TS} for run in runs
+    ]
+    config = _capped(sample_config, 5, mode="same_repo")
+    report = run_watchdog_scan(fake_client, "org/repo", config, now=NOW)
+    assert report.flagged_prs == (1,)
+    assert fake_client.workflow_run_queries == [("sha-1", None)]
+
+
+def test_watchdog_flags_pr_whose_required_check_never_registers(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    """W5 only reports this, so W6 has to pick it up."""
+    fake_client.prs[1] = _open_pr(1, "ai-pr")
+    fake_client.check_runs["sha-1"] = _checks("success")[:1]
+    config = _capped(sample_config, 5)
+    required = replace(config.checks, required=("Unit Tests", "Never Registers"))
+    config = replace(config, checks=required)
+    assert run_watchdog_scan(fake_client, "org/repo", config, now=NOW).flagged_prs == (1,)
+
+
+@pytest.mark.parametrize("status", ["queued", "in_progress", "waiting"])
+@pytest.mark.parametrize(("hours", "flagged"), [(23, ()), (25, (1,))])
+def test_watchdog_flags_pr_whose_check_does_not_finish_within_a_day(
+    fake_client: FakeGitHubClient,
+    sample_config: Config,
+    status: str,
+    hours: int,
+    flagged: tuple[int, ...],
+) -> None:
+    """W5 only reports this, so W6 has to pick it up."""
+    since = (NOW - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    fake_client.prs[1] = _open_pr(1, "ai-pr")
+    config = _capped(sample_config, 5)
+    unfinished = {"name": "Lint", "status": status, "conclusion": None, "started_at": since}
+    fake_client.check_runs["sha-1"] = [*NO_LINT, unfinished]
+    assert run_watchdog_scan(fake_client, "org/repo", config, now=NOW).flagged_prs == flagged
+    # An approval gate registers no check run until someone approves.
+    fake_client.check_runs["sha-1"] = NO_LINT
+    fake_client.workflow_runs_by_sha["sha-1"] = [{"status": status, "updated_at": since}]
+    assert run_watchdog_scan(fake_client, "org/repo", config, now=NOW).flagged_prs == flagged
+    # A longer grace window still applies, and an unknown start is no proof of age.
+    fake_client.check_runs["sha-1"] = []
+    patient = replace(config, limits=replace(config.limits, watchdog_grace_minutes=48 * 60))
+    assert run_watchdog_scan(fake_client, "org/repo", patient, now=NOW).flagged_prs == ()
+    fake_client.workflow_runs_by_sha.clear()
+    fake_client.check_runs["sha-1"] = [*NO_LINT, {**unfinished, "started_at": None}]
+    assert run_watchdog_scan(fake_client, "org/repo", config, now=NOW).flagged_prs == ()
+
+
+@pytest.mark.parametrize(
+    ("reviews", "labels", "stuck"),
+    [
+        pytest.param([], (), True, id="no-verdict"),
+        pytest.param([_review("CHANGES_REQUESTED")], (), True, id="changes-requested"),
+        pytest.param([_review("APPROVED", "sha-0")], (), True, id="outdated-approval"),
+        pytest.param([_review("APPROVED")], (), True, id="approval-not-labelled"),
+        pytest.param([], ("ai-approved",), True, id="unbacked-label"),
+        pytest.param([_review("APPROVED")], ("ai-approved",), False, id="done"),
+    ],
+)
+def test_watchdog_unfinished_run_hides_no_problem_for_more_than_a_day(
+    fake_client: FakeGitHubClient,
+    sample_config: Config,
+    reviews: list[dict[str, object]],
+    labels: tuple[str, ...],
+    stuck: bool,
+) -> None:
+    """For example a deployment that waits for an approval, which can take 30 days."""
+    fake_client.prs[1] = _open_pr(1, "ai-pr", *labels)
+    fake_client.reviews[1] = reviews
+    fake_client.check_runs["sha-1"] = GREEN
+    for hours, flagged in ((23, False), (25, stuck)):
+        since = (NOW - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        fake_client.workflow_runs_by_sha["sha-1"] = [{"status": "waiting", "updated_at": since}]
+        report = run_watchdog_scan(fake_client, "org/repo", _capped(sample_config, 5), now=NOW)
+        assert report.flagged_prs == ((1,) if flagged else ())
 
 
 def test_watchdog_authors_mode_expects_fixes_for_allowed_authors(

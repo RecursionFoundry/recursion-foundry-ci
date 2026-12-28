@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import http.client
 import json
 import os
 import urllib.error
@@ -80,6 +81,8 @@ class GitHubClient(Protocol):
     def compare_commits(self, repo: str, base: str, head: str) -> dict[str, Any]: ...
 
     def list_check_runs(self, repo: str, ref: str) -> list[dict[str, Any]]: ...
+
+    def list_check_suites(self, repo: str, ref: str) -> list[dict[str, Any]]: ...
 
     def get_commit(self, repo: str, sha: str) -> dict[str, Any]: ...
 
@@ -224,6 +227,12 @@ class UrllibGitHubClient:
         except TimeoutError as exc:
             raise GitHubAPIError(
                 f"GitHub API {method} {url} timed out after {self._timeout_s}s",
+                url=url,
+            ) from exc
+        except (http.client.HTTPException, OSError) as exc:
+            # A connection that drops while the response is read raises neither of the above.
+            raise GitHubAPIError(
+                f"GitHub API {method} {url} connection error: {exc!r}",
                 url=url,
             ) from exc
 
@@ -406,6 +415,12 @@ class UrllibGitHubClient:
         return self._paginate_list(
             f"repos/{repo}/commits/{_encode_path_segment(ref)}/check-runs",
             envelope_key="check_runs",
+        )
+
+    def list_check_suites(self, repo: str, ref: str) -> list[dict[str, Any]]:
+        return self._paginate_list(
+            f"repos/{repo}/commits/{_encode_path_segment(ref)}/check-suites",
+            envelope_key="check_suites",
         )
 
     def get_commit(self, repo: str, sha: str) -> dict[str, Any]:

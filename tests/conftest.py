@@ -62,6 +62,7 @@ class FakeGitHubClient:
     posted_comments: list[tuple[str, int, str]] = field(default_factory=list)
     added_labels: list[tuple[str, int, list[str]]] = field(default_factory=list)
     removed_labels: list[tuple[str, int, str]] = field(default_factory=list)
+    check_suites: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     workflow_run_queries: list[tuple[str | None, str | None]] = field(default_factory=list)
     pr_list_labels: list[str | None] = field(default_factory=list)
     pr_fetches: list[int] = field(default_factory=list)
@@ -193,6 +194,10 @@ class FakeGitHubClient:
             seq = self.check_runs_sequence[ref]
             return list(seq.pop(0) if len(seq) > 1 else seq[0])
         return list(self.check_runs.get(ref, []))
+
+    def list_check_suites(self, repo: str, ref: str) -> list[dict[str, Any]]:
+        self._maybe_fail("list_check_suites")
+        return list(self.check_suites.get(ref, []))
 
     def get_commit(self, repo: str, sha: str) -> dict[str, Any]:
         self._maybe_fail("get_commit")

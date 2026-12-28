@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import http.client
 import io
 import json
+import ssl
 import urllib.error
 from typing import Any
 
@@ -324,3 +326,37 @@ def test_is_workflow_active(monkeypatch: pytest.MonkeyPatch) -> None:
         respond(active, failure)
         with pytest.raises(GitHubAPIError):
             client.is_workflow_active("org/repo", "pr-approved.yml")
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        http.client.RemoteDisconnected("closed"),
+        http.client.IncompleteRead(b"partial"),
+        ConnectionResetError(104, "reset"),
+        ssl.SSLEOFError(8, "EOF"),
+        TimeoutError("timed out"),
+        urllib.error.URLError("refused"),
+    ],
+    ids=lambda error: type(error).__name__,
+)
+@pytest.mark.parametrize("fails_in", ["open", "read"])
+def test_dropped_connection_is_an_api_error(
+    monkeypatch: pytest.MonkeyPatch, error: Exception, fails_in: str
+) -> None:
+    def fail(*_: Any) -> Any:
+        raise error
+
+    def open_request(req: Any) -> _FakeResponse:
+        if fails_in == "open":
+            raise error
+        response = _FakeResponse([])
+        monkeypatch.setattr(response, "read", fail, raising=False)
+        return response
+
+    client = UrllibGitHubClient("token")
+    monkeypatch.setattr(client, "_open", open_request)
+    with pytest.raises(GitHubAPIError) as excinfo:
+        client.list_check_runs("org/repo", "sha")
+    # `evaluate-checks --wait` asks again after an error without a status code.
+    assert excinfo.value.status_code is None

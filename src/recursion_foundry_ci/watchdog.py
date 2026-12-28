@@ -164,7 +164,15 @@ def _is_after_cutoff(ts_str: str | None, cutoff: datetime) -> bool:
     return dt is not None and dt > cutoff
 
 
-def _has_active_workflow_runs(runs: Sequence[dict[str, Any]], cutoff: datetime) -> bool:
+# An unfinished run or check counts as activity for this long. A job waits at most 24 hours
+# for a self-hosted runner, so an older one most likely waits for a person's approval or for
+# an app that never answers.
+UNFINISHED_LIMIT = timedelta(hours=24)
+
+
+def _has_active_workflow_runs(
+    runs: Sequence[dict[str, Any]], cutoff: datetime, unfinished_cutoff: datetime
+) -> bool:
     # `waiting`/`requested`/`pending`/`action_required` are live runner states
     # (queued jobs waiting on runners or approvals) — treat them as active so the
     # watchdog never flags a PR whose CI simply has not been picked up yet.
@@ -178,19 +186,26 @@ def _has_active_workflow_runs(runs: Sequence[dict[str, Any]], cutoff: datetime) 
     }
     for run in runs:
         status = str(run.get("status") or "").lower()
-        if status in active_statuses:
+        updated = run.get("updated_at") or run.get("created_at")
+        if status in active_statuses and (
+            not updated or _is_after_cutoff(updated, unfinished_cutoff)
+        ):
             return True
         if status == "completed" and _is_after_cutoff(run.get("updated_at"), cutoff):
             return True
     return False
 
 
-def _has_active_check_runs(check_runs: Sequence[dict[str, Any]], cutoff: datetime) -> bool:
+def _has_active_check_runs(
+    check_runs: Sequence[dict[str, Any]], cutoff: datetime, unfinished_cutoff: datetime
+) -> bool:
     """Check-run recency on head is the proxy for W5 (`workflow_run`) activity."""
     for run in check_runs:
         status = str(run.get("status") or "").lower()
         if status != "completed":
-            return True
+            started = run.get("started_at")
+            if not started or _is_after_cutoff(started, unfinished_cutoff):
+                return True
         ts = run.get("completed_at") or run.get("started_at")
         if _is_after_cutoff(ts if isinstance(ts, str) else None, cutoff):
             return True
@@ -441,6 +456,7 @@ def _waits_for_author(
     repo: str,
     get_issue_events: Callable[[], Sequence[dict[str, Any]]],
     get_check_runs: Callable[[], Sequence[dict[str, Any]]],
+    get_workflow_runs: Callable[[], Sequence[dict[str, Any]]],
     fixers_installed: Callable[[], bool] = lambda: True,
 ) -> bool:
     """True when W3 and W5 do not push to this PR and its author has work to do.
@@ -451,7 +467,14 @@ def _waits_for_author(
     return (
         config.labels.approved not in labels
         and _author_has_work(
-            pr_data, signature, reviews, head_sha, config, get_issue_events, get_check_runs
+            pr_data,
+            signature,
+            reviews,
+            head_sha,
+            config,
+            get_issue_events,
+            get_check_runs,
+            get_workflow_runs,
         )
         and not (
             is_pr_admitted(pr_data, config, repo).fixes_allowed
@@ -474,13 +497,17 @@ def _author_has_work(
     config: Config,
     get_issue_events: Callable[[], Sequence[dict[str, Any]]],
     get_check_runs: Callable[[], Sequence[dict[str, Any]]],
+    get_workflow_runs: Callable[[], Sequence[dict[str, Any]]],
 ) -> bool:
     if awaits_fix_for_head(reviews, head_sha, config, get_issue_events):
         return True
     if signature not in (STUCK_NO_VERDICT, STUCK_CHANGES_REQUESTED, STUCK_OUTDATED_APPROVAL):
         return False
     checks = evaluate_checks(
-        get_check_runs(), config.checks.required, config.checks.green_conclusions
+        get_check_runs(),
+        config.checks.required,
+        config.checks.green_conclusions,
+        get_workflow_runs,
     )
     if checks.any_failed or checks.all_green:
         return checks.any_failed
@@ -610,6 +637,7 @@ def evaluate_watchdog_candidate(
         repo=repo,
         get_issue_events=lambda: issue_events,
         get_check_runs=lambda: check_runs,
+        get_workflow_runs=lambda: workflow_runs,
     ):
         return WatchdogCandidateEvaluation(
             pr_number=pr_number,
@@ -640,8 +668,9 @@ def evaluate_watchdog_candidate(
             linked_issue_id=linked_issue_id,
         )
 
-    runs_active = _has_active_workflow_runs(workflow_runs, cutoff)
-    checks_active = _has_active_check_runs(check_runs, cutoff)
+    unfinished_cutoff = min(cutoff, current_time - UNFINISHED_LIMIT)
+    runs_active = _has_active_workflow_runs(workflow_runs, cutoff, unfinished_cutoff)
+    checks_active = _has_active_check_runs(check_runs, cutoff, unfinished_cutoff)
     events_active = _has_active_label_events(issue_events, config.labels.loop_labels, cutoff)
 
     # W4 only starts once the approval is submitted, so give it the grace window too.
@@ -887,6 +916,7 @@ def run_watchdog_scan(
             signature = _stuck_signature(verdict, labels, head_sha, config, w4_installed=True)
             issue_events: list[dict[str, Any]] | None = None
             check_runs: list[dict[str, Any]] | None = None
+            sha_workflow_runs: list[dict[str, Any]] | None = None
 
             # Bound to this iteration and called before the next one starts.
             def load_issue_events(number: int = pr_number) -> list[dict[str, Any]]:
@@ -900,6 +930,12 @@ def run_watchdog_scan(
                 if check_runs is None:
                     check_runs = client.list_check_runs(repo, sha)
                 return check_runs
+
+            def load_workflow_runs(sha: str = head_sha) -> list[dict[str, Any]]:
+                nonlocal sha_workflow_runs
+                if sha_workflow_runs is None:
+                    sha_workflow_runs = client.list_workflow_runs(repo, head_sha=sha, per_page=100)
+                return sha_workflow_runs
 
             w3_installed = not _may_rest_without_w3(
                 signature, labels, reviews, head_sha, config
@@ -917,6 +953,7 @@ def run_watchdog_scan(
                 repo=repo,
                 get_issue_events=load_issue_events,
                 get_check_runs=load_check_runs,
+                get_workflow_runs=load_workflow_runs,
                 fixers_installed=fixers_installed,
             ):
                 waiting = "waiting_for_author"
@@ -959,7 +996,7 @@ def run_watchdog_scan(
                 )
                 continue
 
-            workflow_runs = client.list_workflow_runs(repo, head_sha=head_sha, per_page=30)
+            workflow_runs = load_workflow_runs()
             if not workflow_runs and branch:
                 workflow_runs = client.list_workflow_runs(repo, branch=branch, per_page=30)
 

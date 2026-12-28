@@ -16,10 +16,12 @@ import pytest
 
 from recursion_foundry_ci.config import (
     DEPENDENCY_BOT_LOGINS,
+    ChecksConfig,
     Config,
     LabelsConfig,
     LinearConfig,
     PrAdmissionConfig,
+    load_config,
 )
 from recursion_foundry_ci.preflight import check_pr_preflight
 from recursion_foundry_ci.prompts import PromptRenderError, render_prompt
@@ -3526,6 +3528,7 @@ def test_w5_worker_only_touches_prs_that_opted_in(
     red = {
         "steps.gate-state.outputs.process_ci": "true",
         "steps.ci.outputs.all_green": "false",
+        "steps.ci.outputs.any_failed": "true",
     }
     assert _eval_if(budget["if"], {**values, **red})
     allowed_expr = budget["env"]["FIXES_ALLOWED"].removeprefix("${{ ").removesuffix(" }}")
@@ -3556,6 +3559,181 @@ def test_w5_worker_only_touches_prs_that_opted_in(
     assert not _steps_that_run(name, {**values, **red}) & after_budget
     ran = _steps_that_run(name, {**values, **red, "steps.budget.outputs.run_fix": "true"})
     assert "Run worker agent to fix failing CI" in ran
+
+
+def test_w5_only_fixes_a_check_that_failed(sample_config: Config) -> None:
+    name = "reusable-ci-review-gate.yml"
+    names = [str(s.get("name")) for s in _reusable_steps(name)]
+    evaluate = names.index("Evaluate required CI checks at head SHA")
+    values = _preflight_values(sample_config, "label", "ai-pr")
+    values["steps.gate-state.outputs.process_ci"] = "true"
+
+    def ran(all_green: str, any_failed: str) -> set[str]:
+        ci = {
+            "steps.ci.outputs.all_green": all_green,
+            "steps.ci.outputs.any_failed": any_failed,
+        }
+        return _steps_that_run(name, {**values, **ci}) & set(names[evaluate + 1 :])
+
+    explain = "Explain why unfinished checks get no CI fix"
+    assert ran("false", "false") == {explain}
+    assert ran("false", "true") == {"Decide CI remediation budget when a check failed"}
+    assert ran("true", "false") == {"Request automated review when required checks are green"}
+
+
+def _checks_json(all_green: bool, any_failed: bool) -> str:
+    return json.dumps({"all_green": all_green, "any_failed": any_failed})
+
+
+@pytest.mark.parametrize(
+    ("checks", "exit_code", "pr", "gh_exit_code", "actions", "succeeds"),
+    [
+        pytest.param(_checks_json(True, False), 0, {}, 0, [], True, id="green"),
+        pytest.param(_checks_json(False, True), 1, {}, 0, [], True, id="red"),
+        pytest.param(_checks_json(False, False), 1, {}, 0, ["wait"], True, id="unfinished"),
+        pytest.param("", 2, {}, 0, [], False, id="outage"),
+        pytest.param(
+            _checks_json(False, False), 1, {"head": "new"}, 0, [], True, id="outdated-run"
+        ),
+        pytest.param(_checks_json(False, False), 1, {"labels": []}, 0, [], True, id="not-admitted"),
+        pytest.param(
+            _checks_json(False, False),
+            1,
+            {"labels": ["ai-pr", "ai-approved"], "approved": "old"},
+            0,
+            ["clear", "wait"],
+            True,
+            id="stale-approval",
+        ),
+        pytest.param(
+            _checks_json(False, False),
+            1,
+            {"labels": ["ai-pr", "ai-approved"], "approved": "sha-1"},
+            0,
+            [],
+            True,
+            id="valid-approval",
+        ),
+        pytest.param(
+            _checks_json(False, False),
+            1,
+            {"labels": ["ai-pr", "ai-approved", "needs-human"], "approved": "old"},
+            0,
+            [],
+            True,
+            id="needs-human",
+        ),
+        # The label must not stay on during the wait. The clearing step tries again.
+        pytest.param(
+            _checks_json(False, False),
+            1,
+            {"labels": ["ai-pr", "ai-approved"], "approved": "old"},
+            1,
+            ["clear"],
+            False,
+            id="label-not-cleared",
+        ),
+    ],
+)
+def test_w5_waits_for_unfinished_checks_before_it_reads_the_pr(
+    tmp_path: Path,
+    checks: str,
+    exit_code: int,
+    pr: dict[str, Any],
+    gh_exit_code: int,
+    actions: list[str],
+    succeeds: bool,
+) -> None:
+    steps = _reusable_steps("reusable-ci-review-gate.yml")
+    names = [str(s.get("name")) for s in steps]
+    step = steps[names.index("Wait for required checks that are still running")]
+    # The head and labels may change during the wait, so everything else comes after it.
+    ids = [s.get("id") for s in steps]
+    assert ids.index("pr") < steps.index(step) < ids.index("preflight") < ids.index("ci")
+    assert not _eval_if(step["if"], {"steps.pr.outputs.skip": "true"})
+    assert _eval_if(step["if"], {"steps.pr.outputs.skip": "false"})
+    # An API error or a long poll timeout must not skip the steps below.
+    assert step["continue-on-error"] is True
+    preflight_env = steps[ids.index("preflight")]["env"]
+    assert step["env"] == {
+        **preflight_env,
+        "RUN_SHA": "${{ steps.pr.outputs.run_sha }}",
+        "LABEL_APPROVED": "${{ steps.cfg.outputs.label_approved }}",
+    }
+
+    # The checks and `gh` are stubs. The preflight and the gate decision are the real ones.
+    reviewer = load_config(REPO_ROOT / ".agentic-ci.toml").bots.reviewer_login
+    review = {
+        "id": 1,
+        "user": {"login": reviewer},
+        "state": "APPROVED",
+        "commit_id": pr.get("approved"),
+        "submitted_at": "2026-10-01T02:00:00Z",
+    }
+    head = {"ref": "feature/x", "sha": pr.get("head", "sha-1"), "repo": {"full_name": "org/repo"}}
+    pull = {
+        "number": 1,
+        "state": "open",
+        "user": {"login": "octocat"},
+        "labels": [{"name": name} for name in pr.get("labels", ["ai-pr"])],
+        "head": head,
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+    }
+    log = tmp_path / "log"
+    stubs = {
+        "rf-ci": f"""#!{sys.executable}
+import sys
+sys.path[:0] = [{str(REPO_ROOT)!r}, {str(REPO_ROOT / "src")!r}]
+from recursion_foundry_ci.cli import run_cli
+from tests.conftest import FakeGitHubClient
+if "evaluate-checks" in sys.argv:
+    print(*sys.argv[1:], file=open({str(log)!r}, "a"))
+    print({checks!r})
+    sys.exit({exit_code})
+client = FakeGitHubClient()
+client.prs[1] = {pull!r}
+client.reviews[1] = {[review] if "approved" in pr else []!r}
+client.commits["sha-1"] = {{"commit": {{"committer": {{"date": "2026-10-01T01:00:00Z"}}}}}}
+sys.exit(run_cli(sys.argv[1:], client=client))
+""",
+        "gh": f"""#!/bin/bash
+echo "$*" >> "{log}"
+exit {gh_exit_code}
+""",
+    }
+    for name, text in stubs.items():
+        (tmp_path / name).write_text(text, encoding="utf-8")
+        (tmp_path / name).chmod(0o755)
+    config = str(REPO_ROOT / ".agentic-ci.toml")
+    env = dict.fromkeys(step["env"], "x") | {
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "RF_CI_CONFIG": config,
+        "GH_REPO": "org/repo",
+        "PR_NUMBER": "1",
+        "RUN_SHA": "sha-1",
+        "LABEL_APPROVED": "ai-approved",
+    }
+    result = subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True, text=True)
+    assert (result.returncode == 0) is succeeds, result.stderr
+    evaluate = f"--config {config} evaluate-checks --repo org/repo --ref sha-1"
+    calls = {
+        "clear": "api repos/org/repo/issues/1/labels/ai-approved --method DELETE",
+        "wait": f"{evaluate} --wait",
+    }
+    assert log.read_text(encoding="utf-8").splitlines() == [
+        evaluate,
+        *(calls[action] for action in actions),
+    ]
+
+
+def test_w5_job_has_time_for_the_wait_and_the_worker() -> None:
+    (job,) = _load_yaml_if_available(WORKFLOWS_DIR / "reusable-ci-review-gate.yml")["jobs"].values()
+    steps = {s.get("name"): s for s in job["steps"]}
+    wait = steps["Wait for required checks that are still running"]["timeout-minutes"]
+    worker = steps["Run worker agent to fix failing CI"]["timeout-minutes"]
+    # The step limit must not cut off the default poll timeout.
+    assert wait * 60 > ChecksConfig().poll_timeout_seconds
+    assert job["timeout-minutes"] >= wait + worker + 30
 
 
 @pytest.mark.parametrize(
