@@ -411,9 +411,8 @@ mirror_pr_lifecycle = false        # false (default): the native Linear GitHub
 
 [linear]
 team_key = "REC"                   # your Linear team key, e.g. "REC"
-worker_author_name = "…"           # stable identity of the worker's comment author:
-                                   # app/bot name, immutable email, or user UUID —
-                                   # never a mutable display name
+worker_author_name = "…"           # UUID of the user or app that LINEAR_API_KEY belongs
+                                   # to: the `id` from the Linear query `{ viewer { id } }`
 # Optional outcome-mirroring state names ("" = no-op). Needs-human escalations
 # consume state_needs_human on every backend; the lifecycle states below are
 # consumed only when mirror_pr_lifecycle = true (state_done is currently
@@ -591,12 +590,12 @@ reusable workflow** form: every workflow now also ships as a
 
 The design goal is that every autonomous action fails **closed**: when a guard cannot prove the action is safe, the workflow escalates to `needs-human` instead of proceeding. The threat model is honest about what remains — prompt injection is treated as a *when*, not an *if*, and the architecture is built so a compromised agent still cannot escalate itself.
 
-When `[tracker].backend = "linear"` is enabled, comment-marker authentication (`<!-- ai-deferred-workflows -->`) compares normalized Linear comment authors (`botActor.name` → `user.email` → `user.id` → `user.name` → `user.displayName`) against `[linear].worker_author_name`. Configure `[linear].worker_author_name` to a stable identity — the OAuth/app `botActor.name`, an immutable user email, or a user UUID — **never** a mutable `user.name` or `displayName` that any workspace member could change to impersonate the worker. A user UUID is preferred over an email so PII does not land in `$GITHUB_OUTPUT`.
+When `[tracker].backend = "linear"` is enabled, comment-marker authentication (`<!-- ai-deferred-workflows -->`) checks the Linear comment author against `[linear].worker_author_name`. Set it to the UUID of the user or app that `LINEAR_API_KEY` belongs to: run the query `{ viewer { id } }` with that key. An app token (`actor=app`) works the same way, because Linear gives each installed app its own user. A user's comment matches by UUID or email, in any letter case. Prefer the UUID: it never changes, and it keeps the worker's email out of `$GITHUB_OUTPUT`. A user's `name` and `displayName` never match, because they can be changed to impersonate the worker. If Linear credits the worker's comments to a bot (`botActor`) instead of a user, only the bot's exact name matches. Bot names are not unique, so review which apps your workspace installs.
 
-When `[tracker].backend = "jira"` is enabled, the same authentication compares comment authors normalized by `UrllibJiraClient` to the raw `author.accountId` against `[jira].worker_author_id`. The Atlassian `accountId` is stable and immutable, so Linear's mutable-displayName WARNING stays Linear-specific — but you must configure the **API-token identity's own accountId** (visible via the Jira REST API for the account backing `JIRA_EMAIL`); configuring a different user's accountId would fail authentication in the same fail-open direction as the Linear case.
+When `[tracker].backend = "jira"` is enabled, the same authentication compares comment authors normalized by `UrllibJiraClient` to the raw `author.accountId` against `[jira].worker_author_id`. The Atlassian `accountId` is stable and immutable, so the bot-name risk above does not exist on Jira — but you must configure the **API-token identity's own accountId** (visible via the Jira REST API for the account backing `JIRA_EMAIL`); configuring a different user's accountId would fail authentication in the same fail-open direction as the Linear case.
 
 > [!WARNING]
-> Runtime verification of `[linear].worker_author_name` (an API check that the configured value resolves to a stable identity, failing closed when it only matches a mutable `displayName`) is **not implemented**. The offline config validation guarantees only format sanity — getting the identity wrong fails open toward auto-close (the worker's own marker fails authentication, flipping the PR body to `Closes TEAM-N` and closing issues with pending protected-path work). Double-check the configured value against the bot/app name, email, or UUID in your Linear workspace, and prefer a user UUID over an email so PII does not land in `$GITHUB_OUTPUT`.
+> Runtime verification of `[linear].worker_author_name` (an API check that the configured value belongs to the `LINEAR_API_KEY` identity) is **not implemented**. The offline config validation guarantees only format sanity — getting the identity wrong fails open toward auto-close (the worker's own marker fails authentication, flipping the PR body to `Closes TEAM-N` and closing issues with pending protected-path work). Compare the configured value with the `id` that `{ viewer { id } }` returns for `LINEAR_API_KEY`.
 
 Full analysis — STRIDE, App permission matrix, runner-isolation trade-offs, and honest residual risk — lives in [`docs/threat-model.md`](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/docs/threat-model.md), with the non-negotiable invariants and hardening checklist in [`SECURITY.md`](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/SECURITY.md).
 

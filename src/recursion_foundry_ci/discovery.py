@@ -63,20 +63,18 @@ class TrackerState:
 
 @dataclass(frozen=True)
 class TrackerDiscovery:
-    # Immutable account ID: Linear user UUID or Jira `accountId`.
+    # Immutable account ID, for `[linear].worker_author_name` (the user UUID, also
+    # for an app) or `[jira].worker_author_id` (the `accountId`).
     account_id: str
-    # Value for `[linear].worker_author_name` or `[jira].worker_author_id`. On Linear
-    # this is not the UUID: comments are matched by app name or email first.
-    worker_author: str
     states: tuple[TrackerState, ...]
 
 
 def discover_linear(*, team_key: str, api_url: str | None = None) -> TrackerDiscovery:
     """Look up the `LINEAR_API_KEY` identity and the team's workflow states."""
     client = UrllibLinearClient.from_env(team_key=team_key, api_url=api_url)
-    account_id, worker_author = client.viewer_identity()
+    account_id = client.viewer_id()
     states = tuple(TrackerState(*state) for state in client.list_workflow_states())
-    return TrackerDiscovery(account_id, worker_author, states)
+    return TrackerDiscovery(account_id, states)
 
 
 def discover_jira(*, base_url: str, project_key: str) -> TrackerDiscovery:
@@ -84,7 +82,7 @@ def discover_jira(*, base_url: str, project_key: str) -> TrackerDiscovery:
     client = UrllibJiraClient.from_env(base_url=base_url, project_key=project_key)
     account_id = client.verify_credentials()
     states = tuple(TrackerState(*state) for state in client.list_project_statuses())
-    return TrackerDiscovery(account_id, account_id, states)
+    return TrackerDiscovery(account_id, states)
 
 
 def discover_ci(repo_root: str | Path, *, default_branch: str = "main") -> CiDiscovery:

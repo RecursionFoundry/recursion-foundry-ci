@@ -92,8 +92,8 @@ question_timeout_seconds = 5400
 # Linear configuration — required when [tracker].backend = "linear".
 # [linear]
 # team_key = "REC"                   # Linear team key, e.g. "REC"
-# worker_author_name = "…"           # Stable worker identity: app/bot name, immutable
-#                                    # email, or user UUID — never a mutable display name.
+# worker_author_name = "…"           # UUID of the user or app that LINEAR_API_KEY belongs
+#                                    # to: the `id` from the Linear query `{ viewer { id } }`
 # Optional outcome-mirroring state names (empty string = no-op). Needs-human
 # escalations (W2/W3/W5, W6 watchdog, and all W1 failure paths) mirror
 # `state_needs_human` on every backend. The lifecycle states `state_in_progress`

@@ -819,7 +819,7 @@ def test_list_issue_comments_normalizes_marker_contract(
         },
         {
             "id": "c4",
-            "body": "immutable id wins",
+            "body": "no email",
             "createdAt": None,
             "url": None,
             "user": {"id": "u2", "name": "Name", "displayName": "Display"},
@@ -833,8 +833,7 @@ def test_list_issue_comments_normalizes_marker_contract(
             "user": None,
             "botActor": {"id": "b1", "name": "ci-worker[app]"},
         },
-        # botActor wins even when a user object is present: the app is the
-        # author of record for app-posted comments.
+        # botActor wins even when a user object is present.
         {
             "id": "c5",
             "body": "app via bot",
@@ -859,6 +858,8 @@ def test_list_issue_comments_normalizes_marker_contract(
             "botActor": None,
         },
         {"id": "c3", "body": None, "createdAt": None, "url": None, "user": None, "botActor": None},
+        # A name alone is no identity.
+        {"id": "c7", "body": "x", "user": {"name": "ci-worker", "displayName": "ci-worker"}},
     ]
     calls: list[tuple[Any, dict[str, Any]]] = []
     routes = {
@@ -872,13 +873,14 @@ def test_list_issue_comments_normalizes_marker_contract(
     assert comments[0]["body"] == "marker: approved"
     assert comments[0]["created_at"] == "2026-11-28T00:00:00Z"
     assert comments[1]["user"] == {"login": "u2"}
-    # OAuth-app comments carry no user; botActor.name is the author identity.
+    # A comment credited to a bot is matched by the bot's name.
     assert comments[2]["user"] == {"login": "ci-worker[app]"}
     assert comments[3]["user"] == {"login": "ci-worker[app]"}
     assert comments[4]["user"] == {"login": "real@example.com"}
     assert comments[5]["user"] == {"login": ""}
     assert comments[5]["body"] == ""
     assert comments[5]["created_at"] == ""
+    assert comments[6]["user"] == {"login": ""}
 
 
 def test_list_issue_comments_paginates_with_cursors(
@@ -937,7 +939,7 @@ def test_post_issue_comment_resolves_uuid_and_normalizes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[tuple[Any, dict[str, Any]]] = []
-    comment_payload = {
+    comment_payload: dict[str, Any] = {
         "id": "c1",
         "body": "hi",
         "createdAt": "2026-11-28T01:00:00Z",
@@ -956,6 +958,11 @@ def test_post_issue_comment_resolves_uuid_and_normalizes(
     assert comment["created_at"] == "2026-11-28T01:00:00Z"
     creates = [p for _, p in calls if _op_name(p) == "CommentCreate"]
     assert creates[0]["variables"]["input"] == {"issueId": ISSUE_UUID, "body": "hi"}
+
+    # Posted and listed comments name the worker in the same way.
+    comment_payload.update(user={"id": "u1", "email": "w@example.com"}, botActor=None)
+    client._worker_author = "u1"
+    assert client.post_issue_comment("REC-42", "hi")["user"] == {"login": "u1"}
 
 
 def test_post_issue_comment_success_false_fails_closed(
