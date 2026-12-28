@@ -87,7 +87,7 @@ async function handle(request, env) {
 
   const deliveryId = request.headers.get("linear-delivery") ?? "";
   const updatedAt = event.data.updatedAt;
-  // When the change happened. `webhookTimestamp` is when this copy was sent.
+  // When the change happened. `webhookTimestamp` is when the webhook was sent.
   const changedAt = event.createdAt;
   if (
     !DELIVERY_ID.test(deliveryId) ||

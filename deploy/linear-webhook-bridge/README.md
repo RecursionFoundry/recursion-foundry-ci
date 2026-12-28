@@ -34,7 +34,7 @@ W1 reads the issue again from Linear and repeats the label and state checks. The
 | `409 in_progress` | Another copy of this event is being dispatched. | no | yes |
 | `500 misconfigured` | A setting is missing or malformed. The log names it. | no | yes |
 | `500 error` | Unexpected error, such as unavailable storage. | no | yes |
-| `502 dispatch_failed` | GitHub refused or did not answer within 4 seconds. | yes | yes |
+| `502 dispatch_failed` | The private key is damaged, or GitHub refused or did not answer within 4 seconds. | yes, unless the key is damaged | yes |
 
 Linear [retries](https://linear.app/developers/webhooks) any answer other than 200 after 1 minute, 1 hour and 6 hours, and may disable a webhook that keeps failing. Only the 1-minute retry can still start W1; by the later ones the change is too old.
 
@@ -90,7 +90,7 @@ Once the bridge works, run the poller less often, for example hourly (`cron: '37
 - **A second dispatch is not harmless.** W1 runs one job per issue and cancels the older one. If the older run had already removed the ready label, the newer one finds nothing to do and the issue is stuck until someone adds the label again. This is why duplicates are tracked in a [Durable Object](https://developers.cloudflare.com/durable-objects/), which handles one claim at a time. [Workers KV](https://developers.cloudflare.com/kv/concepts/how-kv-works/) can take 60 seconds or more to show a write elsewhere, and the [Cache API](https://developers.cloudflare.com/workers/runtime-apis/cache/) is separate in each data center.
 - **What counts as a duplicate.** The same `Linear-Delivery` ID, or the same issue, action and `updatedAt`. The second check matters because the delivery ID is a header, which the signature does not cover. Records are deleted after a day.
 - **W1 can still start twice** if a poll lands before W1 has claimed the issue (removed the ready label), or if GitHub accepts a dispatch but its answer is lost, because Linear then retries.
-- **Late retries are ignored.** A retry carries the issue as it was when it changed. An hour later the poller may have started W1, and a dispatch would cancel that run. The cost: after an outage of more than a few minutes, the issue waits for the poller.
+- **Late retries are ignored.** A retry carries the issue as it was when it changed. An hour later the poller may have started W1, and a dispatch would cancel that run. The cost: if the 1-minute retry fails too, the issue waits for the poller.
 - **The 1-minute retry may be rejected too.** Linear does not document whether a retry gets a new `webhookTimestamp`. If it does not, the retry fails the 60-second check and the poller picks the issue up.
 - **Left to the poller:** removing a blocking label from an issue that is already ready, moving a ready issue into an accepted state or into your team, renaming a label to the ready label, and issues that W6 puts back in the queue.
 - **Logs** contain the outcome, the issue identifier and GitHub's status code. They never contain secrets or issue text.
