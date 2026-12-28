@@ -542,7 +542,8 @@ class UrllibJiraClient:
         url: str,
         payload: dict[str, Any] | None = None,
         allow_empty: bool = False,
-    ) -> dict[str, Any] | None:
+        expect: type = dict,
+    ) -> Any:
         """Send one request and return the decoded JSON object (fail-closed).
 
         Every failure mode — HTTP error, network/timeout/connection failure,
@@ -552,7 +553,8 @@ class UrllibJiraClient:
         from label updates and workflow transitions) flow through as `None`;
         a NON-empty response still decodes and validates strictly — invalid
         JSON, a non-object envelope, and HTTP failures fail closed
-        regardless of the flag.
+        regardless of the flag. `expect=list` is for endpoints that answer
+        with a JSON array.
         """
         headers: dict[str, str] = {
             "Accept": "application/json",
@@ -608,9 +610,10 @@ class UrllibJiraClient:
                 status_code=status,
                 url=url,
             ) from exc
-        if not isinstance(decoded, dict):
+        if not isinstance(decoded, expect):
+            shape = "array" if expect is list else "object"
             raise JiraAPIError(
-                f"Jira API {url} returned a non-object JSON payload",
+                f"Jira API {url} returned a non-{shape} JSON payload",
                 status_code=status,
                 url=url,
             )
@@ -658,6 +661,26 @@ class UrllibJiraClient:
             # identity comparisons).
             raise JiraAPIError(f"Jira API {url} response must carry a non-blank accountId")
         return raw_account_id.strip()
+
+    def list_project_statuses(self) -> list[tuple[str, str]]:
+        """List the project's distinct `(status name, status category key)` pairs."""
+        url = f"{self._base_url}/rest/api/3/project/{self._project_key}/statuses"
+        statuses: list[tuple[str, str]] = []
+        # The endpoint repeats every status under each issue type that uses it.
+        for issue_type in self._request(method="GET", url=url, expect=list):
+            entries = issue_type.get("statuses") if isinstance(issue_type, dict) else None
+            if not isinstance(entries, list):
+                raise JiraAPIError("Jira project statuses must be grouped by issue type")
+            for entry in entries:
+                name = entry.get("name") if isinstance(entry, dict) else None
+                category = entry.get("statusCategory") if isinstance(entry, dict) else None
+                key = category.get("key") if isinstance(category, dict) else None
+                if not isinstance(name, str) or not name.strip() or not isinstance(key, str):
+                    raise JiraAPIError("Jira project status must carry a name and a category key")
+                statuses.append((name.strip(), key.lower()))
+        if not statuses:
+            raise JiraAPIError(f"Jira project {self._project_key!r} has no statuses")
+        return list(dict.fromkeys(statuses))
 
     def _issue_ref(self, issue_id: str) -> str:
         """Trim and percent-encode an issue reference as one path segment.

@@ -163,11 +163,23 @@ query TeamStates($filter: WorkflowStateFilter!, $after: String) {
     nodes {
       id
       name
+      type
     }
     pageInfo {
       hasNextPage
       endCursor
     }
+  }
+}
+"""
+
+_QUERY_VIEWER = """
+query Viewer {
+  viewer {
+    id
+    name
+    email
+    app
   }
 }
 """
@@ -915,14 +927,49 @@ class UrllibLinearClient:
         label_id = self._resolve_label_id(label)
         self._issue_update(issue_id, {"removedLabelIds": [label_id]})
 
-    def _load_states(self) -> None:
-        """Populate the per-instance `state name -> id` cache for the team."""
-        nodes = self._paginate_connection(
+    def viewer_identity(self) -> tuple[str, str]:
+        """Return the API key's `(user UUID, comment author)`.
+
+        The author is what `_normalize_comment_author` yields for comments this key
+        posts, so it is the value `[linear].worker_author_name` is compared with.
+        """
+        viewer = self.graphql(_QUERY_VIEWER).get("viewer")
+        user_id = viewer.get("id") if isinstance(viewer, dict) else None
+        if not isinstance(user_id, str) or not user_id.strip():
+            raise LinearAPIError("Linear viewer response must carry a non-blank id")
+        # Linear credits comments by an application to `botActor`, others to `user`.
+        credited_as = "botActor" if viewer.get("app") is True else "user"
+        author = _normalize_comment_author({credited_as: viewer})
+        if not author:
+            raise LinearAPIError("Linear viewer has no name its comments can be matched by")
+        return user_id.strip(), author
+
+    def list_workflow_states(self) -> list[tuple[str, str]]:
+        """List the team's `(state name, state type)` pairs."""
+        states: list[tuple[str, str]] = []
+        for node in self._fetch_states():
+            name, state_type = node.get("name"), node.get("type")
+            if not isinstance(name, str) or not name.strip() or not isinstance(state_type, str):
+                raise LinearAPIError("Linear workflow state must carry a name and a type")
+            states.append((name.strip(), state_type.lower()))
+        if not states:
+            raise LinearAPIError(
+                f"Linear team {self._team_key!r} has no workflow states visible to this API key; "
+                "check the team key"
+            )
+        return states
+
+    def _fetch_states(self) -> list[dict[str, Any]]:
+        return self._paginate_connection(
             query=_QUERY_STATES,
             node_path=("workflowStates",),
             source="workflow state listing",
             variables={"filter": {"team": {"key": {"eq": self._team_key}}}},
         )
+
+    def _load_states(self) -> None:
+        """Populate the per-instance `state name -> id` cache for the team."""
+        nodes = self._fetch_states()
         states: dict[str, str] = {}
         for node in nodes:
             state_id = str(node.get("id") or "")

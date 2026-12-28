@@ -67,6 +67,8 @@ model = ""
 timeout_minutes = 120
 
 [hitl]
+# With a Linear or Jira tracker, github_comment cannot deliver W1's questions and
+# notices; PR notices still arrive.
 backend = "github_comment"          # github_comment | slack | telegram | webhook | noop
 question_timeout_seconds = 5400
 # Slack sender allowlist (Slack member IDs like "U012AB3CD"). When non-empty,
@@ -160,9 +162,9 @@ question_timeout_seconds = 5400
 # Max W1 dispatches per scheduled Jira intake poller tick (integer >= 1):
 # poller_max_dispatch = 5
 
-# JIRA LABEL CONSTRAINT (documentation-only today): Jira labels cannot contain
-# spaces and cannot exceed 255 characters. Neither `parse_config` nor
-# `UrllibJiraClient` rejects spaces (an invalid label surfaces as Jira's HTTP
-# 400), so when backend = "jira" set [labels].ready_for_work — and every label
-# the loop mutates — to a space-free token like "ready-for-work". The
-# committed "Ready for work" default stays unchanged for GitHub/Linear.
+# JIRA LABEL CONSTRAINT: Jira labels cannot contain spaces or exceed 255
+# characters. With backend = "jira", `rf-ci validate-config` checks the labels the
+# loop sends to Jira: ready_for_work, ai_pr, needs_human, workflow_changes, and
+# approved if mirror_pr_lifecycle = true. A bad one is an error in a local run and
+# a warning in GitHub Actions. The default "Ready for work" has spaces, so set
+# [labels].ready_for_work = "ready-for-work".

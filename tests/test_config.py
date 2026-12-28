@@ -7,7 +7,14 @@ from pathlib import Path
 
 import pytest
 
-from recursion_foundry_ci.config import ConfigError, load_config, parse_config
+from recursion_foundry_ci.config import (
+    ConfigError,
+    config_warnings,
+    hitl_tracker_conflict,
+    jira_label_problem,
+    load_config,
+    parse_config,
+)
 from recursion_foundry_ci.protected_paths import find_protected_path_violations
 
 
@@ -823,3 +830,112 @@ def test_pr_admission_invalid_values_rejected(section: dict[str, object], messag
 def test_identical_worker_and_reviewer_logins_rejected(bots: dict[str, str]) -> None:
     with pytest.raises(ConfigError, match="must differ.*separate GitHub App for the reviewer"):
         parse_config({"checks": {"required": ["Guardrails"]}, "bots": bots})
+
+
+def _label_problem(labels: dict[str, object], **tracker: object) -> str | None:
+    raw = {
+        **_jira_config(),
+        "tracker": {"backend": "jira", **tracker},
+        "labels": {"ready_for_work": "ready-for-work", **labels},
+    }
+    return jira_label_problem(parse_config(raw))
+
+
+@pytest.mark.parametrize("name", ["ready_for_work", "ai_pr", "needs_human", "workflow_changes"])
+def test_jira_label_problem(name: str) -> None:
+    # Jira also refuses other whitespace, such as a no-break space.
+    for value in ("My label", "My\u00a0label", "My\nlabel"):
+        problem = _label_problem({name: value})
+        assert problem and problem.startswith(f"[labels].{name} must not contain spaces")
+        assert "Use a name like 'My-label'" in problem
+        assert problem.isprintable()
+        assert _label_problem({name: value}, backend="github") is None
+    assert "must be at most 255 characters" in (_label_problem({name: "x" * 256}) or "")
+    assert _label_problem({name: "x" * 255}) is None
+
+
+def test_jira_label_problem_ignores_labels_jira_never_receives() -> None:
+    labels: dict[str, object] = {
+        "review_requested": "review requested",
+        "review_pending": "review pending",
+        "container_labels": ["big epic"],
+        "approved": "ai approved",
+    }
+    assert _label_problem(labels) is None
+    # W4 adds `approved` to the Jira issue only when it mirrors the PR lifecycle.
+    assert "[labels].approved" in (_label_problem(labels, mirror_pr_lifecycle=True) or "")
+
+
+def _tracker_config(backend: str, **sections: dict[str, object]) -> dict[str, object]:
+    raw: dict[str, object] = {
+        "checks": {"required": ["Guardrails"]},
+        "tracker": {"backend": backend},
+        "labels": {"ready_for_work": "ready-for-work"},
+        "linear": {"team_key": "REC", "worker_author_name": "bot"},
+        "jira": {
+            "base_url": "https://jira.example.com",
+            "project_key": "REC",
+            "worker_author_id": "abc",
+        },
+    }
+    for name, values in sections.items():
+        raw[name] = {**raw.get(name, {}), **values}  # type: ignore[dict-item]
+    return raw
+
+
+@pytest.mark.parametrize("backend", ["linear", "jira"])
+def test_hitl_tracker_conflict(backend: str) -> None:
+    # `github_comment` is the default, so leaving out [hitl] conflicts as well.
+    config = parse_config(_tracker_config(backend))
+    message = hitl_tracker_conflict(config)
+    assert message and message.startswith('[hitl].backend = "github_comment" does not work')
+    assert f'[tracker].backend = "{backend}"' in message
+    assert "or override it with the HITL_BACKEND repository variable" in message
+    assert hitl_tracker_conflict(config, hitl_backend="slack") is None
+
+    # The message names the setting in effect. Unsetting it helps only if the file is fine.
+    message = hitl_tracker_conflict(config, hitl_backend="github_comment")
+    assert message and message.startswith('RF_CI_HITL_BACKEND = "github_comment" does not work')
+    assert "unset" not in message
+    slack = parse_config(_tracker_config(backend, hitl={"backend": "slack"}))
+    assert hitl_tracker_conflict(slack) is None
+    message = hitl_tracker_conflict(slack, hitl_backend="github_comment")
+    assert message and 'or unset it to use [hitl].backend = "slack"' in message
+
+    assert hitl_tracker_conflict(parse_config(_tracker_config("github"))) is None
+
+
+@pytest.mark.parametrize(
+    ("backend", "claimable"),
+    [
+        ("linear", {"intake_allowed_state_types": ["unstarted", "started"]}),
+        ("jira", {"intake_allowed_state_categories": ["new", "indeterminate"]}),
+    ],
+)
+def test_warns_when_a_claimed_issue_cannot_be_requeued(
+    backend: str, claimable: dict[str, object]
+) -> None:
+    def warnings(mirror: bool = True, **states: object) -> tuple[str, ...]:
+        tracker = {"mirror_pr_lifecycle": mirror}
+        return config_warnings(
+            parse_config(_tracker_config(backend, tracker=tracker, **{backend: states}))
+        )
+
+    (warning,) = warnings(state_in_progress="In Progress")
+    assert f"Set [{backend}].state_ready" in warning
+    assert "\n" not in warning
+
+    assert warnings(state_in_progress="In Progress", state_ready="Todo") == ()
+    assert warnings(state_in_progress="In Progress", mirror=False) == ()
+    assert warnings() == ()
+    # W6 needs no state change if the in-progress state is itself dispatchable.
+    assert warnings(state_in_progress="In Progress", **claimable) == ()
+
+
+def test_shipped_configs_have_no_pitfalls() -> None:
+    root = Path(__file__).resolve().parent.parent
+    for name in (".agentic-ci.toml", ".agentic-ci.qa.toml", ".agentic-ci.example.toml"):
+        config = load_config(root / name)
+        assert hitl_tracker_conflict(config) is None, name
+        assert jira_label_problem(config) is None, name
+        assert config_warnings(config) == (), name

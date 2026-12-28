@@ -32,6 +32,7 @@ _DNS_HOSTNAME_RE = re.compile(
 )
 _JIRA_PROJECT_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+_JIRA_LABEL_MAX_LENGTH = 255
 
 
 def has_unsafe_author_chars(value: str) -> bool:
@@ -399,6 +400,89 @@ def _validate_jira_base_url(value: str) -> str:
 
     host_part = f"[{hostname}]" if host_is_ip and ":" in hostname else hostname
     return f"https://{host_part}:{port}" if port is not None else f"https://{host_part}"
+
+
+# `parse_config` runs neither of the next two checks. Every `rf-ci` command calls it, and
+# a setup that never uses the setting in question works (for example W2-W6 without W1).
+def jira_label_problem(config: Config) -> str | None:
+    """Return why Jira refuses a label that the loop sends to it, or None.
+
+    The review labels exist only on GitHub PRs, and `container_labels` are only
+    compared with the labels an issue already has.
+    """
+    if config.tracker.backend != "jira":
+        return None
+    sent = ["ready_for_work", "ai_pr", "needs_human", "workflow_changes"]
+    if config.tracker.mirror_pr_lifecycle:
+        sent.append("approved")
+    for name in sent:
+        value = getattr(config.labels, name)
+        if any(ch.isspace() for ch in value):
+            return (
+                f'[labels].{name} must not contain spaces when [tracker].backend = "jira" '
+                f"(Jira rejects such labels), got {value!r}. Use a name like "
+                f"{'-'.join(value.split())!r} and rename the label in Jira and GitHub to match"
+            )
+        if len(value) > _JIRA_LABEL_MAX_LENGTH:
+            return (
+                f"[labels].{name} must be at most {_JIRA_LABEL_MAX_LENGTH} characters when "
+                f'[tracker].backend = "jira", got {len(value)}. Use a shorter name'
+            )
+    return None
+
+
+def hitl_tracker_conflict(config: Config, *, hitl_backend: str | None = None) -> str | None:
+    """Return why the HITL backend cannot serve the tracker, or None if it can.
+
+    `hitl_backend` is the value of `RF_CI_HITL_BACKEND`, which overrides `[hitl].backend`.
+    """
+    if config.tracker.backend not in ("linear", "jira"):
+        return None
+    if (hitl_backend or config.hitl.backend) != "github_comment":
+        return None
+    working = "slack, telegram, or webhook (or noop to send no notices at all)"
+    if hitl_backend:
+        source = "RF_CI_HITL_BACKEND"
+        advice = f"Set it (in workflows, the HITL_BACKEND repository variable) to {working}"
+        if config.hitl.backend != "github_comment":
+            advice += f', or unset it to use [hitl].backend = "{config.hitl.backend}"'
+    else:
+        source = "[hitl].backend"
+        advice = (
+            f"Set it to {working}, or override it with the HITL_BACKEND repository variable "
+            "(RF_CI_HITL_BACKEND in a local run)"
+        )
+    return (
+        f'{source} = "github_comment" does not work with [tracker].backend = '
+        f'"{config.tracker.backend}": W1 sends its questions and notices to the tracker issue, '
+        f"where a GitHub comment cannot be posted, so they are lost. {advice}"
+    )
+
+
+def config_warnings(config: Config) -> tuple[str, ...]:
+    """Return one-line warnings about settings that are valid but probably unintended."""
+    if config.tracker.backend == "linear":
+        states: LinearConfig | JiraConfig = config.linear
+        claim_stays_ready = "started" in config.linear.intake_allowed_state_types
+    elif config.tracker.backend == "jira":
+        states = config.jira
+        claim_stays_ready = "indeterminate" in config.jira.intake_allowed_state_categories
+    else:
+        return ()
+    if (
+        config.tracker.mirror_pr_lifecycle
+        and states.state_in_progress
+        and not states.state_ready
+        and not claim_stays_ready
+    ):
+        section = config.tracker.backend
+        return (
+            f"[{section}].state_in_progress is set without [{section}].state_ready: W1 moves "
+            "claimed issues to that state, and W6 cannot move a stranded one back, so it "
+            f"escalates it to a human instead of re-queueing it. Set [{section}].state_ready "
+            "to a state that intake accepts",
+        )
+    return ()
 
 
 def parse_config(data: dict[str, Any]) -> Config:

@@ -12,7 +12,15 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from recursion_foundry_ci.checks import evaluate_checks_live, wait_for_checks
-from recursion_foundry_ci.config import DEFAULT_CONFIG_FILENAME, Config, ConfigError, load_config
+from recursion_foundry_ci.config import (
+    DEFAULT_CONFIG_FILENAME,
+    Config,
+    ConfigError,
+    config_warnings,
+    hitl_tracker_conflict,
+    jira_label_problem,
+    load_config,
+)
 from recursion_foundry_ci.github import GitHubAPIError, GitHubClient, UrllibGitHubClient
 from recursion_foundry_ci.hitl import HitlContext, HitlError, create_hitl_backend
 from recursion_foundry_ci.jira import JiraAPIError
@@ -137,6 +145,32 @@ def _resolve_hitl_backend_override(backend_arg: str | None) -> str | None:
         return backend_arg.strip()
     env_backend = os.environ.get("RF_CI_HITL_BACKEND", "").strip()
     return env_backend or None
+
+
+def _check_pitfalls(config: Config, err: TextIO) -> None:
+    """Run the `validate-config` checks that go beyond parsing.
+
+    A problem is an error in a local run, but only a warning in GitHub Actions: it must
+    not stop a running loop. Warnings go to stderr, because stdout is parsed as JSON.
+    """
+    in_actions = os.environ.get("GITHUB_ACTIONS") == "true"
+    problems = [jira_label_problem(config)]
+    # The workflows' config steps do not pass RF_CI_HITL_BACKEND, so they cannot tell
+    # whether the HITL_BACKEND repository variable overrides the file.
+    if not in_actions or "RF_CI_HITL_BACKEND" in os.environ:
+        override = _resolve_hitl_backend_override(None)
+        problems.append(hitl_tracker_conflict(config, hitl_backend=override))
+    found = [problem for problem in problems if problem]
+    if found and not in_actions:
+        raise ConfigError("\nERROR: ".join(found))
+    for warning in [*found, *config_warnings(config)]:
+        err.write(_actions_warning(warning) if in_actions else f"WARNING: {warning}\n")
+
+
+def _actions_warning(message: str) -> str:
+    """Format a workflow command. Encoding keeps config values from starting another one."""
+    encoded = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    return f"::warning::{encoded}\n"
 
 
 def _validate_issue_id(
@@ -898,6 +932,7 @@ def run_cli(
         config = _load_or_default_config(args.config)
 
         if args.command == "validate-config":
+            _check_pitfalls(config, err)
             payload = {"valid": True, "config": config.to_dict()}
             # Backend-dispatched settings for the tracker_* emission below.
             settings = _resolve_backend_tracker_settings(config)
