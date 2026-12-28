@@ -181,7 +181,7 @@ def _run(suite: int, state: str, name: str = "Tests", number: int = 0) -> dict[s
         "conclusion": state if done else None,
         "started_at": f"2026-10-01T10:{suite:02d}:00Z",
         "check_suite": {"id": suite},
-        "html_url": f"https://github.com/org/repo/{suite}/{number}",
+        "html_url": f"https://github.com/org/repo/{suite}/job/{number}",
     }
 
 
@@ -293,6 +293,13 @@ CI, OTHER = 1, 2
             "pending",
             "pending",
             id="cancelled-long-after-a-skip",
+        ),
+        pytest.param(
+            [(1, CI, PR, 1, "cancelled"), (2, CI, PR, 2, "success"), (3, CI, PR, 30, "cancelled")],
+            [(1, "cancelled"), (2, "skipped")],
+            "pending",
+            "pending",
+            id="cancelled-after-a-skip-replaced-a-cancelled-result",
         ),
         # GitHub reports a job that a cancelled run did not reach as cancelled, not skipped.
         pytest.param(
@@ -449,6 +456,29 @@ CI, OTHER = 1, 2
             "pending",
             id="superseded-just-now",
         ),
+        # A pass stands while another run has yet to reach the job, but it does not hide
+        # a newer failure that this run replaces.
+        pytest.param(
+            [(1, CI, PR, 1, "success"), (2, CI, PR, 2, "in_progress")],
+            [(1, "success")],
+            "green",
+            "green",
+            id="passed-before-a-run-that-still-goes",
+        ),
+        pytest.param(
+            [(1, CI, PR, 1, "cancelled"), (2, CI, PR, 2, "success"), (3, CI, PR, 3, "in_progress")],
+            [(1, "cancelled"), (2, "success")],
+            "green",
+            "green",
+            id="passed-after-a-cancelled-run-before-one-that-still-goes",
+        ),
+        pytest.param(
+            [(1, CI, PR, 1, "success"), (2, CI, PR, 2, "failure"), (3, CI, PR, 3, "in_progress")],
+            [(1, "success"), (2, "failure")],
+            "pending",
+            "red",
+            id="failed-after-a-pass-before-a-run-that-still-goes",
+        ),
         pytest.param(
             [(1, CI, PR, 1, "in_progress"), (2, CI, PR, 2, "skipped")],
             [(2, "skipped")],
@@ -547,7 +577,7 @@ def test_details_name_the_run_that_blocks() -> None:
     assert details(_run(1, "failure")) == "Tests=failure"
     assert details() == "Tests=missing"
     assert details(_run(1, "success"), _run(2, "success")) == "Tests=success"
-    red = "Tests=failure (2 runs have this name, this one blocks: https://github.com/org/repo/1/0)"
+    red = "Tests=failure (2 runs have this name, this one blocks: https://github.com/org/repo/1/job/0)"
     assert details(_run(1, "failure"), _run(2, "success")) == red
     # A failure is final, so it is reported before a run that is still going.
     assert details(_run(1, "failure"), _run(2, "in_progress")) == red
@@ -592,6 +622,57 @@ def test_run_cancelled_before_any_job_registered(fake_client: FakeGitHubClient) 
     runs[0] |= {"conclusion": "success"}
     fake_client.check_runs["sha"].append(_run(1, "success"))
     assert _outcome(evaluate_checks_live(fake_client, "org/repo", "sha", config)) == "green"
+
+
+@pytest.mark.parametrize("status_code", [403, 404])
+@pytest.mark.parametrize(
+    ("state", "details"),
+    [
+        ("in_progress", "Tests=in_progress (a workflow run has not reached this job yet: {})"),
+        ("cancelled", "Tests=missing (a workflow run ended before it reached this job: {})"),
+    ],
+)
+def test_details_link_the_workflow_run_without_access_to_it(
+    fake_client: FakeGitHubClient, status_code: int, state: str, details: str
+) -> None:
+    runs = [_workflow_run(1, CI, PR, 1, state), _workflow_run(2, CI, PR, 2, "skipped")]
+    first_job = _run(1, "success", "Detect changes")
+    skipped = [_run(2, "skipped"), _run(2, "skipped", "Detect changes")]
+    fake_client.errors["list_workflow_runs"] = GitHubAPIError("no", status_code=status_code)
+    # A check suite has no web page. Its `url` is for the API.
+    fake_client.check_suites["sha"] = [
+        {
+            "id": run["check_suite_id"],
+            "app": {"slug": "github-actions"},
+            "url": f"https://api.github.com/repos/org/repo/check-suites/{run['check_suite_id']}",
+            **{key: run[key] for key in ("created_at", "updated_at", "status", "conclusion")},
+        }
+        for run in runs
+    ]
+    config = ChecksConfig(required=("Tests",))
+
+    def text(*check_runs: dict[str, Any]) -> str:
+        fake_client.check_runs["sha"] = [*check_runs, *skipped]
+        return evaluate_checks_live(fake_client, "org/repo", "sha", config).details_text()
+
+    # A workflow can add check runs to a suite through the API. Their URLs name no run.
+    by_api = {**first_job, "id": 7, "html_url": "https://github.com/org/repo/runs/7"}
+    assert text(first_job, by_api) == details.format("https://github.com/org/repo/1")
+    assert text(by_api, first_job) == details.format("https://github.com/org/repo/1")
+    assert text(by_api) == details.format("check suite 1")
+
+
+def test_a_check_does_not_depend_on_the_other_required_checks(
+    fake_client: FakeGitHubClient,
+) -> None:
+    """A skipped or failed check makes the evaluation read the workflow runs."""
+    runs = [_workflow_run(1, CI, PR, 1, "success"), _workflow_run(2, CI, PR, 2, "in_progress")]
+    fake_client.workflow_runs_by_sha["sha"] = runs
+    fake_client.check_runs["sha"] = [_run(1, "success"), _run(1, "failure", "Lint")]
+    for required in (("Tests",), ("Tests", "Lint")):
+        config = ChecksConfig(required=required)
+        evaluation = evaluate_checks_live(fake_client, "org/repo", "sha", config)
+        assert evaluation.checks[0].is_green, required
 
 
 def test_workflow_runs_are_read_only_when_they_can_change_the_outcome(

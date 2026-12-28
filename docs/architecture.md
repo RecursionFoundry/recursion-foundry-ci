@@ -205,9 +205,9 @@ Each invariant below corresponds to a real failure mode encountered in autonomou
   3. If the failure is in a cancelled run, any run of the same workflow replaces it that was still going when the cancelled one was created, or came later. `cancel-in-progress` works that way.
   4. A skipped result counts only if nothing else is left. A run that skipped the job does not replace a failure. It does replace a cancelled result, unless the whole run was skipped.
   5. A cancelled run replaces another only with a green result.
-  6. If only skipped results are left, but a run of the same workflow was cancelled or never allowed to start before it reached the job, the check is missing. This does not apply if a run that was not skipped as a whole took its place. W5 starts no fix for a missing check.
+  6. If only skipped results are left, the check is pending while an unfinished run of the same workflow has not reached the job. If a run of the same workflow was cancelled or never allowed to start before it reached the job, the check is missing. That does not apply if a run that was not skipped as a whole took its place. W5 starts no fix for a missing check.
 - **Cost:** one extra request for the commit's workflow runs, made only if a required check failed, or if all are green and one was skipped. Only the newest 100 runs are read; a failure from an older one stays.
-- **Private repositories:** reading workflow runs needs `actions: read` there, which W2–W5 do not have. After that request is refused, they read the check suites instead, which name neither workflow nor event. Runs that share a job name are then taken for the same workflow, and rule 2 replaces nothing. A skipped check also waits for any such run that is unfinished and has not reached the job. A run that has no jobs yet, or was cancelled before it had any, cannot be linked to a workflow and is ignored.
+- **Private repositories:** reading workflow runs needs `actions: read` there, which W2–W5 do not have. After that request is refused, they read the check suites instead, which name neither workflow nor event. Runs that share a job name are then taken for the same workflow, and rule 2 replaces nothing. A skipped check also waits for any such run that is unfinished and has not reached the job, and is missing if any such run was cancelled before it did, even if that run belongs to another workflow. Re-running the linked run clears this too. A run that has no jobs yet, or was cancelled before it had any, cannot be linked to a workflow and is ignored.
 - **Compared with GitHub:** GitHub documents that a required check uses the latest check suite of each workflow. This rule does not let a skipped job, or a run for another event, replace a failure.
 
 | What you see | Why | What to do |
@@ -221,7 +221,7 @@ Each invariant below corresponds to a real failure mode encountered in autonomou
 | A check counts as green although another workflow has a job of the same name that has not reported | Until it reports, nothing shows that the other workflow has such a job | Give the jobs unique names |
 | A required check counts as green although a job it `needs` failed | GitHub skips the required check | Require both jobs, or use `if: always()` as in this repository's `Guardrails` job |
 
-A new workflow run briefly has no check runs, or only skipped ones, so a skipped result can look final for a moment. A check that passed stays green until another run reports a result that is not green, even if that other run is unfinished, was cancelled early, or failed because its workflow file is invalid. An invalid workflow file does not hold back a skipped check either. W4 checks again before it adds `ai-approved`.
+A new workflow run briefly has no check runs, or only skipped ones, so a skipped result can look final for a moment. A check that passed stays green while another run of the same workflow has no result for it, whether that run is unfinished, was cancelled early, or failed because its workflow file is invalid. An invalid workflow file does not hold back a skipped check either. W4 checks again before it adds `ai-approved`.
 
 ---
 

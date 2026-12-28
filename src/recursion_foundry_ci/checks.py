@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -115,8 +115,9 @@ def _evaluate_check(
        does not replace a failure. It does replace a cancelled result, unless the whole
        run was skipped.
     5. A cancelled run replaces another only with a green result.
-    6. A skipped result does not count while the workflow has a run that ended before it
-       reached the job, unless a run that did its work came instead. The check is missing.
+    6. If only skipped results are left, the check is pending while a run of the workflow
+       has yet to reach the job. It is missing if a run ended before it reached the job,
+       unless a run that did its work came instead.
     """
 
     def is_failed(run: dict[str, Any]) -> bool:
@@ -136,33 +137,38 @@ def _evaluate_check(
             return bool(ran) and not any(map(is_failed, ran))
         if ran:
             return True
-        if new_results:
-            return _concluded(result, "cancelled") and not _concluded(new, "skipped")
-        return new.get("status") != "completed"
-
-    def counts(result: dict[str, Any]) -> bool:
-        old = workflow_runs.get(_suite_id(result))
-        if old is None or not is_failed(result):
-            return True
-        return not any(
-            _takes_over(new, old) and replaces(new, result) for new in workflow_runs.values()
+        return (
+            bool(new_results) and _concluded(result, "cancelled") and not _concluded(new, "skipped")
         )
 
-    # GitHub creates no check run for a job until the jobs it `needs` are done.
+    def outdated(result: dict[str, Any], new_runs: Iterable[dict[str, Any]]) -> bool:
+        old = workflow_runs.get(_suite_id(result))
+        return (
+            old is not None and is_failed(result) and any(_takes_over(new, old) for new in new_runs)
+        )
+
+    results = [
+        run
+        for run in named
+        if not outdated(run, (new for new in workflow_runs.values() if replaces(new, run)))
+    ]
     workflows = {workflow_runs[s]["workflow_id"] for s in by_suite if s in workflow_runs}
+    ran_in = {
+        workflow_runs[_suite_id(run)]["workflow_id"]
+        for run in results
+        if _suite_id(run) in workflow_runs and not _concluded(run, "skipped")
+    }
+    # GitHub creates no check run for a job until the jobs it `needs` are done. Such a run
+    # matters if it takes the place of a failure, or if the workflow has only skipped the job.
     not_there_yet = [
         run
         for suite, run in workflow_runs.items()
         if run.get("status") != "completed"
         and suite not in by_suite
         and run["workflow_id"] in workflows
+        and (run["workflow_id"] not in ran_in or any(outdated(old, [run]) for old in results))
     ]
     # A run that was cancelled early, or never allowed to start, has no result for the job.
-    ran_in = {
-        workflow_runs[suite]["workflow_id"]
-        for suite, runs in by_suite.items()
-        if suite in workflow_runs and not all(_concluded(run, "skipped") for run in runs)
-    }
     never_reached = [
         {**run, "status": "missing", "conclusion": ""}
         for suite, run in workflow_runs.items()
@@ -175,7 +181,8 @@ def _evaluate_check(
             for new in workflow_runs.values()
         )
     ]
-    results = [run for run in named if counts(run)] + not_there_yet + never_reached
+    results = [run for run in results if not outdated(run, not_there_yet)]
+    results += not_there_yet + never_reached
     results = [run for run in results if not _concluded(run, "skipped")] or results
 
     # Report a failure before an unfinished run, because it is final.
@@ -260,7 +267,12 @@ def _workflow_runs_from_suites(
     so that rule 2 never replaces a failure.
     """
     suites_by_name: dict[Any, set[int]] = {}
+    urls: dict[int, str] = {}
     for run in check_runs:
+        # A suite has no web page, but the URL of a job starts with that of its workflow run.
+        run_url, is_job, _ = str(run.get("html_url") or "").partition("/job/")
+        if is_job:
+            urls[_suite_id(run)] = run_url
         suites_by_name.setdefault(run.get("name"), set()).add(_suite_id(run))
     workflow_of: dict[int, int] = {}
     for number, sharing in enumerate(suites_by_name.values()):
@@ -273,6 +285,7 @@ def _workflow_runs_from_suites(
             "check_suite_id": suite["id"],
             "workflow_id": workflow_of[suite["id"]],
             "event": suite["id"],
+            "html_url": urls.get(suite["id"]) or f"check suite {suite['id']}",
         }
         for suite in suites
         if suite["id"] in workflow_of and (suite.get("app") or {}).get("slug") == "github-actions"
