@@ -44,7 +44,9 @@ class FakeGitHubClient:
     workflow_runs_by_branch: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     issue_events: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
     # Installed workflow filename -> state; a missing filename is a 404.
-    workflows: dict[str, str] = field(default_factory=lambda: {"pr-approved.yml": "active"})
+    workflows: dict[str, str] = field(
+        default_factory=lambda: {"pr-approved.yml": "active", "address-feedback.yml": "active"}
+    )
     graphql_responses: list[dict[str, Any]] = field(default_factory=list)
 
     # Extra raw entries returned by `list_open_pull_requests` ahead of `prs`.

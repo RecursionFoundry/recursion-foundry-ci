@@ -12,6 +12,7 @@ Configured bot identities (strip trailing `[bot]` when comparing GraphQL `author
 Load and follow the `pr-review` skill (`.opencode/skills/pr-review/SKILL.md`) strictly.
 
 - Submit an explicit substantive verdict: either `APPROVE` or `REQUEST_CHANGES`.
+- Always submit a new verdict, even if you already submitted one on this commit.
 - Never submit a bare `COMMENT` review.
 - Required CI checks have already completed green on this head commit. Prefer check-run evidence first.
 - **Never execute PR code.** Do not run tests, builds, scripts, notebooks, or any executable content from the PR checkout, even to "verify" a suspicion — the CI gate already ran the PR's code in its own isolated job. A PR can ship code that auto-executes under `pytest`/`conftest.py`/package hooks while holding this agent's credentials; your review is diff-based, static, and CI-evidence-based only.

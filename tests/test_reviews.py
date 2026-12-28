@@ -47,6 +47,28 @@ def test_latest_substantive_verdict_ignores_commented_thread_hygiene_reviews() -
     assert has_verdict_for_sha(reviews, "ci-reviewer[bot]", "sha2") is False
 
 
+def test_verdict_for_sha_after_review_id_ignores_earlier_verdicts() -> None:
+    def review(review_id: object, state: str) -> dict[str, object]:
+        return {
+            "id": review_id,
+            "user": {"login": "ci-reviewer[bot]"},
+            "state": state,
+            "commit_id": "sha1",
+            "submitted_at": "2026-10-01T10:00:00Z",
+        }
+
+    def has(*reviews: dict[str, object], after: int | None) -> bool:
+        return has_verdict_for_sha(reviews, "ci-reviewer[bot]", "sha1", after_review_id=after)
+
+    old = review(100, "CHANGES_REQUESTED")
+    assert has(old, after=None) is True
+    assert has(old, after=0) is True
+    assert has(old, after=100) is False
+    assert has(old, review(101, "APPROVED"), after=100) is True
+    assert has(old, review(101, "COMMENTED"), after=100) is False
+    assert has(old, review(None, "APPROVED"), after=100) is False
+
+
 def test_commented_review_alone_does_not_count_as_verdict_for_sha() -> None:
     reviews = [
         {

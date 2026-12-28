@@ -62,6 +62,8 @@ def has_verdict_for_sha(
     reviews: Sequence[dict[str, Any]],
     reviewer_login: str,
     sha: str,
+    *,
+    after_review_id: int | None = None,
 ) -> bool:
     """Return True if `reviewer_login` submitted a substantive verdict review for `sha`.
 
@@ -70,6 +72,9 @@ def has_verdict_for_sha(
     `DISMISSED` reviews are excluded too: a dismissed review is no longer a live
     verdict (W4 dismisses stale/failed approvals), and counting it made W2 report
     `action=none` on a PR with no actual verdict, deadlocking the loop silently.
+
+    With `after_review_id`, only reviews with a higher id count, so a re-review
+    of an unchanged commit is not satisfied by its earlier verdict.
     """
     if not sha:
         return False
@@ -78,10 +83,27 @@ def has_verdict_for_sha(
             continue
         if str(review.get("commit_id") or "") != sha:
             continue
+        if after_review_id is not None:
+            review_id = review.get("id")
+            if not isinstance(review_id, int) or review_id <= after_review_id:
+                continue
         state = _review_state(review)
         if state in {"APPROVED", "CHANGES_REQUESTED"}:
             return True
     return False
+
+
+def latest_finished_review_at(
+    reviews: Sequence[dict[str, Any]], reviewer_login: str
+) -> datetime | None:
+    """When `reviewer_login` last finished a review, including one dismissed since."""
+    times = [
+        parse_iso8601_utc(review.get("submitted_at"))
+        for review in reviews
+        if _review_author(review) == reviewer_login
+        and _review_state(review) in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}
+    ]
+    return max((t for t in times if t is not None), default=None)
 
 
 def count_changes_requested(

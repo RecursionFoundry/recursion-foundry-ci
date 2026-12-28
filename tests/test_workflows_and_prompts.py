@@ -1938,6 +1938,49 @@ def test_w3_address_feedback_conversion_invariants() -> None:
     )
 
 
+def test_w2_accepts_only_verdicts_from_its_own_run() -> None:
+    """REC-111: the baseline is read before the agent starts, and both decisions use it."""
+    steps = _iter_steps_from_parsed(
+        _load_yaml_if_available(WORKFLOWS_DIR / "reusable-pr-auto-review.yml")
+    )
+    ids = [s.get("id") for s in steps]
+    baseline = steps[ids.index("baseline")]
+    assert ids.index("wait-ci") < ids.index("baseline") < ids.index("reviewer")
+    assert baseline["if"] == steps[ids.index("reviewer")]["if"]
+    assert "continue-on-error" not in baseline and "|| true" not in baseline["run"]
+    assert '--github-output "$GITHUB_OUTPUT"' in baseline["run"]
+    assert "review-state" in baseline["run"]
+    # An engine without the field would make every good review look dead.
+    assert "grep -q '^latest_verdict_id=' \"$GITHUB_OUTPUT\"" in baseline["run"]
+    # Re-adding a label that is already on creates no event for W6 to see.
+    (consume,) = [s for s in steps if s.get("name") == "Consume trigger label"]
+    assert 'outputs.label_review_pending }}" --method DELETE' in consume["run"]
+    deciders = [s for s in steps if "decide-no-verdict" in str(s.get("run") or "")]
+    assert len(deciders) == 2
+    for step in deciders:
+        assert (
+            step["env"]["BASELINE_REVIEW_ID"] == "${{ steps.baseline.outputs.latest_verdict_id }}"
+        )
+        assert '--after-review-id "$BASELINE_REVIEW_ID"' in step["run"]
+    # Only a real verdict may skip the ai-review-pending cleanup.
+    tier2 = deciders[1]["run"]
+    assert 'if [ "$REASON" = "verdict_present" ]; then' in tier2
+    assert '"$ACTION" = "none"' not in tier2 and "\n  none)\n" in tier2
+
+
+def test_w4_never_leaves_review_pending_behind_a_dismissed_approval() -> None:
+    """REC-111: the leftover label would make the PR look like it is under review."""
+    steps = _iter_steps_from_parsed(
+        _load_yaml_if_available(WORKFLOWS_DIR / "reusable-pr-approved.yml")
+    )
+    dismissing = [s for s in steps if "/dismissals" in str(s.get("run") or "")]
+    assert len(dismissing) == 4
+    for step in dismissing:
+        assert (
+            'labels/${{ steps.cfg.outputs.label_review_pending }}" --method DELETE' in step["run"]
+        ), step["name"]
+
+
 def test_w4_pr_approved_conversion_invariants() -> None:
     """REC-92 / 81c-3: W4-specific caller→reusable expectations —
     `pull_request_review: [submitted]` trigger + `cancel-in-progress: true`
