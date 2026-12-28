@@ -68,7 +68,7 @@ GitHub Actions intentionally suppresses workflow triggers caused by `GITHUB_TOKE
 
 | Identity | Config Key / Secret | Repository Permissions (Least Privilege) | Explicit Denials | Allowed State Transitions |
 | --- | --- | --- | --- | --- |
-| **Worker App** | `bots.worker_login` (e.g. `ci-worker[bot]`) | `contents: write`, `pull_requests: write`, `issues: write`, `checks: read` | **NO `workflows: write`**, no repo admin, cannot approve own PRs. `actions: read` may be granted at App level but is minted only on demand (`permission-actions` composite input, used by the W5 CI-fix agent). | W1: push branch, open PR with `ai-pr` (stripping any stray `ai-review-requested`, triggering CI); W5: add `ai-review-requested` on green CI to trigger W2, or push CI-fix commits; W3: push review-fix commits or reclaim no-op rounds with `ai-review-requested`; W4: stamp `ai-approved` (triggering downstream merge policies) or re-add `ai-review-requested` on stale approval. A review-only install has no Worker App: W4 then stamps `ai-approved` with `GITHUB_TOKEN`, which triggers nothing |
+| **Worker App** | `bots.worker_login` (e.g. `ci-worker[bot]`) | `contents: write`, `pull_requests: write`, `issues: write`, `checks: read`, and `actions: read`, or `actions: write` with the tracker poller (see [below](#worker-app-actions-permission)) | **NO `workflows: write`**, no repo admin, cannot approve own PRs. | W1: push branch, open PR with `ai-pr` (stripping any stray `ai-review-requested`, triggering CI); W5: add `ai-review-requested` on green CI to trigger W2, or push CI-fix commits; W3: push review-fix commits or reclaim no-op rounds with `ai-review-requested`; W4: stamp `ai-approved` (triggering downstream merge policies) or re-add `ai-review-requested` on stale approval. A review-only install has no Worker App: W4 then stamps `ai-approved` with `GITHUB_TOKEN`, which triggers nothing |
 | **Reviewer App** | `bots.reviewer_login` (e.g. `ci-reviewer[bot]`) | `pull_requests: write`, `issues: read`, `contents: read`, `checks: read` | **NO `contents: write`**, **NO `workflows: write`** | W2: submit `APPROVE` / `REQUEST_CHANGES` verdicts (triggers W3/W4); W4: dismiss stale approvals |
 | **ARC Runner App** *(self-hosted only)* | K8s Secret `arc-github-app` (mounted only in controller/listener, never runner pods) | Repo `administration: write` OR Org `self_hosted_runners: write` | **NO `contents`**, **NO `pull_requests`**, **NO `workflows`** | Ephemeral runner registration & autoscaling |
 | **`GITHUB_TOKEN`** | Ephemeral per-job workflow token | Minimal per-job `permissions:` block (`issues: write`, `pull-requests: write`, `checks: read` as needed, and `actions: read` in W2–W6, see [Section 7](#what-actions-read-exposes)) | Never triggers downstream workflows | Non-recursive housekeeping: add/remove `ai-review-pending`, add `needs-human`, post escalation/watchdog comments (`W6`); in a review-only install, also add `ai-approved` (W4) |
@@ -78,6 +78,15 @@ GitHub Actions intentionally suppresses workflow triggers caused by `GITHUB_TOKE
 2. Even if a compromised Worker agent attempts to push a modified `.github/workflows/*.yml`, GitHub's Git push gate rejects workflow modifications because the Worker App lacks `workflows: write` — **and** `rf-ci scan-protected-paths` scans both compare diffs and PR files (including renames) as a second defense-in-depth layer.
 3. Because `W6` (Watchdog) and escalation steps act via `GITHUB_TOKEN` and never re-add `ai-review-requested`, they cannot accidentally trigger runaway loops.
 
+### Worker App `actions` Permission
+
+- **Without the poller: `actions: read`.** Only the W5 CI-fix agent gets a token with it, to read the logs of failed checks (`permission-actions` input of `run-agent`).
+- **With the poller (`tracker-intake-poll.yml`): `actions: write`.** The poller starts W1 (`workflow_dispatch`) with a Worker App token. Only that job requests `actions: write`, and it runs no agent. The risk is the App's private key: whoever has it can then also start, cancel and re-run workflows and delete their logs. Do not grant it if you do not use the poller. The [Linear webhook bridge](../deploy/linear-webhook-bridge/README.md) needs its own App instead.
+
+### Review-Only Installs
+
+With only the Reviewer App, no credential in the review workflows can push code: the Reviewer App has `contents: read`, and so does `GITHUB_TOKEN`. The cost is that `ai-approved` comes from `GITHUB_TOKEN`, so it starts no merge workflow. A policy that looks for the label some other way must check who added it and that the approval is for the PR head, because anyone with the Triage role can add a label.
+
 ---
 
 ## 4. Public-OSS Pwn-Request Prevention
@@ -86,6 +95,8 @@ GitHub Actions intentionally suppresses workflow triggers caused by `GITHUB_TOKE
 
 `recursion-foundry-ci` defends against pwn requests with six layered controls:
 
+> In public repositories, GitHub blocks `pull_request_target` by default, and an organization or enterprise policy can block it anywhere. W2 needs it; allow it [for that one file only](architecture.md#allow-pull_request_target).
+>
 > W2 intentionally uses the `pull_request_target` `labeled` trigger (annotated `# zizmor: ignore[dangerous-triggers]`) so the review trigger still fires while a PR is CONFLICTING — plain `pull_request` events die on the missing merge ref and strand the loop silently. The trigger is protected by the same controls as W5's `workflow_run`: the job-level same-repo fork gate, `rf-ci preflight-pr` re-verification, the trusted default-branch control-plane checkout, and a fail-closed event-agnostic context step that re-derives the PR identity from the API under `workflow_dispatch` (never executing dispatch-input-controlled code or refs). With `auto-start`, opening a PR or pushing to it also starts W2, behind the same controls. Pushing needs write access, but organization members can open a PR from an existing branch of a public repository without it, and people with the Triage role can reopen or label one. PRs without `ai-pr` start W2 this way only if `RF_CI_REVIEW_UNLABELED_PRS` is `true`, and Dependabot and Renovate PRs still need `ai-pr`.
 
 | Control | Mechanism | Enforcement Point |

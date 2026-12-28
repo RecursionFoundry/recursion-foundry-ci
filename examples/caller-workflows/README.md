@@ -11,38 +11,51 @@ for the full adoption and upgrade story.
 
 ## Template sets
 
-| Directory | Workflows | For |
-| --- | --- | --- |
-| [`full/`](full/) | W1, poller, W2, W3, W4, W5, W6 | Repositories adopting the complete issue → reviewed-PR loop with Linear/Jira/GitHub-Issues intake. |
-| [`standalone-review/`](standalone-review/) | W2, W3, W4, W5, W6 | Repositories that only want the verification & review harness on PRs opened by **any** agent (no W1, no tracker intake, no scheduled poller). A minimal review-only install is **W2 + W6**, where W6 accepts approved PRs without `ai-approved` and leaves PRs with requested changes to their author (add W4 for SHA-exact `ai-approved` stamping; without the Worker App key, the label triggers no other workflow). See "Review-only install" in [`docs/architecture.md`](../../docs/architecture.md) for how reviews start without W5. |
+| Directory | Workflows | GitHub Apps | For |
+| --- | --- | --- | --- |
+| [`review-only/`](review-only/) | W2, W4, W6 | Reviewer | Reviews of PRs from any agent or person. The author makes the fixes. Start here; the main README has [step-by-step instructions](../../README.md#quickstart). |
+| [`standalone-review/`](standalone-review/) | W2, W3, W4, W5, W6 | Reviewer, Worker | The same, plus automatic fixes for failing CI and review comments. No W1, no tracker intake. |
+| [`full/`](full/) | W1, poller, W2, W3, W4, W5, W6 | Reviewer, Worker | The complete issue → reviewed-PR loop with Linear, Jira or GitHub Issues intake. |
+
+Use the files of one set only. `pr-auto-review.yml` differs: in `review-only/` it
+starts the reviews itself (`auto-start`), in the other two sets W5 requests them.
+With both, PRs are reviewed twice.
 
 ## Adoption checklist
 
 1. Copy the chosen set into your repository's `.github/workflows/`
    **keeping the public filenames** (`tracker-intake-poll.yml` dispatches
-   `issue-to-pr.yml` by name; W5's `workflow_run` filter names your CI
-   workflow).
-2. Replace the pinned SHA in **both** places in every file: the
-   `uses: …reusable-*.yml@<SHA>` ref and the matching
-   `control-plane-ref: <SHA>` input. Pin to the SHA of the latest
-   [release](https://github.com/RecursionFoundry/recursion-foundry-ci/releases)
-   (the templates ship pinned to a known-good revision — always re-pin before
-   adopting).
-3. Provision the two least-privilege GitHub Apps and set the secrets listed in
-   the main README (`WORKER_APP_PRIVATE_KEY` / `REVIEWER_APP_PRIVATE_KEY` plus
-   the optional HITL / tracker / LLM secrets you use). Only the secrets each
-   workflow marks `required` are mandatory; every other line degrades to a
-   documented no-op when unset.
+   `issue-to-pr.yml` by name, and W6 looks for the files of W3, W4 and W5). In
+   `ci-review-gate.yml`, change `workflows: [CI]` to the `name:` of your CI
+   workflow.
+2. Check the pin. Every file names one upstream commit twice: the
+   `uses: …reusable-*.yml@<SHA>` ref and the matching `control-plane-ref: <SHA>`
+   input. Keep both equal, and the same in all files. The templates need
+   **v0.3.0 or newer**. Until that is released, they pin a commit of `main` that
+   has everything they use: keep it. With v0.2.1, `review-only/` does not start,
+   because that release lacks `auto-start` and requires the Worker App key in W4.
+   Once v0.3.0 is out, pin the commit of the latest
+   [release](https://github.com/RecursionFoundry/recursion-foundry-ci/releases).
+3. Create the GitHub Apps of your set and store their keys as
+   `REVIEWER_APP_PRIVATE_KEY` and, except for `review-only/`,
+   `WORKER_APP_PRIVATE_KEY`. The Worker App needs `actions: read`, or
+   `actions: write` if you use the poller. The default OpenCode runtime also needs
+   `LLM_API_KEY`. Other secrets are optional: what they enable stays off while they
+   are unset. The main README lists [all of them](../../README.md#5-set-secrets-and-variables).
 4. Add `.agentic-ci.toml` (schema in
    [`.agentic-ci.example.toml`](../../.agentic-ci.example.toml)) to your
    default branch — it is the trusted control plane the reusable workflows
    check out from **your** repository. Optional prompt overrides live in your
    `.github/prompts/`; everything else (engine, composite actions, bundled
-   defaults) comes from the pinned upstream revision.
+   defaults) comes from the pinned upstream revision. An `.opencode/` folder in
+   your repository replaces the bundled one as a whole.
 5. Choose which PRs are reviewed with `[pr_admission]`. By default that is only
    PRs labelled `ai-pr`; the other modes also need the repository variable
    `RF_CI_REVIEW_UNLABELED_PRS`. Read "PR admission" in
    [`docs/architecture.md`](../../docs/architecture.md) before changing it.
+6. In a public repository, or if your organization blocks it,
+   [allow `pull_request_target`](../../docs/architecture.md#allow-pull_request_target)
+   for `pr-auto-review.yml`. Otherwise no review starts.
 
 ## Upgrade flow (single-SHA)
 
@@ -60,6 +73,8 @@ Bump the SHA in both places of every caller to upgrade the whole harness:
   run ends as `startup_failure`, without any job. Dependabot does not add the
   line. It is safe to add while you still pin an older version. See
   [what it exposes](../../docs/threat-model.md#what-actions-read-exposes).
+  Then copy the W2, W3 and W4 callers again: those from v0.2.1 and earlier skip
+  every PR without `ai-pr`, whatever `[pr_admission]` says.
 - Re-pin to a **release SHA** (tagged `vX.Y.Z`), never a branch — refs must be
   immutable and auditable.
 

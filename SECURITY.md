@@ -42,15 +42,15 @@ Include:
 Deployers operating `recursion-foundry-ci` in production MUST preserve the following invariants:
 
 ### 1. Dual GitHub App Identity Separation
-Never collapse the Worker App and Reviewer App into a single identity or reuse a personal access token (PAT):
-- **Worker App (`bots.worker_login`):** writes code, opens PRs with `ai-pr` (W1), pushes commits (W1/W3/W5), and adds `ai-review-requested` on green CI (W5) or no-op round reclaim (W3). Must **never** hold `workflows: write` permission.
+Never collapse the Worker App and Reviewer App into a single identity or reuse a personal access token (PAT). A review-only install (W2, W4 and W6) has just the Reviewer App; never give that App the Worker's permissions to add fixes later:
+- **Worker App (`bots.worker_login`):** writes code, opens PRs with `ai-pr` (W1), pushes commits (W1/W3/W5), and adds `ai-review-requested` on green CI (W5) or no-op round reclaim (W3). Must **never** hold `workflows: write` permission. Grant `actions: write` only if you use the tracker poller, which needs it to start W1; otherwise `actions: read` is enough (see [`docs/threat-model.md`](docs/threat-model.md#worker-app-actions-permission)).
 - **Reviewer App (`bots.reviewer_login`):** submits `APPROVE` / `REQUEST_CHANGES` reviews and triggers W3/W4. Must **never** push code or hold `contents: write`.
 - **`GITHUB_TOKEN` (default workflow token):** used for non-triggering housekeeping (`needs-human`, `ai-review-pending`, escalation comments) so GitHub's built-in non-recursion rule guarantees a workflow cannot trigger itself.
 
 ### 2. Same-Repo Fork-PR Gate (`allow_fork_prs = false`)
 By default, `[repo].allow_fork_prs = false` enforces `head.repo.full_name == base.repo.full_name` in `rf-ci preflight-pr` (and fails closed if `head.repo` is null/deleted).
 - **Self-hosted runners on `runc` + privileged `dind` MUST NEVER enable `allow_fork_prs = true` or accept untrusted fork PRs.** Container breakout from privileged `dind` onto the host kernel is a well-known risk without hardware virtualization (see [`docs/threat-model.md`](docs/threat-model.md#6-runner-isolation-analysis) and [`docs/sandboxing-and-networking-lessons.md`](docs/sandboxing-and-networking-lessons.md)).
-- Never attach `pull_request_target` triggers that check out or execute untrusted PR code.
+- Never add a `pull_request_target` workflow that executes untrusted PR code. W2 uses this event for same-repo PRs only, runs the default branch's workflow, and tells the reviewer to treat the PR checkout as data. Where GitHub or your organization blocks the event, [allow it for `pr-auto-review.yml` only](docs/architecture.md#allow-pull_request_target).
 
 ### 3. Trusted Control-Plane Checkout
 Workflow orchestration scripts, `rf-ci`, `.agentic-ci.toml`, and prompt templates MUST always be loaded from the trusted default branch (`repo.default_branch`), never from an untrusted PR head checkout. The PR branch is treated strictly as data / target workspace.
@@ -72,7 +72,8 @@ Both `rf-ci preflight-pr` (checks `workflow-changes` label on PR and linked issu
 
 ## Hardening Checklist for Production Deployments
 
-- [ ] Two distinct GitHub Apps installed with least-privilege permissions (no `workflows: write` on either App).
+- [ ] Two distinct GitHub Apps installed with least-privilege permissions (no `workflows: write` on either App; `actions: write` on the Worker App only with the tracker poller). For review-only, just the Reviewer App.
+- [ ] `pull_request_target` allowed for `pr-auto-review.yml` only, not for all workflows.
 - [ ] Branch protection / rulesets on `main` requiring human review or signed approvals before merge (W4 labels `ai-approved`; autonomous merge is opt-out by default).
 - [ ] `[repo].allow_fork_prs = false` verified in `.agentic-ci.toml`.
 - [ ] All third-party GitHub Actions pinned to full 40-char commit SHAs.

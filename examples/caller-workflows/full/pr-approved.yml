@@ -2,8 +2,9 @@ name: PR Approved (W4)
 
 # Consumer caller template (REC-94 / 81e): W4 pr-approved via the SHA-pinned
 # upstream reusable workflow. Copy this file into your repository as
-# `.github/workflows/pr-approved.yml`, then replace BOTH pinned-SHA occurrences below (the `uses:` ref and the
-# `control-plane-ref` input) with the upstream release SHA you pin to.
+# `.github/workflows/pr-approved.yml`, then keep both pinned SHAs below (the `uses:` ref
+# and the `control-plane-ref` input) equal. Every file of the set must pin the same
+# release, v0.3.0 or newer.
 #
 # This caller owns the public filename, the `pull_request_review: [submitted]`
 # trigger, the same-repo fork gate, and the job
@@ -32,7 +33,8 @@ jobs:
     # PRs or non-approval reviews (the reusable workflow also enforces the same
     # gate as defense-in-depth).
     # This event runs the workflow file from the PR itself, with this repository's
-    # secrets. So PRs without `ai-pr` need an admin's opt-in, and dependency bots
+    # secrets. So PRs without `ai-pr` need an admin's opt-in (the repository
+    # variable `RF_CI_REVIEW_UNLABELED_PRS`, set to `true`), and dependency bots
     # always need the label: their unmerged action bumps would run here.
     if: >-
       github.event.pull_request.head.repo.full_name == github.repository &&
@@ -51,15 +53,14 @@ jobs:
       # Per reviewer: a human approval must not cancel the bot approval's check.
       group: pr-approved-${{ github.event.pull_request.number }}-${{ github.event.review.user.login }}
       cancel-in-progress: true
-    uses: RecursionFoundry/recursion-foundry-ci/.github/workflows/reusable-pr-approved.yml@5b764165a799b14e15890f5c44f1ff9b4e6bc5df # re-pin to the latest release SHA
+    uses: RecursionFoundry/recursion-foundry-ci/.github/workflows/reusable-pr-approved.yml@f273e0ff492f12f453238cde730793ac2cf36e26 # re-pin to the latest release, v0.3.0 or newer
     with:
       control-plane-repository: RecursionFoundry/recursion-foundry-ci
-      control-plane-ref: 5b764165a799b14e15890f5c44f1ff9b4e6bc5df # keep in sync with the uses: SHA above
-    # Explicit least-privilege secrets (never `secrets: inherit`). Both App
-    # keys are required: the Reviewer App validates the approval and the
-    # Worker App stamps `ai-approved` (GITHUB_TOKEN `labeled` events are
-    # suppressed by GitHub and cannot trigger downstream merge policies —
-    # REC-87). Tracker credentials are wired only to trusted rf-ci steps.
+      control-plane-ref: f273e0ff492f12f453238cde730793ac2cf36e26 # keep in sync with the uses: SHA above
+    # Explicit least-privilege secrets (never `secrets: inherit`). The Reviewer App
+    # validates the approval. The Worker App adds `ai-approved`, so that the label can
+    # start a merge workflow; one added with GITHUB_TOKEN starts nothing. Tracker
+    # credentials are wired only to trusted rf-ci steps.
     secrets:
       REVIEWER_APP_PRIVATE_KEY: ${{ secrets.REVIEWER_APP_PRIVATE_KEY }}
       WORKER_APP_PRIVATE_KEY: ${{ secrets.WORKER_APP_PRIVATE_KEY }}
