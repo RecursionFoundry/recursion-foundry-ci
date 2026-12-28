@@ -97,9 +97,13 @@ jobs:
       pr_number: ${{ inputs.pr_number || '' }}
     # Explicit least-privilege secrets (never `secrets: inherit`). Only
     # `REVIEWER_APP_PRIVATE_KEY` is always needed, and `LLM_API_KEY` with the default
-    # OpenCode runtime. The others are optional.
+    # OpenCode runtime. The tracker keys are needed if `[tracker]` is Linear or Jira.
+    # The others are optional.
     secrets:
       REVIEWER_APP_PRIVATE_KEY: ${{ secrets.REVIEWER_APP_PRIVATE_KEY }}
+      LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+      JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+      JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
       SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
       SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}

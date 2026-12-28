@@ -40,8 +40,9 @@ Next to W5, the `review-only/` file would review PRs twice.
    `REVIEWER_APP_PRIVATE_KEY` and, except for `review-only/`,
    `WORKER_APP_PRIVATE_KEY`. The Worker App needs `actions: read`, or
    `actions: write` if you use the poller. The default OpenCode runtime also needs
-   `LLM_API_KEY`. Other secrets are optional: what they enable stays off while they
-   are unset. The main README lists [all of them](../../README.md#5-set-secrets-and-variables).
+   `LLM_API_KEY`, and `[tracker]` with Linear or Jira needs that tracker's keys.
+   Other secrets are optional: what they enable stays off while they are unset. The
+   main README lists [all of them](../../README.md#5-set-secrets-and-variables).
 4. Add `.agentic-ci.toml` (schema in
    [`.agentic-ci.example.toml`](../../.agentic-ci.example.toml)) to your
    default branch — it is the trusted control plane the reusable workflows

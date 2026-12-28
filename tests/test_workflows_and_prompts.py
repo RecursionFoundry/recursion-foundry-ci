@@ -85,10 +85,8 @@ TEMPLATE_SETS = {
     "standalone-review": STANDALONE_REVIEW_WORKFLOWS,
     "review-only": REVIEW_ONLY_WORKFLOWS,
 }
-# `review-only/` has no Worker App and no tracker.
-REVIEW_ONLY_UNUSED_SECRETS = frozenset(
-    {"WORKER_APP_PRIVATE_KEY", "LINEAR_API_KEY", "JIRA_EMAIL", "JIRA_API_TOKEN"}
-)
+# `review-only/` has no Worker App.
+REVIEW_ONLY_UNUSED_SECRETS = frozenset({"WORKER_APP_PRIVATE_KEY"})
 
 
 def _job_delegates_to_reusable(job: Any) -> bool:
@@ -2331,7 +2329,7 @@ def test_consumer_caller_templates_pin_upstream_reusable_workflows() -> None:
     the consumer's repository, not the upstream foundry. Secrets are passed
     explicitly (never `secrets: inherit`) and match the reusable workflow's
     declared `workflow_call` secrets exactly, covering every required one
-    (`review-only/` leaves out the Worker App and tracker secrets). All
+    (`review-only/` leaves out the Worker App key). All
     templates additionally pin the SAME upstream SHA: a template set is one
     coherent release, and a per-file drift would silently mix revisions."""
     sha_re = re.compile(r"^[0-9a-f]{40}$")

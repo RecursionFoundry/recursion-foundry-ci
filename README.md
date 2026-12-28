@@ -122,7 +122,7 @@ required = ["Tests", "Lint"] # your own CI checks
 `required` needs the exact check names. This lists those of the newest commit of a PR:
 
 ```bash
-gh api "repos/{owner}/{repo}/commits/$(gh pr view <PR number> --json headRefOid --jq .headRefOid)/check-runs" --jq '.check_runs[].name'
+gh api --paginate "repos/{owner}/{repo}/commits/$(gh pr view <PR number> --json headRefOid --jq .headRefOid)/check-runs" --jq '.check_runs[].name' | sort -u
 ```
 
 Name only checks that run on every PR. Then check the file:
@@ -133,7 +133,7 @@ uvx --from ../recursion-foundry-ci rf-ci validate-config
 
 Without `uv`: `pip install ../recursion-foundry-ci`, then `rf-ci validate-config`.
 
-**4. Choose the model.** The built-in OpenCode configuration knows one model, `litellm/glm-5.3-flash`. If your endpoint serves it under the name `glm-5.3-flash`, skip this step. For another model, copy the whole folder:
+**4. Choose the model.** The built-in OpenCode configuration knows one model, `litellm/glm-5.3-flash`. If your endpoint serves it under the name `glm-5.3-flash`, skip this step. For another model, copy the whole folder. This overwrites files of the same name, so do not repeat it after your changes:
 
 ```bash
 cp -r ../recursion-foundry-ci/.opencode .
@@ -145,15 +145,18 @@ In `.opencode/opencode.ci.template.json`, replace `glm-5.3-flash` under `models`
 
 ```bash
 gh secret set REVIEWER_APP_PRIVATE_KEY < path/to/private-key.pem
-gh secret set LLM_API_KEY # asks for the value
 gh variable set REVIEWER_APP_CLIENT_ID --body "<Client ID>"
 gh variable set LLM_BASE_URL --body "https://llm.example.com/v1"
-gh variable set REVIEWER_MODEL --body "litellm/glm-5.3-flash" # litellm/<your model>
+gh variable set REVIEWER_MODEL --body "litellm/glm-5.3-flash"
 
 for label in ai-pr ai-review-requested ai-review-pending ai-approved needs-human; do
   gh label create "$label" --force
 done
+
+gh secret set LLM_API_KEY
 ```
+
+If you use another model, write `litellm/<your model>` instead. The last command asks for the key.
 
 **6. Allow the workflows to run.**
 
@@ -427,7 +430,11 @@ You need `rf-ci` on your own machine only to check your configuration. Use the v
 
 ```bash
 pip install recursion-foundry-ci
-# or, without installing into your environment:
+```
+
+Or, without installing it into your environment:
+
+```bash
 uvx --from recursion-foundry-ci rf-ci --help
 ```
 
@@ -437,7 +444,7 @@ uvx --from recursion-foundry-ci rf-ci --help
 page, then):
 
 ```bash
-sha256sum --check --strict SHA256SUMS.txt
+sha256sum --check --strict --ignore-missing SHA256SUMS.txt
 pip install --no-deps ./recursion_foundry_ci-*.whl
 rf-ci --help
 ```
@@ -556,6 +563,8 @@ gh label create "workflow-changes"           --force --color D93F0B --descriptio
 </details>
 
 ### 7. Run the Offline Verification Suite
+
+Optional. Run this in a clone of `recursion-foundry-ci`, not in your own repository:
 
 ```bash
 pip install -e ".[dev]"
