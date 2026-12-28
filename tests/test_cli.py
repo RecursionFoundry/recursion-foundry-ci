@@ -3019,3 +3019,99 @@ def test_re_review_of_same_commit_needs_a_new_verdict(tmp_path: Path, old_state:
     argv = ["--config", str(cfg), "decide-no-verdict", "--repo", "org/repo", "--pr", "7"]
     argv += ["--head-sha", "sha-7", "--after-review-id", "x"]
     assert _invoke(argv, client=gh)[0] == 1
+
+
+@pytest.mark.parametrize(
+    ("reviews", "events", "gate_args", "awaiting_fix"),
+    [
+        pytest.param([("CHANGES_REQUESTED", "sha-1", 1)], [], {}, True, id="ci-re-run"),
+        # The label events of the review itself come before its verdict.
+        pytest.param(
+            [("CHANGES_REQUESTED", "sha-1", 3)], [("requested", 2)], {}, True, id="own-events"
+        ),
+        pytest.param([], [], {}, False, id="never-reviewed"),
+        pytest.param([("CHANGES_REQUESTED", "sha-0", 1)], [], {}, False, id="fix-pushed"),
+        pytest.param([("APPROVED", "sha-1", 1)], [], {}, False, id="approved"),
+        # W2 deferred a requested re-review because CI was red, and W5 has to catch up.
+        pytest.param(
+            [("CHANGES_REQUESTED", "sha-1", 1)], [("requested", 2)], {}, False, id="deferred"
+        ),
+        pytest.param(
+            [("CHANGES_REQUESTED", "sha-1", 1)], [("pending", 2)], {}, False, id="deferred-dispatch"
+        ),
+        # W4 failed, dismissed the approval, and announced that W5 requests a review.
+        pytest.param(
+            [("CHANGES_REQUESTED", "sha-1", 1), ("DISMISSED", "sha-1", 2)],
+            [],
+            {},
+            False,
+            id="later-approval-dismissed",
+        ),
+        pytest.param(
+            [("CHANGES_REQUESTED", "sha-1", 1)],
+            [],
+            {"--preflight-fixes-allowed": "true"},
+            False,
+            id="fixes-allowed",
+        ),
+        # An older workflow does not pass the flag.
+        pytest.param(
+            [("CHANGES_REQUESTED", "sha-1", 1)],
+            [],
+            {"--preflight-fixes-allowed": None},
+            False,
+            id="flag-missing",
+        ),
+        pytest.param(
+            [("CHANGES_REQUESTED", "sha-1", 1)],
+            [],
+            {"--preflight-proceed": "false"},
+            False,
+            id="blocked",
+        ),
+    ],
+)
+def test_ci_gate_does_not_review_a_review_only_commit_twice(
+    fake_client: FakeGitHubClient,
+    reviews: list[tuple[str, str, int]],
+    events: list[tuple[str, int]],
+    gate_args: dict[str, str | None],
+    awaiting_fix: bool,
+) -> None:
+    """Re-running CI must not pay for the same review, or count towards the round limit."""
+    reviewer = load_config(Path(DOGFOOD_CFG)).bots.reviewer_login
+    fake_client.reviews[5] = [
+        {
+            "id": hour,
+            "user": {"login": reviewer},
+            "state": state,
+            "commit_id": sha,
+            "submitted_at": f"2026-10-01T0{hour}:00:00Z",
+        }
+        for state, sha, hour in reviews
+    ]
+    fake_client.issue_events[5] = [
+        {
+            "event": "labeled",
+            "label": {"name": f"ai-review-{label}"},
+            "created_at": f"2026-10-01T0{hour}:00:00Z",
+        }
+        for label, hour in events
+    ]
+    options = {
+        "--run-sha": "sha-1",
+        "--preflight-proceed": "true",
+        "--preflight-head-sha": "sha-1",
+        "--preflight-labels": "[]",
+        "--preflight-fixes-allowed": "false",
+        **gate_args,
+    }
+    args = ["--config", DOGFOOD_CFG, "decide-ci-gate", "--repo", "org/repo", "--pr", "5"]
+    code, out, err = _invoke(
+        [*args, *(x for k, v in options.items() if v is not None for x in (k, v))],
+        client=fake_client,
+    )
+    assert code == 0, err
+    gate = json.loads(out)
+    assert gate["awaiting_fix"] is awaiting_fix
+    assert gate["process_ci"] is (options["--preflight-proceed"] == "true")

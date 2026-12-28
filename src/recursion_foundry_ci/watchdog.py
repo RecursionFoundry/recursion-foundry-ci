@@ -398,11 +398,33 @@ def _rests_after_review(
     return finished_at is not None and not _review_started_after(events, finished_at, config)
 
 
+def awaits_fix_for_head(
+    reviews: Sequence[dict[str, Any]],
+    head_sha: str,
+    config: Config,
+    get_issue_events: Callable[[], Sequence[dict[str, Any]]],
+) -> bool:
+    """True when the bot's last word is "changes requested" on `head_sha`.
+
+    False once a newer review was requested or started, or if a later review was
+    dismissed (W4 failed). W5 uses this too, so that re-running CI on a review-only
+    PR does not start another review of the same commit.
+    """
+    verdict = latest_substantive_verdict(reviews, config.bots.reviewer_login)
+    return (
+        verdict is not None
+        and verdict.state == "CHANGES_REQUESTED"
+        and validate_approval_freshness(head_sha, verdict.commit_id)
+        and parse_iso8601_utc(verdict.submitted_at)
+        == latest_finished_review_at(reviews, config.bots.reviewer_login)
+        and _rests_after_review(reviews, get_issue_events(), config)
+    )
+
+
 def _waits_for_author(
     *,
     pr_data: dict[str, Any],
     signature: str,
-    verdict: ReviewVerdict | None,
     reviews: Sequence[dict[str, Any]],
     labels: Sequence[str],
     head_sha: str,
@@ -418,15 +440,7 @@ def _waits_for_author(
     """
     if is_pr_admitted(pr_data, config, repo).fixes_allowed or config.labels.approved in labels:
         return False
-    if (
-        signature == STUCK_CHANGES_REQUESTED
-        and verdict is not None
-        and validate_approval_freshness(head_sha, verdict.commit_id)
-        # A later review that W4 dismissed left the PR without a verdict to act on.
-        and parse_iso8601_utc(verdict.submitted_at)
-        == latest_finished_review_at(reviews, config.bots.reviewer_login)
-        and _rests_after_review(reviews, get_issue_events(), config)
-    ):
+    if awaits_fix_for_head(reviews, head_sha, config, get_issue_events):
         return True
     if signature not in (STUCK_NO_VERDICT, STUCK_CHANGES_REQUESTED, STUCK_OUTDATED_APPROVAL):
         return False
@@ -554,7 +568,6 @@ def evaluate_watchdog_candidate(
     if _waits_for_author(
         pr_data=pr_data,
         signature=signature,
-        verdict=verdict,
         reviews=reviews,
         labels=labels,
         head_sha=head_sha,
@@ -859,7 +872,6 @@ def run_watchdog_scan(
             elif _waits_for_author(
                 pr_data=pr_data,
                 signature=signature,
-                verdict=verdict,
                 reviews=reviews,
                 labels=labels,
                 head_sha=head_sha,

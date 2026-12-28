@@ -3261,16 +3261,19 @@ def test_w2_refuses_a_mode_that_w3_and_w4_would_ignore(sample_config: Config) ->
         assert (step in ran) is (mode != "label")
 
 
-@pytest.mark.parametrize("name", ["reusable-address-feedback.yml", "reusable-ci-review-gate.yml"])
-@pytest.mark.parametrize("engine_output", ["fixes_allowed=false", "proceed=true"])
-def test_preflight_step_rejects_an_engine_without_fixes_allowed(
+@pytest.mark.parametrize(
+    "name",
+    ["reusable-address-feedback.yml", "reusable-pr-approved.yml", "reusable-ci-review-gate.yml"],
+)
+@pytest.mark.parametrize("engine_output", ["admitted=false\\nfixes_allowed=false", "proceed=true"])
+def test_preflight_step_rejects_an_older_engine(
     tmp_path: Path, name: str, engine_output: str
 ) -> None:
-    """Otherwise a version mismatch would silently turn every PR into a review-only one."""
+    """Otherwise W3 and W5 would silently stop fixing, and W4 would not enforce admission."""
     (step,) = [s for s in _reusable_steps(name) if s.get("id") == "preflight"]
     output = tmp_path / "out"
     stub = tmp_path / "rf-ci"
-    stub.write_text(f'#!/bin/bash\necho "{engine_output}" >> "{output}"\n', encoding="utf-8")
+    stub.write_text(f'#!/bin/bash\necho -e "{engine_output}" >> "{output}"\n', encoding="utf-8")
     stub.chmod(0o755)
     env = {
         "PATH": f"{tmp_path}:{os.environ['PATH']}",
@@ -3280,8 +3283,35 @@ def test_preflight_step_rejects_an_engine_without_fixes_allowed(
         "GITHUB_OUTPUT": str(output),
     }
     result = subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True, text=True)
-    assert (result.returncode == 0) is engine_output.startswith("fixes_allowed")
+    assert (result.returncode == 0) is engine_output.startswith("admitted")
     assert ("set control-plane-ref" in result.stderr) is (result.returncode != 0)
+
+
+@pytest.mark.parametrize("fixes_allowed", ["true", "false"])
+def test_w5_gate_step_passes_on_whether_fixes_are_allowed(
+    tmp_path: Path, fixes_allowed: str
+) -> None:
+    """Without the flag, re-running CI would review a review-only commit again."""
+    (step,) = [
+        s for s in _reusable_steps("reusable-ci-review-gate.yml") if s.get("id") == "gate-state"
+    ]
+    values = {"steps.preflight.outputs.fixes_allowed": fixes_allowed}
+    env = {
+        key: values.get(str(expr).removeprefix("${{ ").removesuffix(" }}"), "x")
+        for key, expr in step["env"].items()
+    }
+    log = tmp_path / "log"
+    stub = tmp_path / "rf-ci"
+    stub.write_text(f'#!/bin/bash\necho "$*" > "{log}"\n', encoding="utf-8")
+    stub.chmod(0o755)
+    env |= {
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "RF_CI_CONFIG": "cfg",
+        "GITHUB_OUTPUT": "out",
+        "GH_REPO": "org/repo",
+    }
+    subprocess.run(["bash", "-c", step["run"]], env=env, check=True, capture_output=True)
+    assert f"--preflight-fixes-allowed {fixes_allowed}" in log.read_text(encoding="utf-8")
 
 
 def test_w2_red_ci_comment_promises_fixes_only_where_they_happen(tmp_path: Path) -> None:
@@ -3291,23 +3321,30 @@ def test_w2_red_ci_comment_promises_fixes_only_where_they_happen(tmp_path: Path)
         if s.get("name") == "Handle non-green CI wait failure"
     ]
     assert step["env"]["FIXES_ALLOWED"] == "${{ steps.preflight.outputs.fixes_allowed }}"
+    log = tmp_path / "log"
     stub = tmp_path / "gh"
-    stub.write_text('#!/bin/bash\necho "$*"\n', encoding="utf-8")
+    stub.write_text(f'#!/bin/bash\necho "$*" >> "{log}"\n', encoding="utf-8")
     stub.chmod(0o755)
     script = re.sub(r"\$\{\{ steps\.cfg\.outputs\.(\w+) \}\}", r"\1", step["run"])
 
-    def comment(fixes_allowed: str) -> str:
+    def calls(fixes_allowed: str) -> str:
+        log.unlink(missing_ok=True)
         env = {
             "PATH": f"{tmp_path}:{os.environ['PATH']}",
             "GH_REPO": "org/repo",
             "PR_NUMBER": "1",
             "FIXES_ALLOWED": fixes_allowed,
         }
-        command = ["bash", "-c", script]
-        return subprocess.run(command, env=env, check=True, capture_output=True, text=True).stdout
+        subprocess.run(["bash", "-c", script], env=env, check=True, capture_output=True)
+        return log.read_text(encoding="utf-8")
 
-    assert "will attempt remediation" in comment("true")
-    assert "does not push fixes to this PR" in comment("false")
+    assert "will attempt remediation" in calls("true")
+    assert "does not push fixes to this PR" in calls("false")
+    # The label event tells W5 and W6 that a review is owed; the label must not stay.
+    add = "issues/1/labels --method POST -f labels[]=label_review_pending"
+    remove = "label_review_pending --method DELETE"
+    assert -1 < calls("false").find(add) < calls("false").find(remove)
+    assert add not in calls("true") and remove in calls("true")
 
 
 ADMITTED_PRS = [
@@ -3330,7 +3367,17 @@ def test_admitted_pr_is_reviewed_and_approved_in_every_mode(
         "steps.review-state.outputs.approval_fresh": "true",
     }
     w5 = _steps_that_run("reusable-ci-review-gate.yml", {**values, **green})
-    assert "Request automated review when required checks are green" in w5
+    request, explain = (
+        "Request automated review when required checks are green",
+        "Explain why this commit gets no second review",
+    )
+    assert request in w5 and explain not in w5
+    green["steps.gate-state.outputs.awaiting_fix"] = "true"
+    w5 = _steps_that_run("reusable-ci-review-gate.yml", {**values, **green})
+    assert request not in w5 and explain in w5
+    green["steps.ci.outputs.all_green"] = "false"
+    assert explain not in _steps_that_run("reusable-ci-review-gate.yml", {**values, **green})
+    green["steps.ci.outputs.all_green"] = "true"
     w2 = _steps_that_run("reusable-pr-auto-review.yml", {**values, **green})
     assert {"Consume trigger label", "Mark review in progress"} <= w2
     w4 = _steps_that_run("reusable-pr-approved.yml", {**values, **green})

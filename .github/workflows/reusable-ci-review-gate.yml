@@ -239,6 +239,7 @@ jobs:
           PREFLIGHT_REASON: ${{ steps.preflight.outputs.reason }}
           PREFLIGHT_HEAD_SHA: ${{ steps.preflight.outputs.head_sha }}
           PREFLIGHT_LABELS: ${{ steps.preflight.outputs.labels }}
+          FIXES_ALLOWED: ${{ steps.preflight.outputs.fixes_allowed }}
         run: |
           set -euo pipefail
           rf-ci --config "$RF_CI_CONFIG" --github-output "$GITHUB_OUTPUT" \
@@ -249,7 +250,8 @@ jobs:
             --preflight-proceed "$PREFLIGHT_PROCEED" \
             --preflight-reason "$PREFLIGHT_REASON" \
             --preflight-head-sha "$PREFLIGHT_HEAD_SHA" \
-            --preflight-labels "$PREFLIGHT_LABELS" >/dev/null
+            --preflight-labels "$PREFLIGHT_LABELS" \
+            --preflight-fixes-allowed "$FIXES_ALLOWED" >/dev/null
 
       - name: Mint scoped orchestration token
         id: orchestration-token
@@ -297,13 +299,21 @@ jobs:
           steps.gate-state.outputs.process_ci == 'true' &&
           steps.ci.outputs.all_green == 'true' &&
           steps.gate-state.outputs.has_pending != 'true' &&
-          steps.gate-state.outputs.has_requested != 'true'
+          steps.gate-state.outputs.has_requested != 'true' &&
+          steps.gate-state.outputs.awaiting_fix != 'true'
         env:
           GH_TOKEN: ${{ steps.orchestration-token.outputs.token }}
           PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
         run: |
           set -euo pipefail
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_review_requested }}"
+
+      - name: Explain why this commit gets no second review
+        if: >-
+          steps.gate-state.outputs.process_ci == 'true' &&
+          steps.ci.outputs.all_green == 'true' &&
+          steps.gate-state.outputs.awaiting_fix == 'true'
+        run: echo "::notice::The reviewer already requested changes on this commit. Push a fix, or add the ${{ steps.cfg.outputs.label_review_requested }} label to review it again."
 
       - name: Decide CI remediation budget when checks are not green
         id: budget

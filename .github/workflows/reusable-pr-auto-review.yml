@@ -401,6 +401,12 @@ jobs:
           FIXES_ALLOWED: ${{ steps.preflight.outputs.fixes_allowed }}
         run: |
           set -euo pipefail
+          # W5 and W6 read label events to see that a review is still owed on a
+          # review-only PR. A run started by workflow_dispatch has left none yet.
+          if [ "$FIXES_ALLOWED" != "true" ]; then
+            gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_review_pending }}" >/dev/null \
+              || echo "::warning::Could not record the deferred review; add ${{ steps.cfg.outputs.label_review_requested }} once checks pass." >&2
+          fi
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_review_pending }}" --method DELETE 2>/dev/null || true
           NEXT="The CI review gate (W5) will attempt remediation and re-request review once checks pass."
           if [ "$FIXES_ALLOWED" != "true" ]; then
