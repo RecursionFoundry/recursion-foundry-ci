@@ -25,5 +25,10 @@ htmlcov/
 .vscode/
 .idea/
 
+# Local Wrangler configuration, state and secrets (deploy/linear-webhook-bridge/)
+wrangler.toml
+.wrangler/
+.dev.vars*
+
 # Playwright MCP output (screenshots, console logs, page snapshots)
 .playwright-mcp/

@@ -62,9 +62,10 @@ tracker client instead of GitHub Issues:
    non-GitHub tracker backend is the programmatic-caller guard behind the
    same rule.
 2. **`repository_dispatch: [linear-issue-ready, jira-issue-ready]`** — an
-   external webhook bridge fans the tracker's webhooks into GitHub. The
-   payload carries
-   **only** the issue identifier; everything else is re-fetched live:
+   external webhook bridge fans the tracker's webhooks into GitHub. For
+   Linear, [`deploy/linear-webhook-bridge/`](../deploy/linear-webhook-bridge/README.md)
+   is a reference Cloudflare Worker. The payload carries **only** the issue
+   identifier; everything else is re-fetched live:
 
    ```json
    {
@@ -82,16 +83,23 @@ tracker client instead of GitHub Issues:
    requirements for the bridge (HMAC validation, replay rejection) are in
    [`threat-model.md` §8](threat-model.md).
 3. **`workflow_dispatch` / scheduled poller** — `tracker-intake-poll.yml` runs
-   on a best-effort 15-minute schedule (hosted-runner crons can be delayed or
-   dropped) under a shared cancel-in-progress concurrency slot,
-   re-checks open/merged-PR idempotency per candidate before dispatching, and
-   dispatches W1 through a GitHub App token (GitHub silently suppresses
+   on a best-effort 15-minute schedule (`7,22,37,52 * * * *`, off the
+   quarter-hour peaks; hosted-runner crons can still be delayed or dropped)
+   under a shared cancel-in-progress concurrency slot, re-checks open/merged-PR
+   idempotency per candidate before dispatching, and dispatches W1 through a GitHub App token (GitHub silently suppresses
    `GITHUB_TOKEN` dispatches), capped by the backend-selected
    `tracker_poller_max_dispatch` cap (`[linear].poller_max_dispatch` /
    `[jira].poller_max_dispatch`). A tick on the `github` backend — or with the
    backend's required credentials (`LINEAR_API_KEY` for Linear,
    `JIRA_EMAIL` + `JIRA_API_TOKEN` for Jira) unset — is a
    **successful no-op** that writes a step summary, never a page.
+
+**From poller to bridge.** Start with the poller: it needs no infrastructure.
+Add the bridge when its delays matter. Then slow the poller down, for example to
+hourly, and keep it: it finds issues whose webhook was lost and changes the
+bridge ignores, such as a blocking label being removed. Both can start W1 for
+the same issue if a poll lands before W1 has claimed it. The newer run then
+cancels the older one, so fewer polls are safer.
 
 **Branch naming:** workers branch as `<branch_prefix><ID>` — `agent/issue-REC-42` on Linear (`<TEAM>-<N>`) and `agent/issue-PROJ-42` on Jira (`<PROJECT_KEY>-<N>`); `extract_linked_issue_id` matches the Linear team key / Jira project key case-insensitively, normalizes it uppercase, and rejects other teams'/projects' branches and non-canonical numbers (`REC-0`, `PROJ-007`) so unrelated branches never trigger tracker lookups. The Jira match is scoped strictly to the configured `[jira].project_key` (an empty or malformed key matches nothing, fail-closed).
 

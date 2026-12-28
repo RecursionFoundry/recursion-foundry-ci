@@ -229,11 +229,24 @@ The scheduled poller (`tracker-intake-poll.yml`, PR 3b) is **not** a PR workflow
 
 ### Tracker webhook bridge requirements (operational)
 
-The bridge service that fans Linear or Jira webhooks into `repository_dispatch` is outside this repository's trust boundary and MUST, before dispatching:
+For Linear, [`deploy/linear-webhook-bridge/`](../deploy/linear-webhook-bridge/README.md) is a reference Cloudflare Worker that meets these requirements. There is none for Jira. A deployed bridge runs outside this repository's trust boundary and MUST, before dispatching:
 
 1. Validate the tracker's webhook signature against a shared secret — Linear's `Linear-Signature` HMAC, or Atlassian's webhook signature/shared secret for Jira Cloud.
 2. Reject replays: dedupe on the tracker-equivalent of (delivery ID, issue ID, status/label transition).
 3. Pass **only** `issue_id` in `client_payload` (`"REC-42"` for Linear, `"PROJ-42"` for Jira) — never titles, descriptions, comments, or state, which would otherwise smuggle attacker-influenced content into the workflow context.
+
+How the reference bridge does it:
+
+| Threat | Control |
+| --- | --- |
+| Forged webhook | `crypto.subtle.verify` checks the HMAC over the raw bytes, before parsing. |
+| Replay | The signed `webhookTimestamp` must be within 60 seconds. Dispatched changes are remembered for a day by delivery ID and by issue, action and `updatedAt`. The delivery ID header is not signed, so it is not enough alone. |
+| Duplicate dispatch cancels a running worker | A Durable Object per issue lets one request claim a change. A failed dispatch releases the claim, so Linear's 1-minute retry can succeed. Changes older than 5 minutes are ignored, because the poller may have started W1 since. W1 can still start twice if a poll lands before W1 has claimed the issue, or if GitHub accepts a dispatch but its answer is lost. |
+| Untrusted text in the workflow | Only an identifier that matches the grammar and the team key is sent. |
+| Stolen installation token | It is limited to one repository and `contents: write`, and is never stored or logged. |
+| Stolen App private key | It is not limited by the token's scope. Use an App for the bridge only, with one permission, installed on one repository, and protect the default branch. |
+
+Without the bridge, the scheduled poller is the default intake and needs none of this. With it, keep the poller as the fallback. See [`architecture.md`](architecture.md#linearjira-issue-tracker-intake-multi-trigger) for the path from one to the other.
 
 ### Known limitation: `github_comment` HITL backend on Linear/Jira intake
 

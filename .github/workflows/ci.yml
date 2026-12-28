@@ -121,6 +121,17 @@ jobs:
           uv run --no-sync ruff check src tests
           uv run --no-sync ruff format --check src tests
 
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      # Offline and without npm dependencies.
+      - name: Test the Linear webhook bridge
+        working-directory: deploy/linear-webhook-bridge
+        run: node --test
+
       # vars and secrets contexts are structurally unavailable inside composite
       # actions; a single reference fails at manifest-load time for all callers.
       - name: Forbid vars/secrets contexts in composite actions
