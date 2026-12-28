@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import http.client
 import json
 import os
 import urllib.error
@@ -226,6 +227,12 @@ class UrllibGitHubClient:
         except TimeoutError as exc:
             raise GitHubAPIError(
                 f"GitHub API {method} {url} timed out after {self._timeout_s}s",
+                url=url,
+            ) from exc
+        except (http.client.HTTPException, OSError) as exc:
+            # A connection that drops while the response is read raises neither of the above.
+            raise GitHubAPIError(
+                f"GitHub API {method} {url} connection error: {exc!r}",
                 url=url,
             ) from exc
 

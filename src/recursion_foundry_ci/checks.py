@@ -58,6 +58,10 @@ class CheckEvaluation:
         }
 
 
+# Conclusions of a workflow run that may have ended before it reached all of its jobs.
+ENDED_EARLY = ("cancelled", "action_required", "startup_failure")
+
+
 def _check_run_sort_key(run: dict[str, Any]) -> tuple[str, int]:
     """Order runs by `(started_at or created_at)`, breaking ties by numeric `id`."""
     ts = run.get("started_at") or run.get("created_at") or ""
@@ -111,6 +115,8 @@ def _evaluate_check(
        does not replace a failure. It does replace a cancelled result, unless the whole
        run was skipped.
     5. A cancelled run replaces another only with a green result.
+    6. A skipped result does not count while the workflow has a run that ended before it
+       reached the job, unless a run that did its work came instead. The check is missing.
     """
 
     def is_failed(run: dict[str, Any]) -> bool:
@@ -151,7 +157,25 @@ def _evaluate_check(
         and suite not in by_suite
         and run["workflow_id"] in workflows
     ]
-    results = [run for run in named if counts(run)] + not_there_yet
+    # A run that was cancelled early, or never allowed to start, has no result for the job.
+    ran_in = {
+        workflow_runs[suite]["workflow_id"]
+        for suite, runs in by_suite.items()
+        if suite in workflow_runs and not all(_concluded(run, "skipped") for run in runs)
+    }
+    never_reached = [
+        {**run, "status": "missing", "conclusion": ""}
+        for suite, run in workflow_runs.items()
+        if run.get("status") == "completed"
+        and run.get("conclusion") in ENDED_EARLY
+        and suite not in by_suite
+        and run["workflow_id"] in workflows - ran_in
+        and not any(
+            _takes_over(new, run) and new.get("conclusion") not in (*ENDED_EARLY, "skipped")
+            for new in workflow_runs.values()
+        )
+    ]
+    results = [run for run in named if counts(run)] + not_there_yet + never_reached
     results = [run for run in results if not _concluded(run, "skipped")] or results
 
     # Report a failure before an unfinished run, because it is final.
@@ -165,6 +189,8 @@ def _evaluate_check(
     note = ""
     if any(decisive is run for run in not_there_yet):
         note = f"a workflow run has not reached this job yet: {url}"
+    elif status == "missing":
+        note = f"a workflow run ended before it reached this job: {url}"
     elif len(named) > 1 and not is_green:
         note = f"{len(named)} runs have this name, this one blocks: {url}"
     return SingleCheckStatus(

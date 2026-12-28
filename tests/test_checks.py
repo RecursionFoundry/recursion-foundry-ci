@@ -243,6 +243,73 @@ CI, OTHER = 1, 2
             "red",
             id="label-cancels",
         ),
+        # The label event cancelled the first run before it registered the job. Nothing
+        # failed, so W5 must not start a fix, but nothing was tested either.
+        pytest.param(
+            [(1, CI, PR, 1, "cancelled"), (2, CI, PR, 2, "skipped")],
+            [(2, "skipped")],
+            "pending",
+            "pending",
+            id="label-cancels-before-the-job-registers",
+        ),
+        pytest.param(
+            [(1, CI, PR, 1, "action_required"), (2, CI, PR, 2, "skipped")],
+            [(2, "skipped")],
+            "pending",
+            "pending",
+            id="label-while-a-run-waits-for-approval",
+        ),
+        pytest.param(
+            [(1, CI, PR, 1, "cancelled"), (2, CI, PR, 2, "success")],
+            [(2, "skipped")],
+            "green",
+            "green",
+            id="path-filter-after-an-early-cancellation",
+        ),
+        pytest.param(
+            [(1, CI, PR, 1, "cancelled"), (2, CI, PR, 2, "in_progress")],
+            [(2, "skipped")],
+            "green",
+            "green",
+            id="path-filter-in-a-run-that-still-goes",
+        ),
+        pytest.param(
+            [(1, CI, PR, 1, "success"), (2, CI, PR, 20, "cancelled"), (3, CI, PR, 21, "skipped")],
+            [(1, "success"), (3, "skipped")],
+            "green",
+            "green",
+            id="two-label-events-after-a-pass",
+        ),
+        pytest.param(
+            [(1, OTHER, PR, 1, "cancelled"), (2, CI, PR, 2, "skipped")],
+            [(2, "skipped")],
+            "green",
+            "pending",
+            id="unrelated-workflow-cancelled",
+        ),
+        pytest.param(
+            [(1, CI, PR, 1, "success"), (2, CI, PR, 30, "cancelled")],
+            [(1, "skipped")],
+            "pending",
+            "pending",
+            id="cancelled-long-after-a-skip",
+        ),
+        # GitHub reports a job that a cancelled run did not reach as cancelled, not skipped.
+        pytest.param(
+            [(1, CI, PR, 1, "cancelled")],
+            [(1, "skipped")],
+            "green",
+            "green",
+            id="path-filter-in-a-cancelled-run",
+        ),
+        # The failed run lists the job under another name, e.g. with its matrix values.
+        pytest.param(
+            [(1, CI, PR, 1, "failure"), (2, CI, PR, 2, "skipped")],
+            [(2, "skipped")],
+            "green",
+            "green",
+            id="failed-run-without-this-name",
+        ),
         # Another workflow or event does not hide a failure.
         pytest.param(
             [(1, CI, PR, 1, "failure"), (2, OTHER, PR, 2, "success")],
@@ -508,6 +575,23 @@ def test_details_link_the_run_that_has_not_reached_the_job() -> None:
         "Tests=in_progress (a workflow run has not reached this job yet: "
         "https://github.com/org/repo/1)"
     )
+
+
+def test_run_cancelled_before_any_job_registered(fake_client: FakeGitHubClient) -> None:
+    runs = [_workflow_run(1, CI, PR, 1, "cancelled"), _workflow_run(2, CI, PR, 2, "skipped")]
+    fake_client.workflow_runs_by_sha["sha"] = runs
+    fake_client.check_runs["sha"] = [_run(2, "skipped")]
+    config = ChecksConfig(required=("Tests",))
+    evaluation = evaluate_checks_live(fake_client, "org/repo", "sha", config)
+    assert _outcome(evaluation) == "pending"
+    assert evaluation.details_text() == (
+        "Tests=missing (a workflow run ended before it reached this job: "
+        "https://github.com/org/repo/1)"
+    )
+    # The way out: a re-run stays in its suite and reports a result.
+    runs[0] |= {"conclusion": "success"}
+    fake_client.check_runs["sha"].append(_run(1, "success"))
+    assert _outcome(evaluate_checks_live(fake_client, "org/repo", "sha", config)) == "green"
 
 
 def test_workflow_runs_are_read_only_when_they_can_change_the_outcome(
