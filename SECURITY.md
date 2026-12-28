@@ -10,7 +10,7 @@ For the full STRIDE analysis, trust-boundary matrix, runner isolation trade-offs
 
 | Version | Supported |
 | --- | --- |
-| `0.1.x` / `main` | Yes |
+| Latest release, `main` | Yes |
 
 Security fixes are released on `main` and tagged as minor/patch releases. Pin reusable workflows and GitHub Actions to **immutable 40-character commit SHAs** rather than mutable branch names or major tags.
 
