@@ -592,7 +592,7 @@ jobs:
             --primary-exit-code "$EXIT_CODE" \
             --after-review-id "$BASELINE_REVIEW_ID"
 
-      # Tier 1 free in-job retry when primary reviewer exited 0 without posting a verdict.
+      # Tier 1 free in-job retry when primary reviewer exited 0 without posting a verdict on an unchanged head.
       - name: Run reviewer agent (Tier 1 in-job retry)
         id: reviewer-retry
         if: >-
@@ -789,7 +789,7 @@ jobs:
 
             retrigger)
               if [ "$REASON" = "head_moved" ]; then
-                # Not a failed attempt: no budget marker, and the run stays green.
+                # Not a failed attempt: no budget marker, and this step does not fail the run.
                 gh pr comment "$PR_NUMBER" --body "New commits were pushed while \`${HEAD_SHA}\` was under review. Requesting a review of the latest commit.
 
           Run: ${RUN_URL}"

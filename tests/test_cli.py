@@ -3052,6 +3052,7 @@ def test_push_during_review_is_not_a_dead_review() -> None:
         assert (decision["action"], decision["reason"]) == ("retrigger", "head_moved")
         assert decision["marker"] == "" and decision["consume_budget"] is False
         assert decision["next_attempt"] == used
+        assert decide(*final, "--primary-exit-code", "1") == decision
         assert decide("--in-job-retry-attempted")["action"] == "fail_no_token"
 
     # An unreadable head must not look like a push, which would never escalate.
