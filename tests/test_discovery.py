@@ -280,7 +280,11 @@ def test_checks_with_the_same_name_are_not_offered(tmp_path: Path) -> None:
         ("on:\n  push:\n    branches: [main]", False),
         ("on:\n  push:\n    tags: ['v*']", False),
         ("on:\n  push:\n    tags-ignore: ['v*']", False),
-        ("on: [schedule, workflow_dispatch]", False),
+        ("on: deployment", True),
+        ("on: deployment_status", True),
+        ("on: create", True),
+        ("on: registry_package", True),
+        ("on: [schedule, workflow_dispatch, workflow_run, merge_group, release]", False),
     ],
 )
 @pytest.mark.parametrize(
@@ -304,6 +308,46 @@ def test_names_shared_with_workflows_that_are_not_ci(
     assert result.workflow_names == ("CI",)
     reasons = [item.reason for item in result.unresolved if item.workflow_file == "w0.yml"]
     assert reasons == (["2 jobs can report a check named 'test': w0.yml, w1.yml"] if shared else [])
+
+
+PUSH_AND_PR = "on: [push, pull_request]"
+
+
+@pytest.mark.parametrize(
+    ("on", "condition", "offered"),
+    [
+        (PUSH_AND_PR, "github.event_name == 'push'", False),
+        (PUSH_AND_PR, "${{ github.event.pull_request.draft == false }}", False),
+        (PUSH_AND_PR, "always() && startsWith(github.ref_name, 'x')", False),
+        (PUSH_AND_PR, "github.head_ref == ''", False),
+        (PUSH_AND_PR, "github.base_ref == 'main'", False),
+        (PUSH_AND_PR, "GitHub.Event_Name == 'push'", False),
+        (PUSH_AND_PR, "github['event_name'] == 'push'", False),
+        (PUSH_AND_PR, "'github[ ''ref'' ] == null'", False),
+        (PUSH_AND_PR, ">-\n      always() &&\n      github.event_name == 'push'", False),
+        (PUSH_AND_PR, "*condition", False),
+        (PUSH_AND_PR, "github.repository == 'a/b'", True),
+        (PUSH_AND_PR, "always()", True),
+        # Any other event that reports on PRs has the same effect.
+        ("on: [pull_request, pull_request_target]", "github.event_name == 'x'", False),
+        ("on:\n  push:\n    branches: ['**']\n  pull_request:", "github.ref == 'x'", False),
+        # Whether this `push` runs on PR branches cannot be read.
+        ("on:\n  push: {branches: [main]}\n  pull_request:", "github.ref == 'x'", False),
+        # These run only once per PR commit.
+        ("on: pull_request", "github.event_name == 'x'", True),
+        ("on: [pull_request, schedule, merge_group]", "github.event_name == 'x'", True),
+        ("on:\n  push:\n    branches: [main]\n  pull_request:", "github.ref == 'x'", True),
+        ("on:\n  push:\n    tags: ['v*']\n  pull_request:", "github.ref == 'x'", True),
+    ],
+)
+def test_jobs_that_one_of_two_runs_can_skip(
+    tmp_path: Path, on: str, condition: str, offered: bool
+) -> None:
+    result = _discover(tmp_path, _job(f"    if: {condition}\n  lint:\n    x: y\n", on=on))
+    assert result.workflow_names == ("CI",)
+    assert _names(result) == (["test", "lint"] if offered else ["lint"])
+    reasons = [(item.job_id, "may skip one" in item.reason) for item in result.unresolved]
+    assert reasons == ([] if offered else [("test", True)])
 
 
 @pytest.mark.parametrize("char", ["\u00a0", "\x85", "\u2028", "\x0b", "\x0c", "\u3000"])

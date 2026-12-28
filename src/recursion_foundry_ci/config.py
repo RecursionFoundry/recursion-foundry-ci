@@ -440,7 +440,7 @@ def hitl_tracker_conflict(config: Config, *, hitl_backend: str | None = None) ->
         return None
     if (hitl_backend or config.hitl.backend) != "github_comment":
         return None
-    working = "slack, telegram, webhook, or noop"
+    working = "slack, telegram, or webhook (or noop to send no notices at all)"
     if hitl_backend:
         source = "RF_CI_HITL_BACKEND"
         advice = f"Set it (in workflows, the HITL_BACKEND repository variable) to {working}"
@@ -480,7 +480,7 @@ def config_warnings(config: Config) -> tuple[str, ...]:
             f"[{section}].state_in_progress is set without [{section}].state_ready: W1 moves "
             "claimed issues to that state, and W6 cannot move a stranded one back, so it "
             f"escalates it to a human instead of re-queueing it. Set [{section}].state_ready "
-            "to the state new issues start in",
+            "to a state that intake accepts",
         )
     return ()
 
