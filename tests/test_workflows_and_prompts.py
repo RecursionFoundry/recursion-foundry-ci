@@ -24,6 +24,7 @@ from recursion_foundry_ci.config import (
 )
 from recursion_foundry_ci.preflight import check_pr_preflight
 from recursion_foundry_ci.prompts import PromptRenderError, render_prompt
+from recursion_foundry_ci.recovery import decide_no_verdict_recovery
 from tests.conftest import FakeGitHubClient
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -2002,8 +2003,8 @@ def test_w4_pr_approved_conversion_invariants() -> None:
     """REC-92 / 81c-3: W4-specific caller→reusable expectations —
     `pull_request_review: [submitted]` trigger + `cancel-in-progress: true`
     concurrency on caller, 4-scope permissions parity (no `statuses: read`),
-    default-branch `control-plane-ref`, both `REVIEWER_APP_PRIVATE_KEY` and
-    `WORKER_APP_PRIVATE_KEY` required (REC-87 `label-token`), no HITL/Tailscale/
+    default-branch `control-plane-ref`, `REVIEWER_APP_PRIVATE_KEY` required and
+    `WORKER_APP_PRIVATE_KEY` optional (REC-110), no HITL/Tailscale/
     LLM/Langfuse secrets, no `run-agent`, and no `_pr_worktree`."""
     caller_path = WORKFLOWS_DIR / "pr-approved.yml"
     reusable_path = WORKFLOWS_DIR / CONVERTED_WORKFLOWS["pr-approved.yml"]
@@ -2038,13 +2039,13 @@ def test_w4_pr_approved_conversion_invariants() -> None:
     assert reusable_job.get("permissions") == expected_perms
     assert caller_job.get("permissions") == expected_perms
 
-    # Secret requirements: both App keys required; tracker + CONTROL_PLANE_TOKEN
-    # optional; no HITL/Tailscale/LLM/Langfuse secrets.
+    # Secret requirements: Reviewer App key required; Worker App key, tracker and
+    # CONTROL_PLANE_TOKEN optional; no HITL/Tailscale/LLM/Langfuse secrets.
     wc = (reusable[True] if True in reusable else reusable["on"])["workflow_call"]
     wc_secrets = wc.get("secrets") or {}
     expected_secrets = {
         "REVIEWER_APP_PRIVATE_KEY": True,
-        "WORKER_APP_PRIVATE_KEY": True,
+        "WORKER_APP_PRIVATE_KEY": False,
         "LINEAR_API_KEY": False,
         "JIRA_EMAIL": False,
         "JIRA_API_TOKEN": False,
@@ -3005,7 +3006,10 @@ def test_w4_ai_approved_uses_worker_app_label_token() -> None:
     apply_step = next(s for s in steps if "Apply ai-approved label" in str(s.get("name") or ""))
     apply_env = apply_step.get("env") or {}
     assert apply_env.get("GH_TOKEN") == "${{ secrets.GITHUB_TOKEN }}"
-    assert apply_env.get("LABEL_TOKEN") == "${{ steps.label-token.outputs.token }}"
+    assert (
+        apply_env.get("LABEL_TOKEN")
+        == "${{ steps.label-token.outputs.token || secrets.GITHUB_TOKEN }}"
+    )
 
     apply_run = str(apply_step.get("run") or "")
     # POST of ai-approved MUST use LABEL_TOKEN; DELETE and comment stay on GITHUB_TOKEN.
@@ -3171,6 +3175,7 @@ def _eval_if(expression: str, values: dict[str, Any]) -> bool:
         "value": lambda name: values.get(name, ""),
         "contains": lambda items, item: item in items,
         "format": lambda fmt, *args: fmt.format(*args),
+        "fromJSON": json.loads,
         "always": lambda: True,
         "cancelled": lambda: False,
         "failure": lambda: False,
@@ -3374,6 +3379,7 @@ def test_w2_red_ci_comment_promises_fixes_only_where_they_happen(tmp_path: Path)
             "GH_REPO": "org/repo",
             "PR_NUMBER": "1",
             "FIXES_ALLOWED": fixes_allowed,
+            "HAS_WORKER_APP": "true",
         }
         subprocess.run(["bash", "-c", script], env=env, check=True, capture_output=True)
         return log.read_text(encoding="utf-8")
@@ -3414,6 +3420,7 @@ def test_w2_requests_a_review_after_a_push_without_reporting_a_failure(tmp_path:
             "GH_REPO": "org/repo",
             "GH_TOKEN": "default",
             "RETRY_TOKEN": "app",
+            "HAS_WORKER_APP": "true",
         }
         result = subprocess.run(["bash", "-c", script], env=env, check=False, capture_output=True)
         return result.returncode, log.read_text(encoding="utf-8")
@@ -3761,3 +3768,409 @@ def test_w6_summary_lists_flagged_and_already_explained_prs(tmp_path: Path, dry_
     assert nothing not in text
     assert nothing not in summary([], [2])
     assert nothing in summary([], [])
+
+
+# ---------------------------------------------------------------------------
+# Review-only install: W2, W4 and W6 with only the Reviewer App (REC-110)
+# ---------------------------------------------------------------------------
+
+LABELS = {
+    "label_review_requested": "ai-review-requested",
+    "label_review_pending": "ai-review-pending",
+    "label_approved": "ai-approved",
+    "label_needs_human": "needs-human",
+}
+
+
+def _run_step(
+    tmp_path: Path, workflow: str, name: str, rf_ci: str = "{}", code: int = 0, **env: str
+) -> list[str]:
+    """Run a step's real script; `rf-ci` prints `rf_ci`. Returns the `gh` and `rf-ci` calls."""
+    (step,) = [s for s in _reusable_steps(workflow) if s.get("name") == name]
+    script = re.sub(
+        r"\$\{\{ steps\.cfg\.outputs\.(\w+) \}\}", lambda m: LABELS[m.group(1)], step["run"]
+    )
+    log = tmp_path / "log"
+    log.write_text("", encoding="utf-8")
+    (tmp_path / "rf-ci.out").write_text(rf_ci, encoding="utf-8")
+    for tool, body in (
+        # The live head, for the check just before ai-approved is added.
+        ("gh", 'case "$*" in *".head.sha"*) echo sha-1;; esac'),
+        ("rf-ci", f'cat "{tmp_path}/rf-ci.out"'),
+    ):
+        stub = tmp_path / tool
+        stub.write_text(
+            f'#!/bin/bash\nprintf "%s\\0" "$GH_TOKEN {tool} $*" >> "{log}"\n{body}\n',
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+    full_env = {
+        **{key: key.lower() for key in step["env"]},
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "RF_CI_CONFIG": "cfg",
+        "GH_REPO": "org/repo",
+        "GITHUB_OUTPUT": str(tmp_path / "out"),
+        "GH_TOKEN": "github",
+        "PR_NUMBER": "1",
+        **env,
+    }
+    result = subprocess.run(["bash", "-c", script], env=full_env, capture_output=True, text=True)
+    assert result.returncode == code, result.stderr
+    return log.read_text(encoding="utf-8").split("\0")[:-1]
+
+
+def _comments(calls: list[str]) -> str:
+    return "\n".join(c for c in calls if " gh pr comment " in c)
+
+
+def _added(calls: list[str]) -> list[str]:
+    """`<token> <label>` for every label added."""
+    return [
+        f"{c.split()[0]} {c.rsplit('labels[]=', 1)[1]}"
+        for c in calls
+        if "/labels --method POST" in c
+    ]
+
+
+def _removed(calls: list[str]) -> set[str]:
+    return {c.split("/labels/")[1].split()[0] for c in calls if "--method DELETE" in c}
+
+
+@pytest.mark.parametrize("name", ["reusable-pr-auto-review.yml", "reusable-pr-approved.yml"])
+def test_worker_app_detection_reads_only_the_key(name: str) -> None:
+    doc = _load_yaml_if_available(WORKFLOWS_DIR / name)
+    assert _rf_ci_job(doc)["env"]["HAS_WORKER_APP"] == "${{ secrets.WORKER_APP_PRIVATE_KEY != '' }}"
+    secrets = (doc[True] if True in doc else doc["on"])["workflow_call"]["secrets"]
+    assert [k for k, v in secrets.items() if v["required"]] == ["REVIEWER_APP_PRIVATE_KEY"]
+
+
+@pytest.mark.parametrize("has_app", ["true", "false"])
+@pytest.mark.parametrize("fresh", ["true", "false"])
+def test_app_tokens_are_minted_only_with_a_worker_app(
+    sample_config: Config, has_app: str, fresh: str
+) -> None:
+    values = {
+        **_preflight_values(sample_config, "label", "ai-pr"),
+        "env.HAS_WORKER_APP": has_app,
+        "steps.review-state.outputs.approval_fresh": fresh,
+        "steps.ci.outputs.all_green": "true",
+        "steps.wait-ci.outcome": "success",
+        "steps.tier1.outputs.action": "escalate",
+    }
+    w4 = _steps_that_run("reusable-pr-approved.yml", values)
+    w2 = _steps_that_run("reusable-pr-auto-review.yml", values)
+    assert ("Mint scoped label token for triggering label writes" in w4) is (has_app == "true")
+    assert ("Mint scoped retry token for Tier 2 label re-trigger" in w2) is (has_app == "true")
+    assert ("Clear outdated ai-approved label (no Worker App)" in w2) is (has_app != "true")
+    # The reviewer token, which dismisses outdated approvals, is always needed.
+    assert "Mint scoped reviewer token for approval verification and dismissal" in w4
+    assert ("Apply ai-approved label when fresh and CI-green" in w4) is (fresh == "true")
+    assert ("Handle stale approval (head moved since review)" in w4) is (fresh != "true")
+
+
+@pytest.mark.parametrize(("minted", "used"), [("worker", "worker"), ("", "github")])
+def test_w4_adds_ai_approved_with_the_best_token_available(
+    tmp_path: Path, minted: str, used: str
+) -> None:
+    name = "Apply ai-approved label when fresh and CI-green"
+    (step,) = [s for s in _reusable_steps("reusable-pr-approved.yml") if s.get("name") == name]
+    tokens = {"steps.label-token.outputs.token": minted, "secrets.GITHUB_TOKEN": "github"}
+    options = step["env"]["LABEL_TOKEN"].removeprefix("${{ ").removesuffix(" }}").split(" || ")
+    label_token = next(tokens[o] for o in options if tokens[o])
+    calls = _run_step(
+        tmp_path,
+        "reusable-pr-approved.yml",
+        name,
+        LABEL_TOKEN=label_token,
+        REVIEW_COMMIT_ID="sha-1",
+    )
+    assert _added(calls) == [f"{used} ai-approved"]
+
+
+def test_w4_outdated_approval_without_worker_app(tmp_path: Path) -> None:
+    def run(has_app: str, green: str) -> list[str]:
+        return _run_step(
+            tmp_path,
+            "reusable-pr-approved.yml",
+            "Handle stale approval (head moved since review)",
+            HAS_WORKER_APP=has_app,
+            ALL_GREEN=green,
+        )
+
+    for green in ("true", "false"):
+        calls = run("false", green)
+        assert any(c.startswith("reviewer_token gh api") and "/dismissals" in c for c in calls)
+        assert _removed(calls) == {"ai-review-pending", "ai-review-requested", "ai-approved"}
+        # Not needs-human either: the push may have started a review already.
+        assert _added(calls) == []
+        text = _comments(calls)
+        assert "older commit" in text and "add `ai-review-requested`" in text and "W5" not in text
+
+        with_app = run("true", green)
+        assert "Automated reviewer approved an older commit. Dismissing stale" in _comments(
+            with_app
+        )
+        assert "W5 will re-request review" in _comments(with_app) or green == "true"
+        assert _added(with_app) == (["label_token ai-review-requested"] if green == "true" else [])
+
+
+@pytest.mark.parametrize(
+    ("name", "worker_text"),
+    [
+        ("Auto-dismiss bot approval on job failure", "consistency; W5 will re-request review once"),
+        ("Reject approval when CI is not green", "ci_details"),
+    ],
+)
+def test_w4_says_how_to_get_a_new_review_without_w5(
+    tmp_path: Path, name: str, worker_text: str
+) -> None:
+    def text(has_app: str) -> str:
+        return _comments(
+            _run_step(tmp_path, "reusable-pr-approved.yml", name, HAS_WORKER_APP=has_app)
+        )
+
+    assert "`ai-review-requested`" in text("false") and "W5" not in text("false")
+    assert worker_text in text("true") and "ai-review-requested" not in text("true")
+
+
+FINAL_STEP = "Verify final verdict and execute Tier 2 recovery"
+
+
+def _decision(**changes: Any) -> str:
+    options: dict[str, Any] = {
+        "has_verdict": False,
+        "primary_exit_code": 0,
+        "in_job_retry_attempted": True,
+        "comments": [],
+        "max_retries": 2,
+        "retry_token_available": False,
+    }
+    return json.dumps(decide_no_verdict_recovery(**{**options, **changes}).to_dict())
+
+
+def test_w2_escalates_a_dead_review_without_worker_app(tmp_path: Path) -> None:
+    def run(has_app: str, token: str, code: int, **changes: Any) -> list[str]:
+        decision = _decision(has_worker_app=has_app == "true", **changes)
+        env = {"HAS_WORKER_APP": has_app, "RETRY_TOKEN": token, "HEAD_SHA": "sha-1"}
+        return _run_step(tmp_path, "reusable-pr-auto-review.yml", FINAL_STEP, decision, code, **env)
+
+    calls = run("false", "", 1)
+    assert any("decide-no-verdict" in c and "--no-worker-app" in c for c in calls)
+    assert _added(calls) == ["github needs-human"]
+    assert any("hitl-notify" in c for c in calls)
+    assert any("tracker-mirror-outcome" in c and "--outcome needs-human" in c for c in calls)
+    assert "<!-- ai-review-escalated -->" in _comments(calls)
+    assert "add `ai-review-requested`" in _comments(calls)
+    # No automatic whole-run retry happened.
+    assert not any("retries" in c for c in calls)
+
+    # With the App, the texts still name the used-up budget.
+    spent = [{"body": "<!-- ai-review-attempt -->", "user": {"login": "github-actions[bot]"}}] * 2
+    calls = run("true", "app", 1, comments=spent)
+    assert not any("--no-worker-app" in c for c in calls)
+    assert _added(calls) == ["github needs-human"]
+    assert (
+        "no verdict for `sha-1` after 2 retries. Please take over review manually.\n\nRun:"
+        in _comments(calls)
+    )
+    assert sum("no verdict after 2 retries" in c for c in calls) == 2
+    # The key is set but no token could be minted.
+    calls = run("true", "", 1)
+    assert _added(calls) == [] and _comments(calls) == ""
+
+
+def test_w2_push_during_review_without_worker_app_is_no_failure(tmp_path: Path) -> None:
+    decision = _decision(has_worker_app=False, head_moved=True)
+    env = {"HAS_WORKER_APP": "false", "RETRY_TOKEN": "", "HEAD_SHA": "sha-old"}
+    calls = _run_step(tmp_path, "reusable-pr-auto-review.yml", FINAL_STEP, decision, **env)
+    assert _added(calls) == [] and _removed(calls) == {"ai-review-pending"}
+    assert "New commits were pushed" in _comments(calls)
+    assert "add `ai-review-requested`" in _comments(calls)
+    # A PR that left the loop needs no advice.
+    decision = _decision(has_worker_app=False, blocked_by="not_open")
+    calls = _run_step(tmp_path, "reusable-pr-auto-review.yml", FINAL_STEP, decision, **env)
+    assert _comments(calls) == ""
+
+
+@pytest.mark.parametrize("fixes_allowed", ["true", "false"])
+def test_w2_red_ci_without_worker_app_leaves_a_trace_and_no_promise(
+    tmp_path: Path, fixes_allowed: str
+) -> None:
+    calls = _run_step(
+        tmp_path,
+        "reusable-pr-auto-review.yml",
+        "Handle non-green CI wait failure",
+        HAS_WORKER_APP="false",
+        FIXES_ALLOWED=fixes_allowed,
+    )
+    # W6 reads the label event; the label itself must not stay.
+    assert _added(calls) == ["github ai-review-pending"]
+    assert _removed(calls) == {"ai-review-pending"}
+    assert "--method DELETE" in calls[1] and "W5" not in _comments(calls)
+    assert "add `ai-review-requested`" in _comments(calls)
+
+
+@pytest.mark.parametrize("stale", [True, False])
+def test_w2_reviews_commits_pushed_after_an_approval_without_w5(
+    tmp_path: Path, sample_config: Config, stale: bool
+) -> None:
+    """W2's preflight rejects a PR with ai-approved, and nothing else would remove it."""
+    clear = "Clear outdated ai-approved label (no Worker App)"
+    names = [s.get("name") for s in _reusable_steps("reusable-pr-auto-review.yml")]
+    preflight = "Live-API PR preflight guard (fork & terminal-label gate)"
+    assert names.index("Validate trusted config") < names.index(clear) < names.index(preflight)
+    values = _preflight_values(sample_config, "label", "ai-pr", "ai-approved")
+    assert values["steps.preflight.outputs.proceed"] == "false"
+
+    state = json.dumps({"approved_label_stale": stale})
+    calls = _run_step(tmp_path, "reusable-pr-auto-review.yml", clear, state)
+    assert "--check-stale-approved" in calls[0]
+    assert _removed(calls) == ({"ai-approved"} if stale else set())
+
+
+@pytest.mark.parametrize("has_app", ["true", "false"])
+def test_w2_tells_both_decisions_about_a_missing_worker_app(tmp_path: Path, has_app: str) -> None:
+    """Otherwise Tier 1 pays for a second review after W4 dismissed the first one."""
+    calls = _run_step(
+        tmp_path,
+        "reusable-pr-auto-review.yml",
+        "Evaluate Tier 1 no-verdict recovery decision",
+        HAS_WORKER_APP=has_app,
+    )
+    (call,) = calls
+    assert "--after-review-id baseline_review_id" in call
+    assert ("--no-worker-app" in call) is (has_app == "false")
+
+
+def test_w2_stays_quiet_when_w4_dismissed_the_verdict(tmp_path: Path) -> None:
+    decision = _decision(has_worker_app=False, blocked_by="verdict_dismissed")
+    env = {"HAS_WORKER_APP": "false", "RETRY_TOKEN": "", "HEAD_SHA": "sha-1"}
+    calls = _run_step(tmp_path, "reusable-pr-auto-review.yml", FINAL_STEP, decision, **env)
+    assert _added(calls) == [] and _comments(calls) == ""
+
+
+ROUND_LIMIT_STEP = "Stop automatic reviews at the round limit (no Worker App)"
+
+
+def test_w2_caps_only_automatic_reviews(tmp_path: Path, sample_config: Config) -> None:
+    steps = _reusable_steps("reusable-pr-auto-review.yml")
+    names = [s.get("name") for s in steps]
+    conflict = names.index("Escalate when PR conflicts with base branch")
+    assert conflict < names.index(ROUND_LIMIT_STEP) < names.index("Wait for required CI checks")
+
+    def capped(event: str = "pull_request_target", label: str = "", **changes: str) -> bool:
+        values = {
+            **_preflight_values(sample_config, "label", "ai-pr"),
+            "env.HAS_WORKER_APP": "false",
+            "github.event_name": event,
+            "github.event.label.name": label,
+            "steps.rounds.outputs.round_limit_reached": "true",
+            **{key.replace("__", "."): value for key, value in changes.items()},
+        }
+        return ROUND_LIMIT_STEP in _steps_that_run("reusable-pr-auto-review.yml", values)
+
+    assert capped()  # opened, pushed to, ...
+    assert capped(label="ai-pr")
+    assert not capped(label="ai-review-requested")
+    assert not capped(event="workflow_dispatch")
+    assert not capped(env__HAS_WORKER_APP="true")
+    assert not capped(steps__rounds__outputs__round_limit_reached="false")
+    assert not capped(steps__preflight__outputs__proceed="false")
+
+    # The outputs that the condition reads.
+    (state,) = [s for s in steps if s.get("id") == "rounds"]
+    calls = _run_step(
+        tmp_path,
+        "reusable-pr-auto-review.yml",
+        str(state["name"]),
+        json.dumps({"approved_label_stale": False}),
+    )
+    assert f"--github-output {tmp_path / 'out'} review-state" in calls[0]
+
+
+def test_w2_round_limit_hands_the_pr_to_a_human(tmp_path: Path) -> None:
+    calls = _run_step(tmp_path, "reusable-pr-auto-review.yml", ROUND_LIMIT_STEP, code=1, ROUNDS="7")
+    assert _added(calls) == ["github needs-human"]
+    text = _comments(calls)
+    assert "requested changes 7 times" in text
+    assert "remove `needs-human` (from the linked issue too" in text
+    assert "then add `ai-review-requested`" in text
+    assert any("hitl-notify PR #1 escalated after 7 bot review rounds" in c for c in calls)
+    assert any("tracker-mirror-outcome" in c and "--outcome needs-human" in c for c in calls)
+
+
+def _documented_auto_start_caller() -> Any:
+    yaml = pytest.importorskip("yaml")
+    text = (REPO_ROOT / "docs" / "architecture.md").read_text(encoding="utf-8")
+    section = text.split("### Review-only install", 1)[1]
+    return yaml.safe_load(section.split("```yaml\n", 1)[1].split("```", 1)[0])
+
+
+def test_auto_start_gate() -> None:
+    """The reusable gate, and the caller gate from the docs, which must agree with it."""
+    reusable = _load_yaml_if_available(WORKFLOWS_DIR / "reusable-pr-auto-review.yml")
+    gate = str(_rf_ci_job(reusable)["if"])
+    caller = _documented_auto_start_caller()
+    (caller_job,) = caller["jobs"].values()
+    assert caller_job["with"] == {"auto-start": True}
+    auto_input = _workflow_on(reusable)["workflow_call"]["inputs"]["auto-start"]
+    assert (auto_input["type"], auto_input["default"]) == ("boolean", False)
+
+    def starts(action: str, *labels: str, added: str = "", auto: bool = True, **extra: str) -> bool:
+        values: dict[str, Any] = {
+            "inputs.auto-start": auto,
+            "github.repository": "org/repo",
+            "github.event_name": "pull_request_target",
+            "github.event.action": action,
+            "github.event.label.name": added,
+            "github.event.pull_request.head.repo.full_name": extra.get("head", "org/repo"),
+            "github.event.pull_request.labels.*.name": list(labels),
+            "github.event.pull_request.user.login": extra.get("author", "octocat"),
+            "vars.RF_CI_REVIEW_UNLABELED_PRS": extra.get("var", ""),
+        }
+        result = _eval_if(gate, values)
+        if auto:
+            assert _eval_if(str(caller_job["if"]), values) is result
+        return result
+
+    actions = _workflow_on(caller)["pull_request_target"]["types"]
+    automatic = [a for a in actions if a != "labeled"]
+    assert sorted(automatic) == ["opened", "ready_for_review", "reopened", "synchronize"]
+    for action in automatic:
+        assert starts(action, "ai-pr")
+        assert not starts(action, "ai-pr", auto=False)
+        assert not starts(action, "ai-pr", head="attacker/repo", var="true")
+        assert not starts(action)
+        assert starts(action, var="true")
+        for bot in DEPENDENCY_BOT_LOGINS:
+            assert not starts(action, var="true", author=bot)
+            assert starts(action, "ai-pr", author=bot)
+    # `gh pr create --label ai-pr` adds the label in a second event.
+    assert starts("labeled", "ai-pr", added="ai-pr")
+    assert not starts("labeled", "ai-pr", added="ai-pr", auto=False)
+    # Any other label must not restart, or cancel, a review.
+    assert not starts("labeled", "ai-pr", "bug", added="bug", var="true")
+    # A person's request works with or without auto-start, as before.
+    for auto in (True, False):
+        assert starts("labeled", added="ai-review-requested", auto=auto)
+        assert not starts("labeled", added="ai-review-requested", auto=auto, head="attacker/repo")
+    # Only a listed action counts, whatever else a caller subscribes to.
+    values = {
+        "inputs.auto-start": True,
+        "github.repository": "org/repo",
+        "github.event.pull_request.head.repo.full_name": "org/repo",
+        "github.event.action": "closed",
+        "github.event.pull_request.labels.*.name": ["ai-pr"],
+    }
+    assert not _eval_if(gate, values)
+
+
+def test_dogfood_and_example_callers_do_not_auto_start() -> None:
+    for doc in (
+        _load_yaml_if_available(WORKFLOWS_DIR / "pr-auto-review.yml"),
+        _example_template_doc("full", "pr-auto-review.yml"),
+        _example_template_doc("standalone-review", "pr-auto-review.yml"),
+    ):
+        (job,) = doc["jobs"].values()
+        assert "auto-start" not in job["with"]
+        assert _workflow_on(doc)["pull_request_target"]["types"] == ["labeled"]

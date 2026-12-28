@@ -11,16 +11,63 @@ Every complex condition — pagination, timestamp staleness, review-round counti
 | Workflow | Trigger | Identity Used | Primary Responsibility |
 | --- | --- | --- | --- |
 | **W1 — Issue Worker** | Issue labeled `Ready for work` | Worker App (`bots.worker_login`) | Preflight guards (skip containers & `workflow-changes`), run coding agent on `<branch_prefix><N>`, scan protected paths, push branch, open PR with `ai-pr` (stripping any stray `ai-review-requested` so `CI` runs first and W5 gates W2) and smart `Part of #N` vs `Closes #N` body. |
-| **W2 — PR Reviewer** | PR labeled `ai-review-requested` (`pull_request_target: labeled`, so the event still fires while the PR is CONFLICTING; plus `workflow_dispatch` with a `pr_number` input for manual re-trigger) | Reviewer App (`bots.reviewer_login`) + `GITHUB_TOKEN` | Preflight guards (fork-PR gate, terminal labels, `workflow-changes`), explicit CONFLICTING guard (bounded `mergeable` poll before the CI wait; unmergeable PR escalates to `needs-human` with re-arm instructions instead of stranding), add `ai-review-pending`, wait for required CI checks (`evaluate-checks --wait`), run review agent, enforce 2-tier no-verdict recovery (`decide-no-verdict`, counting only verdicts posted by this run). `ai-review-pending` is removed if there is no verdict; after a verdict, W3 or W4 removes it. |
+| **W2 — PR Reviewer** | PR labeled `ai-review-requested` (`pull_request_target: labeled`, so the event still fires while the PR is CONFLICTING; plus `workflow_dispatch` with a `pr_number` input for manual re-trigger). With `auto-start`, also PR opened, reopened, marked ready, pushed to, or labeled `ai-pr` | Reviewer App (`bots.reviewer_login`) + `GITHUB_TOKEN` | Preflight guards (fork-PR gate, terminal labels, `workflow-changes`), explicit CONFLICTING guard (bounded `mergeable` poll before the CI wait; unmergeable PR escalates to `needs-human` with re-arm instructions instead of stranding), add `ai-review-pending`, wait for required CI checks (`evaluate-checks --wait`), run review agent, enforce 2-tier no-verdict recovery (`decide-no-verdict`, counting only verdicts posted by this run). `ai-review-pending` is removed if there is no verdict; after a verdict, W3 or W4 removes it (without W3, the next W2 run does). Without a Worker App, clear an outdated `ai-approved` first, which W5 does otherwise. |
 | **W3 — Review Responder** | `pull_request_review` submitted (`changes_requested`) | Worker App + `GITHUB_TOKEN` | Preflight guards, enforce `review_round_limit`, run worker agent to address review feedback (not on review-only PRs, see `[pr_admission]`), scan protected paths, recover bookkeeping-only no-op rounds (`decide-noop-round`), push commits (triggers CI + W5). |
-| **W4 — Approval Gate** | `pull_request_review` submitted (`approved` by `bots.reviewer_login`) | Reviewer App + Worker App + `GITHUB_TOKEN` | Verify `live_head_sha == review_commit_id` (`review-state --review-commit-id`). If fresh: remove `ai-review-pending` via `GITHUB_TOKEN` (non-triggering), re-verify live head + required checks at apply time, and stamp `ai-approved` via a Worker App token (`issues: write` + `pull-requests: write`) so downstream merge policies listening for `pull_request: [labeled]` fire. If stale: auto-dismiss stale approval and do not label `ai-approved`. (Human merge or a downstream merge policy remains the merge boundary; W4 does not send separate HITL notifications.) |
+| **W4 — Approval Gate** | `pull_request_review` submitted (`approved` by `bots.reviewer_login`) | Reviewer App + Worker App (optional) + `GITHUB_TOKEN` | Verify `live_head_sha == review_commit_id` (`review-state --review-commit-id`). If fresh: remove `ai-review-pending` via `GITHUB_TOKEN` (non-triggering), re-verify live head + required checks at apply time, and stamp `ai-approved` via a Worker App token (`issues: write` + `pull-requests: write`) so downstream merge policies listening for `pull_request: [labeled]` fire (via `GITHUB_TOKEN` without a Worker App, which fires none). If stale: auto-dismiss stale approval and do not label `ai-approved`. (Human merge or a downstream merge policy remains the merge boundary; W4 does not send separate HITL notifications.) |
 | **W5 — CI Bridge & Auto-Fix** | `workflow_run` completed on PR head (or CI checks green/red) | Worker App + `GITHUB_TOKEN` | Wait for required checks that are still running (`evaluate-checks --wait`). Check `ai-approved` timestamp staleness (`review-state --check-stale-approved`); on green CI after W1 PR creation or W3 fix push, add `ai-review-requested` via Worker App token to trigger W2; if a check failed, run bounded CI-fix agent up to `ci_fix_retries` and escalate on budget exhaustion or unchanged SHA (review-only PRs get no CI fixes, see `[pr_admission]`). If nothing failed but a check is missing or unfinished, W5 only logs a notice. W6 flags the PR after the grace window if the check is missing, and after 24 hours if it is unfinished. |
-| **W6 — Silent Dead-End Watchdog** | Scheduled cron (every 30 minutes) | `GITHUB_TOKEN` (flag-only) | Scan open PRs admitted by `[pr_admission]` (`watchdog-scan`; `ai-pr` PRs by default). Flags a PR with `needs-human` + evidence comment + HITL notification when it has had no loop activity past the grace window and: (1) the latest bot verdict is `CHANGES_REQUESTED`; (2) there is no live bot verdict (W2 wait-timeout/`fail_no_token`/job timeout); (3) the latest approval is for an older commit; (4) if W4 is installed (`pr-approved.yml` is active and on the default branch), the current head is approved but `ai-approved` is missing (W4 never ran or didn't finish, or the label was removed); or (5) `ai-approved` is present but the latest verdict is not an approval. Only `needs-human` always hides a PR. A review-only PR is not flagged while it waits for its author. A leftover `ai-review-pending` hides one only in an install without W3, after a finished review. **Never** re-adds trigger labels or attempts automated recovery. |
+| **W6 — Silent Dead-End Watchdog** | Scheduled cron (every 30 minutes) | `GITHUB_TOKEN` (flag-only) | Scan open PRs admitted by `[pr_admission]` (`watchdog-scan`; `ai-pr` PRs by default). Flags a PR with `needs-human` + evidence comment + HITL notification when it has had no loop activity past the grace window and: (1) the latest bot verdict is `CHANGES_REQUESTED`; (2) there is no live bot verdict (W2 wait-timeout/`fail_no_token`/job timeout); (3) the latest approval is for an older commit; (4) if W4 is installed (`pr-approved.yml` is active and on the default branch), the current head is approved but `ai-approved` is missing (W4 never ran or didn't finish, or the label was removed); or (5) `ai-approved` is present but the latest verdict is not an approval. Only `needs-human` always hides a PR. A review-only PR is not flagged while it waits for its author; if neither W3 nor W5 is installed (`address-feedback.yml` and `ci-review-gate.yml`, active and on the default branch), that goes for every PR except the worker's own. A leftover `ai-review-pending` hides one only in an install without W3, after a finished review of the current head. **Never** re-adds trigger labels or attempts automated recovery. |
 
 ### `ai-approved` label trigger rules (downstream merge policies)
 
 - **Only App-token stamps trigger downstream workflows.** GitHub suppresses workflow-triggering events emitted by `secrets.GITHUB_TOKEN`. W4 therefore mints a scoped Worker App token (`permission-issues: write` + `permission-pull-requests: write` — GitHub requires `pull_requests: write` for App-token label writes on PRs) and uses it to `POST` `ai-approved`, while leaving label removals (`DELETE`) and comments on `GITHUB_TOKEN`.
 - **Gate downstream merge policies on sender + state.** Downstream auto-merge or merge-queue workflows listening on `pull_request: [labeled]` for `ai-approved` should verify the label actor matches `bots.worker_login` (or an explicit allowlist of trusted identities), re-check PR head SHA / branch shape / required checks, and treat the event as edge-triggered: re-`POST`ing a label a PR already carries is idempotent on GitHub and emits **no** new `labeled` event.
+- **Without a Worker App, `ai-approved` triggers nothing.** W4 then adds it with `GITHUB_TOKEN`, so a merge policy cannot start on the label event. Start it some other way, for example on a schedule, and re-check that the approval is for the PR head.
+
+### Review-only install (W2, W4 and W6 with only the Reviewer App)
+
+For teams that want automated reviews but no automated fixes. Install W2, W4 and W6, and leave out `WORKER_APP_PRIVATE_KEY`. W1, W3 and W5 need that key.
+
+Without W5, nothing requests reviews. Either people add `ai-review-requested`, or the W2 caller turns on `auto-start`:
+
+```yaml
+on:
+  pull_request_target:
+    types: [opened, reopened, ready_for_review, synchronize, labeled]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        required: true
+        type: string
+jobs:
+  review:
+    # Keep the whole condition. Without it, adding any label would cancel a running review.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        (
+          github.event.label.name == 'ai-review-requested' ||
+          (
+            (github.event.action != 'labeled' || github.event.label.name == 'ai-pr') &&
+            (contains(github.event.pull_request.labels.*.name, 'ai-pr') ||
+            (vars.RF_CI_REVIEW_UNLABELED_PRS == 'true' &&
+            github.event.pull_request.user.login != 'dependabot[bot]' &&
+            github.event.pull_request.user.login != 'renovate[bot]'))
+          )
+        )
+      )
+    with:
+      auto-start: true
+      # Keep the other inputs, and `uses`, `permissions`, `concurrency` and `secrets`.
+```
+
+What to expect:
+
+- W2 occupies a runner while it waits for the required checks. If they fail or take longer than `checks.poll_timeout_seconds`, W2 says so on the PR. With `auto-start`, the next push starts a new review. Otherwise, or after only re-running the checks, add `ai-review-requested`.
+- With `auto-start`, a push cancels the review of the older commit and starts a new one. A push made with `GITHUB_TOKEN` does not start W2, and GitHub holds its `pull_request` CI runs until someone approves them. Approve them, then add `ai-review-requested`.
+- A review without a verdict, also after the retry in the same job, gets `needs-human`. So does a PR with a merge conflict. W2 does not review the PR again until someone removes that label.
+- After `limits.review_round_limit` reviews that requested changes, `auto-start` stops and the PR gets `needs-human`. For one more review, remove that label, then add `ai-review-requested`.
+- W4 dismisses an approval of an older commit. If commits are pushed after `ai-approved` was added, the label stays until the next review starts. W6 flags the PR if none does, but does not remove the label.
 
 ### Manual-session review hygiene (skipped-run fan-out)
 
@@ -126,7 +173,7 @@ Each invariant below corresponds to a real failure mode encountered in autonomou
 ### Edge Case 1: Dual-App vs. `GITHUB_TOKEN` Non-Recursion
 - **Problem:** GitHub Actions blocks workflows triggered by events emitted with `GITHUB_TOKEN` to stop infinite loops. Using a single PAT or App for *all* actions breaks that safety net, causing label updates or error comments to recursively re-trigger workflows.
 - **Solution:** Separate actions strictly by intent:
-  - Cross-workflow transitions (`ai-review-requested`, `ai-approved`, `APPROVE`, `REQUEST_CHANGES`, remediation pushes) use the **Worker App** or **Reviewer App** installation token.
+  - Cross-workflow transitions (`ai-review-requested`, `ai-approved`, `APPROVE`, `REQUEST_CHANGES`, remediation pushes) use the **Worker App** or **Reviewer App** installation token. Exception: without a Worker App, W4 adds `ai-approved` with `GITHUB_TOKEN`, which starts no workflow.
   - Non-triggering housekeeping (`ai-review-pending`, `needs-human`, label removals, escalation comments, W6 watchdog flags) uses **`GITHUB_TOKEN`**.
 - **Result:** Recursion is structurally impossible without disabling legitimate handoffs across W1 -> CI -> W5 -> W2 -> W3 -> CI -> W5 -> W2 -> W4.
 
@@ -135,10 +182,10 @@ Each invariant below corresponds to a real failure mode encountered in autonomou
 - **Solution (`decide_no_verdict_recovery` in `recovery.py`):**
   - **Tier 1 (free in-job retry):** If `not has_verdict`, `primary_exit_code == 0`, and `not in_job_retry_attempted`, run one immediate in-job retry without consuming retry budget or posting markers.
   - Only a verdict newer than the one recorded just before the agent started counts (`--after-review-id`). A re-review of an unchanged commit would otherwise be satisfied by its old verdict.
-  - If the PR was closed, is no longer admitted, or gained `needs-human` or `ai-approved` during the run, there is nothing to retry (`none`): W4 dismisses approvals on such a PR.
-  - **Tier 2 (whole-run label re-trigger):** If still no verdict (or non-zero exit), count `<!-- ai-review-attempt -->` markers against `limits.review_no_verdict_retries`. If budget remains and an App retry token is available, post a marker and re-add `ai-review-requested`. If the retry token is unavailable (`fail_no_token`), fail without burning budget. Once exhausted, escalate (`<!-- ai-review-escalated -->` + `needs-human`).
-  - **Commits pushed during the review:** the reviewer exits without a verdict on purpose. W2 skips Tier 1 and re-adds `ai-review-requested` for the new commit, without using the budget or escalating, however often it happens. It still needs the retry token.
-  - **Deliberate non-re-arm on CI wait timeout:** when required checks are not green at wait time, W2 defers to W5 without re-adding the review-requested trigger label. Re-arming would loop (re-trigger → 35-minute wait → timeout → re-add) with no new information; a head whose CI never completes is caught by W6 after the grace window instead (as no verdict, or as an outdated approval if an older commit was approved). Do not "fix" this into a re-arm.
+  - If the PR was closed, is no longer admitted, or gained `needs-human` or `ai-approved` during the run, there is nothing to retry (`none`): W4 dismisses approvals on such a PR. Without a Worker App, the same goes for a verdict that was dismissed during the run: the review was not dead, and W4 explains its dismissals on the PR.
+  - **Tier 2 (whole-run label re-trigger):** If still no verdict (or non-zero exit), count `<!-- ai-review-attempt -->` markers against `limits.review_no_verdict_retries`. If budget remains and an App retry token is available, post a marker and re-add `ai-review-requested`. If the retry token is unavailable (`fail_no_token`), fail without burning budget. Once exhausted, escalate (`<!-- ai-review-escalated -->` + `needs-human`). Without a Worker App (`--no-worker-app`) there is no Tier 2: escalate right after Tier 1.
+  - **Commits pushed during the review:** the reviewer exits without a verdict on purpose. W2 skips Tier 1 and re-adds `ai-review-requested` for the new commit, without using the budget or escalating, however often it happens. It still needs the retry token; without a Worker App, W2 only comments how to request the next review.
+  - **Deliberate non-re-arm on CI wait timeout:** when required checks are not green at wait time, W2 defers to W5 (or to the author, without a Worker App) without re-adding the review-requested trigger label. Re-arming would loop (re-trigger → 35-minute wait → timeout → re-add) with no new information; a head whose CI never completes is caught by W6 after the grace window instead (as no verdict, or as an outdated approval if an older commit was approved). Do not "fix" this into a re-arm.
 
 ### Edge Case 3: Bookkeeping-Only ("No-Op") Bot Review Round Recovery (W3)
 - **Problem:** Occasionally the bot reviewer requests changes that turn out to require only thread replies, documentation clarification, or verification — the W3 worker resolves the threads and exits cleanly **without pushing a new commit**. Because no new commit is pushed, CI never re-runs and W5 never fires, leaving the PR stranded forever.
@@ -168,7 +215,7 @@ Each invariant below corresponds to a real failure mode encountered in autonomou
 - **Solution (`watchdog.py` + `reviews.py`):**
   - `latest_substantive_verdict` strictly ignores `COMMENTED`, `PENDING`, and `DISMISSED` reviews across the full paginated review list.
   - `ai-approved` does not hide an approval problem: the latest verdict must be an approval of the current head. Without W4, such an approval is healthy without the label. Reasons reported: `stuck_outdated_approval`, `stuck_approval_not_labelled`, `stuck_unbacked_approved_label`.
-  - A leftover `ai-review-requested` (W2 died before consuming it) or `ai-review-pending` (W2, W3 or W4 died) does not hide a stuck PR. Adding either label counts as activity, so a new review gets the full window; W2 removes both when it starts, because re-adding a label that is already on creates no event. Exception: if W3 is not installed (`address-feedback.yml` is not active and on the default branch), nothing removes `ai-review-pending` after the bot requests changes. The PR then waits for its author (`waiting_without_w3`) as long as neither label was added after the bot's last finished review. Not flagged: `ai-review-requested` on a current approval that needs no label, since the approval still stands.
+  - A leftover `ai-review-requested` (W2 died before consuming it) or `ai-review-pending` (W2, W3 or W4 died) does not hide a stuck PR. Adding either label counts as activity, so a new review gets the full window; W2 removes both when it starts, because re-adding a label that is already on creates no event. Exception: if W3 is not installed (`address-feedback.yml` is not active and on the default branch), nothing removes `ai-review-pending` after the bot requests changes. The PR then waits for its author (`waiting_without_w3`) until a commit is pushed or either label is added again. After a push, the usual rules apply, so W6 flags the PR if nobody requests a review. Not flagged: `ai-review-requested` on a current approval that needs no label, since the approval still stands.
   - W6 checks these activity signals against `limits.watchdog_grace_minutes`: (a) workflow runs on `head_sha` (with branch fallback), (b) **check-runs on `head_sha`** as the proxy for W5 `workflow_run` activity, (c) loop-label issue events (`labeled`/`unlabeled`), (d) the submission time of an approval, so W4 has time to run, and (e) for the three approval reasons only, the PR's `updated_at`, so a push or dismissal gets the full window before CI registers. Any other PR update, such as a comment, also restarts (e). An unfinished run or check counts as activity for 24 hours, so a longer job, or an approval that takes longer, no longer hides a stuck PR.
   - W6 is strictly **flag-only**: it ensures `needs-human`, posts an evidence comment (`<!-- ai-watchdog-flagged -->`), and re-notifies only if, after the last flag, a newer bot verdict arrived (`last_flag_dt < verdict_dt`) or a review was requested or started again, or, for the three approval reasons, if no earlier flag comment states the current problem. Flags for an approval problem do not count as earlier flags for the other two signatures. If *every* candidate PR fetch fails (`fetch_errors == scanned > 0`), it raises `WatchdogAllFetchesFailedError` so outages never fail silently.
 
@@ -241,7 +288,7 @@ Copy `.agentic-ci.example.toml` to `.agentic-ci.toml` at your repository root an
 | `[labels]` | `ready_for_work` | `"Ready for work"` | Issue label triggering W1 |
 | `[labels]` | `ai_pr` | `"ai-pr"` | Membership label identifying autonomous PRs |
 | `[labels]` | `review_requested` | `"ai-review-requested"` | PR label triggering W2 review |
-| `[labels]` | `review_pending` | `"ai-review-pending"` | Review in progress. Stays on after a verdict until W3 or W4 removes it |
+| `[labels]` | `review_pending` | `"ai-review-pending"` | Review in progress. Stays on after a verdict until W3 or W4 removes it, or without W3 until the next review starts |
 | `[labels]` | `approved` | `"ai-approved"` | Terminal approval label set by W4 |
 | `[labels]` | `needs_human` | `"needs-human"` | Terminal human-escalation label |
 | `[labels]` | `workflow_changes` | `"workflow-changes"` | Control-plane change block label (checked on issues and PRs) |
@@ -256,7 +303,7 @@ Copy `.agentic-ci.example.toml` to `.agentic-ci.toml` at your repository root an
 | `[checks]` | `poll_timeout_seconds` | `1800` | Maximum wait before `evaluate-checks --wait` returns `timed_out: true` |
 | `[limits]` | `review_no_verdict_retries` | `2` | Max W2 Tier 2 whole-run re-triggers per PR |
 | `[limits]` | `ci_fix_retries` | `2` | Max W5 automated CI-fix attempts per PR |
-| `[limits]` | `review_round_limit` | `7` | Max bot `CHANGES_REQUESTED` rounds before human escalation |
+| `[limits]` | `review_round_limit` | `7` | Max bot `CHANGES_REQUESTED` rounds before human escalation. Enforced by W3. Without a Worker App, W2 enforces it, but only for reviews started by `auto-start` |
 | `[limits]` | `watchdog_grace_minutes` | `180` | Silence threshold before W6 flags a stuck loop. Keep it at 180 or higher: W5 can spend up to 150 minutes on a CI fix that W6 cannot see |
 | `[limits]` | `watchdog_max_prs` | `25` | Max PRs inspected per W6 tick, oldest first. PRs that are not admitted, carry `needs-human`, have a bot approval of the current head and `ai-approved` (label not needed without W4), or wait for their author without W3 do not count |
 | `[security]` | `protected_paths` | `["^.github/", "^.opencode/", "^.agentic-ci.toml$"]` | Regexes blocked from autonomous modification (checked on `filename` and `previous_filename`) |
@@ -299,7 +346,7 @@ Copy `.agentic-ci.example.toml` to `.agentic-ci.toml` at your repository root an
 > Before switching to `authors` or `same_repo`:
 > - Set the repository variable `RF_CI_REVIEW_UNLABELED_PRS` to `true`. The W3 and W4 job gates run before the config can be read and skip PRs without `ai_pr` until it is set. W2 fails with an error if it is missing.
 > - Copy the W2, W3 and W4 callers again if yours come from v0.2.1 or earlier. Those skip every PR without `ai-pr`, and Dependabot updates only their SHA.
-> - Install W3 and W5. W5 starts the reviews. W3 clears `ai-review-pending`, without which W5 requests no second review, and enforces the review round limit, even where it pushes no fixes.
+> - Install W3 and W5, unless you want a [review-only install](#review-only-install-w2-w4-and-w6-with-only-the-reviewer-app). W5 starts the reviews. W3 clears `ai-review-pending`, without which W5 requests no second review, and enforces the review round limit, even where it pushes no fixes.
 > - Make sure the required checks run on every admitted PR. W6 flags a PR whose checks never start, for example because of a `branches:` or `paths:` filter.
 > - Open PRs whose CI already finished are not picked up until the next CI run, and W6 flags them after the grace window. Add `ai-review-requested` or an exclude label to them first. The same goes for drafts marked ready unless CI also runs on `ready_for_review`.
 > - If another bot updates your dependencies, such as a self-hosted Renovate, add its login next to `renovate[bot]` in the `if:` of your W3 and W4 callers. `exclude_labels` also keeps its PRs out of the loop, but is only read after W3 and W4 have started.
@@ -330,9 +377,9 @@ Authentication for GitHub API commands reads `GH_TOKEN` (fallback: `GITHUB_TOKEN
 | `preflight-pr` | `--pr <N>` `[--repo owner/name]` | Live-API PR guard: always applies `[pr_admission]` (a rejected PR is blocked without escalation, before any linked-issue lookup), then `needs_human`/`approved` skip and PR & linked-issue `workflow_changes` escalation. Emits `admitted`, and `fixes_allowed` (whether W3/W5 may push to the PR). |
 | `scan-protected-paths` | `--pr <N>` **or** `--head <ref> [--base <ref>]` `[--repo owner/name]` | Scans paginated PR files or `base...head` compare diff (including renames). Exit `0` if clean, `2` if violations found, `1` on API error (fail-closed). |
 | `evaluate-checks` | `--ref <sha>` `[--wait]` `[--repo owner/name]` | Evaluates the required checks. If several runs have the same name, see [Duplicate check names](#duplicate-check-names). `--wait` fast-fails on first failure and retries after network and server errors. Exit `0` if `all_green`, `1` if not, `2` if GitHub could not be read. |
-| `review-state` | `--pr <N>` `[--head-sha <sha>]` `[--review-commit-id <sha>]` `[--check-stale-approved]` `[--repo owner/name]` | Returns paginated bot verdict state, `has_verdict_for_head`, `bot_changes_requested_rounds`, `round_limit_reached`, `latest_verdict_id` (`0` if none), W4 `approval_fresh`, and W5 `approved_label_stale`. |
+| `review-state` | `--pr <N>` `[--head-sha <sha>]` `[--review-commit-id <sha>]` `[--check-stale-approved]` `[--repo owner/name]` | Returns paginated bot verdict state, `has_verdict_for_head`, `bot_changes_requested_rounds`, `round_limit_reached`, `latest_verdict_id` (including dismissed verdicts; `0` if none), W4 `approval_fresh`, and W5 `approved_label_stale`. |
 | `decide-pr-body` | `--issue <N>` `[--worker-outcome <str>]` `[--repo owner/name]` | Computes W1 PR body (`Part of #N` vs `Closes #N`), authenticating `<!-- ai-deferred-workflows -->` strictly against `bots.worker_login`. |
-| `decide-no-verdict` | `--pr <N> --head-sha <sha>` `[--primary-exit-code <int>]` `[--after-review-id <id>]` `[--in-job-retry-attempted]` `[--retry-token-available]` `[--repo owner/name]` | Computes W2 two-tier recovery action (`none`, `in_job_retry`, `retrigger`, `escalate`, `fail_no_token`). `--after-review-id` ignores verdicts up to that id; if empty, no verdict counts. |
+| `decide-no-verdict` | `--pr <N> --head-sha <sha>` `[--primary-exit-code <int>]` `[--after-review-id <id>]` `[--in-job-retry-attempted]` `[--retry-token-available]` `[--no-worker-app]` `[--repo owner/name]` | Computes W2 two-tier recovery action (`none`, `in_job_retry`, `retrigger`, `escalate`, `fail_no_token`). `--after-review-id` ignores verdicts up to that id; if empty, no verdict counts. With `--no-worker-app` it never returns `retrigger` or `fail_no_token`. |
 | `decide-noop-round` | `--pr <N> --before-sha <sha> --reviewer <login>` `[--repo owner/name]` | Computes W3 no-op bot round recovery (`none`, `reclaim`, `stall_escalate`) using live PR head, labels, and check-runs. |
 | `decide-ci-gate` | `--pr <N> --preflight-proceed <bool> --preflight-head-sha <sha> --preflight-labels <json>` `[--run-sha <sha>]` `[--preflight-reason <str>]` `[--preflight-fixes-allowed <bool>]` `[--repo owner/name]` | Computes the W5 gate decision after a completed `workflow_run`: eligibility to act on this run, label flags, and `ai-approved` staleness state. For review-only PRs also `awaiting_fix`: the bot requested changes on this head and no newer review was requested or started. |
 | `decide-ci-budget` | `--pr <N>` `[--repo owner/name]` | Decides the W5 pre-fix remediation budget (`run_fix` vs `escalate`) from `limits.ci_fix_retries` and prior `<!-- ai-test-fix-attempt -->` markers. |

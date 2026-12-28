@@ -28,6 +28,7 @@ from recursion_foundry_ci.preflight import (
 from recursion_foundry_ci.recovery import LINEAR_ISSUE_ID_RE
 from recursion_foundry_ci.reviews import (
     ReviewVerdict,
+    finished_reviews,
     latest_finished_review_at,
     latest_substantive_verdict,
     parse_iso8601_utc,
@@ -52,6 +53,9 @@ W4_WORKFLOW_FILE = "pr-approved.yml"
 # Likewise for W3: under another name, a PR with requested changes and a leftover
 # `ai-review-pending` counts as waiting for its author.
 W3_WORKFLOW_FILE = "address-feedback.yml"
+# If neither this nor W3 is found under its filename, nothing pushes fixes, so every PR
+# waits for its author, except the worker's own.
+W5_WORKFLOW_FILE = "ci-review-gate.yml"
 
 # Starts the line that only approval-problem flag comments contain.
 PROBLEM_LINE_PREFIX = "- Problem: "
@@ -97,7 +101,7 @@ class WatchdogCandidateEvaluation:
     # What is wrong with the approval, for the flag comment and notification;
     # "" for the CHANGES_REQUESTED and no-verdict signatures.
     approval_problem: str = ""
-    # W3 and W5 may not push to this PR, so its author needs to know how to go on.
+    # W3 and W5 do not push to this PR, so its author needs to know how to go on.
     review_only: bool = False
 
     def to_dict(self) -> dict[str, Any]:
@@ -390,18 +394,23 @@ def _may_rest_without_w3(
     signature: str,
     labels: Sequence[str],
     reviews: Sequence[dict[str, Any]],
+    head_sha: str,
     config: Config,
 ) -> bool:
     """True when `review_pending` may just be left over from a finished review.
 
     W2 leaves the label on after requesting changes and W3 removes it. Without W3
     nothing does, and the PR waits for its author or for whoever dismissed the review.
+    A push ends that wait, because the new commit needs a review.
     """
     return (
         signature in (STUCK_NO_VERDICT, STUCK_CHANGES_REQUESTED)
         and config.labels.review_pending in labels
         and config.labels.review_requested not in labels
-        and latest_finished_review_at(reviews, config.bots.reviewer_login) is not None
+        and any(
+            validate_approval_freshness(head_sha, str(review.get("commit_id") or ""))
+            for review in finished_reviews(reviews, config.bots.reviewer_login)
+        )
     )
 
 
@@ -448,14 +457,48 @@ def _waits_for_author(
     get_issue_events: Callable[[], Sequence[dict[str, Any]]],
     get_check_runs: Callable[[], Sequence[dict[str, Any]]],
     get_workflow_runs: Callable[[], Sequence[dict[str, Any]]],
+    fixers_installed: Callable[[], bool] = lambda: True,
 ) -> bool:
-    """True when W3 and W5 may not push to this PR and its author has work to do.
+    """True when W3 and W5 do not push to this PR and its author has work to do.
 
     That is after the bot requested changes on the current head, or while CI fails or
     cannot run because of a merge conflict. The getters are only called when needed.
     """
-    if is_pr_admitted(pr_data, config, repo).fixes_allowed or config.labels.approved in labels:
-        return False
+    return (
+        config.labels.approved not in labels
+        and _author_has_work(
+            pr_data,
+            signature,
+            reviews,
+            head_sha,
+            config,
+            get_issue_events,
+            get_check_runs,
+            get_workflow_runs,
+        )
+        and not (
+            is_pr_admitted(pr_data, config, repo).fixes_allowed
+            # The worker bot does nothing by itself, so its PR never waits for it.
+            and (_is_worker_pr(pr_data, config) or fixers_installed())
+        )
+    )
+
+
+def _is_worker_pr(pr_data: dict[str, Any], config: Config) -> bool:
+    author = str((pr_data.get("user") or {}).get("login") or "")
+    return author.lower() == config.bots.worker_login.lower()
+
+
+def _author_has_work(
+    pr_data: dict[str, Any],
+    signature: str,
+    reviews: Sequence[dict[str, Any]],
+    head_sha: str,
+    config: Config,
+    get_issue_events: Callable[[], Sequence[dict[str, Any]]],
+    get_check_runs: Callable[[], Sequence[dict[str, Any]]],
+    get_workflow_runs: Callable[[], Sequence[dict[str, Any]]],
+) -> bool:
     if awaits_fix_for_head(reviews, head_sha, config, get_issue_events):
         return True
     if signature not in (STUCK_NO_VERDICT, STUCK_CHANGES_REQUESTED, STUCK_OUTDATED_APPROVAL):
@@ -569,7 +612,7 @@ def evaluate_watchdog_candidate(
     signature = _stuck_signature(verdict, labels, head_sha, config, w4_installed=w4_installed)
     if (
         not w3_installed
-        and _may_rest_without_w3(signature, labels, reviews, config)
+        and _may_rest_without_w3(signature, labels, reviews, head_sha, config)
         and _rests_after_review(reviews, issue_events, config)
     ):
         return WatchdogCandidateEvaluation(
@@ -786,6 +829,9 @@ def run_watchdog_scan(
             raise state
         return state
 
+    def fixers_installed() -> bool:
+        return is_installed(W3_WORKFLOW_FILE) or is_installed(W5_WORKFLOW_FILE)
+
     for item in listing:
         raw_number = item.get("number") if isinstance(item, dict) else None
         try:
@@ -892,7 +938,7 @@ def run_watchdog_scan(
                 return sha_workflow_runs
 
             w3_installed = not _may_rest_without_w3(
-                signature, labels, reviews, config
+                signature, labels, reviews, head_sha, config
             ) or is_installed(W3_WORKFLOW_FILE)
             waiting = ""
             if not w3_installed and _rests_after_review(reviews, load_issue_events(), config):
@@ -908,6 +954,7 @@ def run_watchdog_scan(
                 get_issue_events=load_issue_events,
                 get_check_runs=load_check_runs,
                 get_workflow_runs=load_workflow_runs,
+                fixers_installed=fixers_installed,
             ):
                 waiting = "waiting_for_author"
             if waiting:
@@ -985,6 +1032,10 @@ def run_watchdog_scan(
                             fetch_error=f"needs-human label mutation failed: {exc}",
                         )
                 if evaluation.should_notify:
+                    if not evaluation.review_only:
+                        # Only changes the wording, so a failed lookup must not stop the flag.
+                        with contextlib.suppress(GitHubAPIError):
+                            evaluation = replace(evaluation, review_only=not fixers_installed())
                     comment_body = format_watchdog_comment(evaluation, config, cutoff_iso)
                     try:
                         client.post_issue_comment(repo, pr_number, comment_body)

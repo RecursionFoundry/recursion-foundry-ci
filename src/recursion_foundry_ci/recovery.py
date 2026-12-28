@@ -222,6 +222,7 @@ def decide_no_verdict_recovery(
     retry_token_available: bool,
     blocked_by: str = "",
     head_moved: bool = False,
+    has_worker_app: bool = True,
 ) -> NoVerdictDecision:
     """W2 two-tier no-verdict recovery decision.
 
@@ -234,6 +235,9 @@ def decide_no_verdict_recovery(
     without a verdict on purpose, so this is no dead review: skip Tier 1, which would
     review the old commit again, and re-trigger without using the budget or escalating.
     This cannot loop on its own, because every extra run needs another push.
+
+    `has_worker_app` is False in a review-only install, where nothing can re-trigger
+    W2: after Tier 1, a dead review goes to a human and a push needs no action here.
 
     Tier 1 (free, no marker consumed):
       If `not has_verdict`, `primary_exit_code == 0`, and `not in_job_retry_attempted`,
@@ -275,10 +279,21 @@ def decide_no_verdict_recovery(
             already_escalated=already_escalated,
         )
 
-    if prior_attempts >= max_retries and not head_moved:
+    if head_moved and not has_worker_app:
+        return NoVerdictDecision(
+            action="none",
+            reason="head_moved",
+            prior_attempts=prior_attempts,
+            next_attempt=prior_attempts,
+            max_retries=max_retries,
+            consume_budget=False,
+            already_escalated=already_escalated,
+        )
+
+    if (prior_attempts >= max_retries or not has_worker_app) and not head_moved:
         return NoVerdictDecision(
             action="escalate",
-            reason="retry_budget_exhausted",
+            reason="retry_budget_exhausted" if has_worker_app else "no_worker_app",
             prior_attempts=prior_attempts,
             next_attempt=prior_attempts,
             max_retries=max_retries,

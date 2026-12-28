@@ -1865,6 +1865,7 @@ def test_watchdog_without_w3_a_finished_review_waits_for_its_author(
     fake_client.prs = {n: _open_pr(n, *PENDING) for n in (1, 2, 3)}
     fake_client.prs[4] = _open_pr(4, *PENDING, "ai-review-requested")
     fake_client.reviews = {n: [_review(state, f"sha-{n}")] for n in (1, 2, 4)}
+    fake_client.issue_events[4] = [REVIEW_STARTED]
     report = run_watchdog_scan(fake_client, "org/repo", _capped(sample_config, 2), now=NOW)
     assert [c.reason for c in report.candidates[:2]] == ["waiting_without_w3"] * 2
     # A review that never finished, or a new one that never started, is still stuck.
@@ -1897,7 +1898,7 @@ def test_watchdog_without_w3_flags_a_newer_review_that_died(
 ) -> None:
     fake_client.workflows = {}
     fake_client.prs = {n: _open_pr(n, *PENDING) for n in (1, 2)}
-    fake_client.reviews = {n: [_review(state, "sha-old")] for n in (1, 2)}
+    fake_client.reviews = {n: [_review(state, f"sha-{n}")] for n in (1, 2)}
 
     def labelled(at: str) -> list[dict[str, object]]:
         return [{"event": "labeled", "label": {"name": label}, "created_at": at}]
@@ -1909,6 +1910,22 @@ def test_watchdog_without_w3_flags_a_newer_review_that_died(
     report = run_watchdog_scan(fake_client, "org/repo", sample_config, now=NOW)
     assert report.flagged_prs == (2,)
     assert report.candidates[0].reason == "waiting_without_w3"
+
+
+@pytest.mark.parametrize("workflows", [{}, {"ci-review-gate.yml": "active"}])
+@pytest.mark.parametrize("state", ["CHANGES_REQUESTED", "DISMISSED"])
+def test_watchdog_without_w3_a_push_ends_the_wait_for_the_author(
+    fake_client: FakeGitHubClient, sample_config: Config, state: str, workflows: dict[str, str]
+) -> None:
+    """The leftover pending label must not hide a pushed fix that nobody reviews."""
+    fake_client.workflows = workflows
+    fake_client.prs[1] = _open_pr(1, *PENDING)
+    fake_client.reviews[1] = [_review(state, "sha-old")]
+    fake_client.check_runs["sha-1"] = GREEN
+    report = run_watchdog_scan(fake_client, "org/repo", sample_config, dry_run=False, now=NOW)
+    assert report.flagged_prs == (1,)
+    ((_, _, body),) = fake_client.posted_comments
+    assert "Still labelled `ai-review-pending`" in body and "To restart the review" in body
 
 
 def test_watchdog_without_w3_judges_by_the_last_finished_review(
@@ -2005,7 +2022,7 @@ def test_watchdog_failed_w3_lookup_is_a_fetch_error(
 ) -> None:
     fake_client.errors["is_workflow_active"] = GitHubAPIError("403 forbidden", status_code=403)
     fake_client.prs = {n: _open_pr(n, *PENDING) for n in (1, 2, 3)}
-    fake_client.reviews = {n: _cr_reviews() for n in (1, 2)}
+    fake_client.reviews = {n: [_review("CHANGES_REQUESTED", f"sha-{n}")] for n in (1, 2)}
     report = run_watchdog_scan(fake_client, "org/repo", sample_config, now=NOW)
     assert [c.fetch_error for c in report.candidates] == ["403 forbidden"] * 2 + [None]
     assert report.flagged_prs == (3,)
@@ -2406,4 +2423,98 @@ def test_watchdog_authors_mode_expects_fixes_for_allowed_authors(
     fake_client.reviews[1] = CR_HEAD
     config = _capped(sample_config, 5, mode="authors", allowed_authors=("claude[bot]",))
     report = run_watchdog_scan(fake_client, "org/repo", config, now=NOW)
+    assert report.flagged_prs == (1,)
+
+
+@pytest.mark.parametrize("workflows", [{}, {"address-feedback.yml": "disabled_manually"}])
+@pytest.mark.parametrize("mode", ["label", "authors"])
+@pytest.mark.parametrize("leftover", [(), ("ai-review-pending",)], ids=["clean", "pending"])
+@pytest.mark.parametrize(
+    ("reviews", "checks", "conflict", "waits"),
+    [
+        pytest.param([], RED, False, True, id="ci-red"),
+        pytest.param(CR_OLD, RED, False, True, id="fix-pushed-ci-red"),
+        pytest.param(APPROVED_OLD, RED, False, True, id="outdated-approval-ci-red"),
+        pytest.param([], [], True, True, id="conflict-blocks-ci"),
+        pytest.param(CR_HEAD, GREEN, False, True, id="changes-requested"),
+        # The author is done, but nobody requested a review.
+        pytest.param(CR_OLD, GREEN, False, False, id="fix-pushed-ci-green"),
+        pytest.param([], GREEN, False, False, id="ci-green"),
+    ],
+)
+def test_watchdog_without_w3_and_w5_every_pr_may_wait_for_its_author(
+    fake_client: FakeGitHubClient,
+    sample_config: Config,
+    workflows: dict[str, str],
+    mode: str,
+    leftover: tuple[str, ...],
+    reviews: list[dict[str, object]],
+    checks: list[dict[str, object]],
+    conflict: bool,
+    waits: bool,
+) -> None:
+    """REC-110: `needs-human` would block the review of the author's next push."""
+    authors = {"allowed_authors": ("claude[bot]",)} if mode == "authors" else {}
+    config = _capped(sample_config, 5, mode=mode, **authors)
+    label = leftover if mode == "authors" else ("ai-pr", *leftover)
+    fake_client.prs[1] = {**_open_pr(1, *label, author="claude[bot]"), "mergeable": not conflict}
+    fake_client.reviews[1] = reviews
+    fake_client.check_runs["sha-1"] = checks
+
+    def flagged(installed: dict[str, str]) -> bool:
+        fake_client.workflows = {"pr-approved.yml": "active", **installed}
+        fake_client.workflow_lookups.clear()
+        (cand,) = run_watchdog_scan(fake_client, "org/repo", config, now=NOW).candidates
+        assert cand.stuck or cand.reason in ("waiting_for_author", "waiting_without_w3")
+        return cand.stuck
+
+    assert flagged(workflows) is not waits
+    assert flagged({"address-feedback.yml": "active"})
+    # W5 alone still pushes CI fixes, but does not answer a review.
+    rests = bool(leftover) and reviews is CR_HEAD
+    assert flagged({"ci-review-gate.yml": "active"}) is not rests
+
+
+@pytest.mark.parametrize(
+    ("workflows", "lookup_fails", "explained"),
+    [
+        ({}, False, True),
+        ({"address-feedback.yml": "active"}, False, False),
+        ({"ci-review-gate.yml": "active"}, False, False),
+        ({}, True, False),
+    ],
+)
+def test_watchdog_tells_every_author_how_to_restart_without_w3_and_w5(
+    fake_client: FakeGitHubClient,
+    sample_config: Config,
+    workflows: dict[str, str],
+    lookup_fails: bool,
+    explained: bool,
+) -> None:
+    fake_client.workflows = workflows
+    if lookup_fails:
+        fake_client.errors["is_workflow_active"] = GitHubAPIError("503", status_code=503)
+    fake_client.prs[1] = _open_pr(1, "ai-pr")
+    fake_client.check_runs["sha-1"] = GREEN
+    report = run_watchdog_scan(fake_client, "org/repo", sample_config, dry_run=False, now=NOW)
+    # The lookup only changes the wording, so its failure must not stop the flag.
+    assert (report.flagged_prs, report.fetch_errors) == ((1,), 0)
+    assert fake_client.added_labels == [("org/repo", 1, ["needs-human"])]
+    ((_, _, body),) = fake_client.posted_comments
+    assert ("then add `ai-review-requested`" in body) is explained
+
+
+@pytest.mark.parametrize("reviews", [[], CR_HEAD], ids=["ci-red", "changes-requested"])
+def test_watchdog_never_waits_for_the_worker_bot(
+    fake_client: FakeGitHubClient, sample_config: Config, reviews: list[dict[str, object]]
+) -> None:
+    """W3 and W5 may be renamed or disabled, and the bot does nothing without them."""
+    fake_client.workflows = {}
+    fake_client.prs = {
+        1: _open_pr(1, "ai-pr", author="CI-Worker[bot]"),
+        2: _open_pr(2, "ai-pr"),
+    }
+    fake_client.check_runs = {"sha-1": RED, "sha-2": RED}
+    fake_client.reviews[1] = reviews
+    report = run_watchdog_scan(fake_client, "org/repo", sample_config, now=NOW)
     assert report.flagged_prs == (1,)
