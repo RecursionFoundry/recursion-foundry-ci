@@ -3068,6 +3068,8 @@ def test_zero_dep_smoke_install_covers_tracker_modules() -> None:
         "import recursion_foundry_ci.tracker, recursion_foundry_ci.linear, "
         "recursion_foundry_ci.jira" in run
     ), "The --no-deps smoke step must import-probe all three tracker modules"
+    # `rf-ci` does not import this module, so only the probe covers it.
+    assert "recursion_foundry_ci.discovery" in run
 
 
 def test_w4_ai_approved_uses_worker_app_label_token() -> None:

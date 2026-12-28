@@ -12,7 +12,14 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from recursion_foundry_ci.checks import evaluate_checks_live, wait_for_checks
-from recursion_foundry_ci.config import DEFAULT_CONFIG_FILENAME, Config, ConfigError, load_config
+from recursion_foundry_ci.config import (
+    DEFAULT_CONFIG_FILENAME,
+    Config,
+    ConfigError,
+    config_warnings,
+    hitl_tracker_conflict,
+    load_config,
+)
 from recursion_foundry_ci.github import GitHubAPIError, GitHubClient, UrllibGitHubClient
 from recursion_foundry_ci.hitl import HitlContext, HitlError, create_hitl_backend
 from recursion_foundry_ci.jira import JiraAPIError
@@ -137,6 +144,24 @@ def _resolve_hitl_backend_override(backend_arg: str | None) -> str | None:
         return backend_arg.strip()
     env_backend = os.environ.get("RF_CI_HITL_BACKEND", "").strip()
     return env_backend or None
+
+
+def _check_pitfalls(config: Config, err: TextIO) -> None:
+    """Run the `validate-config` checks that go beyond parsing.
+
+    Warnings go to stderr: stdout is parsed as JSON, and workflows discard it.
+    """
+    in_actions = os.environ.get("GITHUB_ACTIONS") == "true"
+    warnings = list(config_warnings(config))
+    conflict = hitl_tracker_conflict(config, hitl_backend=_resolve_hitl_backend_override(None))
+    if conflict:
+        # The W1-W5 config steps do not pass RF_CI_HITL_BACKEND, so the HITL_BACKEND
+        # repository variable may still fix this. Do not stop the loop over it.
+        if not in_actions or "RF_CI_HITL_BACKEND" in os.environ:
+            raise ConfigError(conflict)
+        warnings.append(conflict)
+    for warning in warnings:
+        err.write(f"::warning::{warning}\n" if in_actions else f"WARNING: {warning}\n")
 
 
 def _validate_issue_id(
@@ -898,6 +923,7 @@ def run_cli(
         config = _load_or_default_config(args.config)
 
         if args.command == "validate-config":
+            _check_pitfalls(config, err)
             payload = {"valid": True, "config": config.to_dict()}
             # Backend-dispatched settings for the tracker_* emission below.
             settings = _resolve_backend_tracker_settings(config)

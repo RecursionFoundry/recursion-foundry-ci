@@ -314,7 +314,7 @@ Copy `.agentic-ci.example.toml` to `.agentic-ci.toml` at your repository root an
 | `[agent]` | `runtime` | `"opencode"` | Agent runtime identifier |
 | `[agent]` | `model` | `""` | Optional model override string |
 | `[agent]` | `timeout_minutes` | `120` | Agent execution timeout budget |
-| `[hitl]` | `backend` | `"github_comment"` | One of `github_comment`, `slack`, `telegram`, `webhook`, `noop` |
+| `[hitl]` | `backend` | `"github_comment"` | One of `github_comment`, `slack`, `telegram`, `webhook`, `noop`. `github_comment` cannot reach a Linear or Jira issue, so `validate-config` rejects it with those trackers |
 | `[hitl]` | `question_timeout_seconds` | `5400` | Blocking reply timeout for `hitl-ask` (supported by `slack`, `telegram`) |
 | `[hitl]` | `slack_allowed_user_ids` | `[]` | Optional Slack sender allowlist (member IDs like `U012AB3CD`) enforced by the `slack` backend. When empty, `ask()` prints a stderr warning and any channel member can answer — set it for shared channels |
 | `[hitl]` | `telegram_allowed_user_ids` | `[]` | Optional Telegram sender allowlist (integer Telegram user IDs) enforced by the `telegram` backend. When empty, any user replying in the configured chat can answer |
@@ -376,7 +376,7 @@ Authentication for GitHub API commands reads `GH_TOKEN` (fallback: `GITHUB_TOKEN
 
 | Subcommand | Required / Key Flags | Exit Codes & Behavior |
 | --- | --- | --- |
-| `validate-config` | *(none)* | Validates `.agentic-ci.toml` and prints parsed JSON (`0` valid, `1` error). |
+| `validate-config` | *(none)* | Validates `.agentic-ci.toml` and prints parsed JSON (`0` valid, `1` error). Warnings go to stderr, as `::warning::` annotations in GitHub Actions, and do not change the exit code. Rejects `github_comment` HITL with a Linear or Jira tracker, using `RF_CI_HITL_BACKEND` if set. A GitHub Actions step that does not pass that variable only gets a warning, because `HITL_BACKEND` may override the file. |
 | `preflight-issue` | `--issue <N>` `[--repo owner/name]` | Live-API W1 issue guard: blocks `container_labels` and `workflow_changes`. Emits `{proceed, skip, reason, ...}`. |
 | `preflight-pr` | `--pr <N>` `[--repo owner/name]` | Live-API PR guard: always applies `[pr_admission]` (a rejected PR is blocked without escalation, before any linked-issue lookup), then `needs_human`/`approved` skip and PR & linked-issue `workflow_changes` escalation. Emits `admitted`, and `fixes_allowed` (whether W3/W5 may push to the PR). |
 | `scan-protected-paths` | `--pr <N>` **or** `--head <ref> [--base <ref>]` `[--repo owner/name]` | Scans paginated PR files or `base...head` compare diff (including renames). Exit `0` if clean, `2` if violations found, `1` on API error (fail-closed). |
