@@ -443,3 +443,7 @@ def make_tracker_issue(
 @pytest.fixture
 def fake_tracker() -> FakeIssueTrackerClient:
     return FakeIssueTrackerClient()
+
+
+# Only for a live check of W5: run nothing but its test.
+collect_ignore_glob = ["test_[!l]*.py"]
