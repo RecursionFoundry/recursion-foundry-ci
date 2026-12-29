@@ -1,4 +1,4 @@
-"""REC-136: what W5 does when several CI events arrive, in a small model of GitHub's queue.
+"""What W5 does when CI events and marked drafts arrive, in a small model of GitHub's queue.
 
 The model walks the steps of the real reusable workflow. Their `if:` and the decisions of
 `rf-ci` are the real ones. It plays both values of `cancel-in-progress` that a caller can
@@ -100,12 +100,13 @@ class Model:
         self.runs: dict[str, dict[int, dict[str, Any]]] = {}
         self.comments: list[dict[str, Any]] = []
         self.labels = ["ai-pr"]
+        self.draft = False
         self.current: Generator[int, None, None] | None = None
         self.turn = 0
         self.cancelled = False
         self.stopped = ""
         self.after = 0
-        self.pending: str | None = None
+        self.pending: tuple[str, ...] | None = None
         self.log: list[str] = []
         self.runner_minutes = 0
 
@@ -134,29 +135,54 @@ class Model:
             self.start_ci(sha, workflow, *times)
 
     def start_ci(
-        self, sha: str, workflow: int, minutes: int, conclusion: str, rest: int = 0
+        self,
+        sha: str,
+        workflow: int,
+        minutes: int,
+        conclusion: str,
+        rest: int = 0,
+        *,
+        key: int = 0,
+        needs: bool = False,
     ) -> None:
-        """Also a re-run: it replaces the earlier attempt.
+        """Also a re-run: it replaces the earlier attempt, unless it has a `key` of its own.
 
-        After the required check, other jobs of the workflow go on for `rest` minutes.
+        After the required check, other jobs of the workflow go on for `rest` minutes. If the
+        check `needs` other jobs, GitHub does not list it before they are done.
         """
-        suite = 1000 * len(self.commits) + workflow
+        key = key or workflow
+        suite = 1000 * len(self.commits) + key
         run = {"id": suite, "workflow_id": workflow, "check_suite_id": suite, "head_sha": sha}
         run |= {"event": "push" if workflow in self.unlisted else "pull_request"}
-        self.runs[sha][workflow] = {**run, "status": "in_progress", "check": None}
-        self.at(self.now + minutes, self.end_check, sha, workflow, conclusion)
-        self.at(self.now + minutes + rest, self.end_ci, sha, workflow, conclusion)
+        run |= {"run_attempt": self.runs[sha].get(key, {"run_attempt": 0})["run_attempt"] + 1}
+        run |= {"created_at": self.timestamp, "status": "in_progress"}
+        self.runs[sha][key] = {**run, "check": None, "is_listed": not needs}
+        self.at(self.now + minutes, self.end_check, sha, key, conclusion)
+        self.at(self.now + minutes + rest, self.end_ci, sha, key, conclusion)
 
-    def end_check(self, sha: str, workflow: int, conclusion: str) -> None:
-        self.runs[sha][workflow]["check"] = conclusion
+    def end_check(self, sha: str, key: int, conclusion: str) -> None:
+        self.runs[sha][key] |= {"check": conclusion, "is_listed": True}
 
-    def end_ci(self, sha: str, workflow: int, conclusion: str) -> None:
-        self.runs[sha][workflow] |= {"status": "completed", "conclusion": conclusion}
-        if workflow not in self.unlisted:
-            self.start_w5(sha, workflow)
+    def end_ci(self, sha: str, key: int, conclusion: str) -> None:
+        run = self.runs[sha][key]
+        run |= {"status": "completed", "conclusion": conclusion}
+        if run["workflow_id"] not in self.unlisted:
+            self.start_w5(sha, str(run["workflow_id"]), str(run["run_attempt"]))
 
-    def start_w5(self, sha: str, workflow: int) -> None:
-        run = f"{sha} {workflow}"
+    def mark_ready(self, minutes: int = 0, conclusion: str = "success", **options: Any) -> None:
+        """With `minutes`, CI also runs on `ready_for_review`."""
+        self.draft = False
+        self.log.append(f"{self.now} ready")
+        self.start_w5("", "", "")
+        if minutes:
+            for workflow in (CI, EXTRA):
+                key = 10 * len(self.runs[self.head]) + workflow
+                self.start_ci(self.head, workflow, minutes, conclusion, key=key, **options)
+
+    def convert_to_draft(self) -> None:
+        self.draft = True
+
+    def start_w5(self, *run: str) -> None:
         if self.current is None:
             self.begin(run)
             return
@@ -165,10 +191,9 @@ class Model:
         if self.cancel_in_progress:
             self.cancel()
 
-    def begin(self, run: str) -> None:
-        sha, workflow = run.split()
+    def begin(self, run: tuple[str, ...]) -> None:
         self.cancelled = False
-        self.current = self.job(sha, workflow)
+        self.current = self.job(*run)
         self.resume(self.turn)
 
     def resume(self, turn: int, cancel: bool = False) -> None:
@@ -211,6 +236,9 @@ class Model:
 
     def start_w2(self) -> None:
         self.labels.remove("ai-review-requested")
+        if self.draft:
+            return
+        self.log.append(f"{self.now} reads {self.head}")
         self.labels.append("ai-review-pending")
         self.at(self.now + 8, self.end_w2, self.head)
 
@@ -232,6 +260,7 @@ class Model:
         client.prs[1] = {
             "number": 1,
             "state": "open",
+            "draft": self.draft,
             "user": {"login": "octocat"},
             "labels": [{"name": name} for name in self.labels],
             "head": {"ref": "feature/x", "sha": self.head, **repo},
@@ -242,12 +271,13 @@ class Model:
             client.check_runs[sha] = [
                 {
                     "id": run["id"],
-                    "name": CHECK[workflow],
+                    "name": CHECK[run["workflow_id"]],
                     "status": "completed" if run["check"] else "in_progress",
                     "conclusion": run["check"],
                     "check_suite": {"id": run["check_suite_id"]},
                 }
-                for workflow, run in runs.items()
+                for run in runs.values()
+                if run["is_listed"]
             ]
         shas = [sha for sha, _ in self.commits]
         for old, new in itertools.combinations(range(len(shas)), 2):
@@ -269,10 +299,11 @@ class Model:
         assert code in (0, 1), err.getvalue()
         return json.loads(out.getvalue())
 
-    def job(self, run_sha: str, workflow: str) -> Generator[int, None, None]:
+    def job(self, run_sha: str, workflow: str, attempt: str) -> Generator[int, None, None]:
         values: dict[str, Any] = {
             "steps.pr.outputs.run_sha": run_sha,
             "steps.pr.outputs.workflow_id": workflow,
+            "steps.pr.outputs.run_attempt": attempt,
         }
         failed = False
         try:
@@ -304,6 +335,8 @@ class Model:
         args = ["--run-sha", values["steps.pr.outputs.run_sha"]]
         if "--workflow-id" in script:
             args += ["--workflow-id", values["steps.pr.outputs.workflow_id"]]
+        if "--run-attempt" in script:
+            args += ["--run-attempt", values["steps.pr.outputs.run_attempt"]]
         args += ["--preflight-proceed", str(preflight["proceed"]).lower()]
         args += ["--preflight-reason", preflight["reason"]]
         args += ["--preflight-head-sha", preflight["head_sha"]]
@@ -484,10 +517,16 @@ def test_every_caller_has_a_setting_that_the_model_plays(path: Any) -> None:
     (job,) = _load_yaml_if_available(path)["jobs"].values()
     cancel = job["concurrency"].pop("cancel-in-progress")
     # Not `queue: max`: actionlint and older GitHub Enterprise Servers do not know it.
-    group = "ci-review-gate-${{ github.event.workflow_run.head_branch }}"
+    branches = ["github.event.workflow_run.head_branch", "github.event.pull_request.head.ref"]
+    if path.parent != WORKFLOWS_DIR:
+        # The examples follow with the release that their pins can point to.
+        branches.pop()
+        assert cancel in (True, False)
+    else:
+        assert cancel is False
+    # A draft that is marked ready waits for the same branch as the end of CI.
+    group = f"ci-review-gate-${{{{ {' || '.join(branches)} }}}}"
     assert job["concurrency"] == {"group": group}
-    # The examples follow with the release that their pins can point to.
-    assert cancel is False or (cancel is True and path.parent != WORKFLOWS_DIR)
 
 
 def test_the_model_knows_every_step_it_acts_on() -> None:
@@ -657,6 +696,102 @@ def test_a_late_event_for_an_older_commit_after_the_review(caller: str, verdict:
     m.at(5, m.push, "B", {CI: (6, "success"), EXTRA: (6, "success")})
     m.play()
     assert m.did("review") == ["review B"]
+
+
+def drafted(caller: str, ci: dict[int, tuple[Any, ...]], *fixes: Fix, **options: Any) -> Model:
+    m = model(caller, *fixes, **options)
+    m.draft = True
+    m.at(0, m.push, "A", ci)
+    return m
+
+
+@pytest.mark.parametrize("caller", [NEW, OLD])
+@pytest.mark.parametrize("verdict", ["APPROVED", "CHANGES_REQUESTED"])
+def test_a_draft_with_green_ci_is_marked_ready(caller: str, verdict: str) -> None:
+    """REC-138: CI does not run again, so nothing else starts the review."""
+    m = drafted(caller, GREEN, verdict=verdict)
+    m.at(500, m.mark_ready)
+    m.play()
+    assert m.log == ["0 push A", "500 ready", "501 scan A", "501 review A", "502 reads A"]
+
+
+@pytest.mark.parametrize("caller", [NEW, OLD])
+@pytest.mark.parametrize("verdict", ["APPROVED", "CHANGES_REQUESTED"])
+@pytest.mark.parametrize("needs", [False, True])
+@pytest.mark.parametrize("minutes", [1, 2, 5, 9, 10, 11, 40])
+def test_ci_also_runs_when_a_draft_is_marked_ready(
+    caller: str, verdict: str, needs: bool, minutes: int
+) -> None:
+    """The review can end before that CI run, and W4 is not installed here."""
+    m = drafted(caller, GREEN, verdict=verdict)
+    m.at(500, lambda: m.mark_ready(minutes, needs=needs))
+    m.play()
+    assert m.did("reads") == ["reads A"]
+
+
+@pytest.mark.parametrize("caller", [NEW, OLD])
+@pytest.mark.parametrize("minutes", [0, 20])
+def test_a_draft_with_red_ci_is_marked_ready(caller: str, minutes: int) -> None:
+    m = drafted(caller, RED, verdict="APPROVED")
+    m.at(500, lambda: m.mark_ready(minutes, "failure"))
+    m.play()
+    assert m.did("fix A") and m.budget_used == 1
+    assert m.did("reads") == [f"reads {m.head}"] and m.head != "A"
+    assert "needs-human" not in m.labels
+
+
+@pytest.mark.parametrize("caller", [NEW, OLD])
+@pytest.mark.parametrize("ci", [GREEN, RED])
+def test_a_draft_is_marked_ready_while_ci_is_running(
+    caller: str, ci: dict[int, tuple[Any, ...]]
+) -> None:
+    m = drafted(caller, ci, verdict="APPROVED")
+    m.at(5, m.mark_ready)
+    m.play()
+    assert m.did("reads") == [f"reads {m.head}"]
+    assert m.starts == m.budget_used == (0 if ci == GREEN else 1)
+
+
+@pytest.mark.parametrize("caller", [NEW, OLD])
+@pytest.mark.parametrize("verdict", ["APPROVED", "CHANGES_REQUESTED"])
+@pytest.mark.parametrize("time", [12, 13, 16, 100])
+def test_a_reviewed_pr_becomes_a_draft_and_ready_again(
+    caller: str, verdict: str, time: int
+) -> None:
+    m = model(caller, verdict=verdict)
+    m.at(0, m.push, "A", GREEN)
+    for start in (time, time + 200):
+        m.at(start, m.convert_to_draft)
+        m.at(start + 1, m.mark_ready)
+    m.play()
+    # Not again for the same commit, whether the review has ended or not.
+    assert m.did("reads") == ["reads A"]
+    m.convert_to_draft()
+    m.push("B", GREEN)
+    m.at(m.now + 60, m.mark_ready)
+    m.play()
+    assert m.did("reads") == ["reads A", "reads B"]
+
+
+def test_a_draft_that_needs_a_human_is_marked_ready() -> None:
+    m = drafted(NEW, GREEN)
+    m.labels.append("needs-human")
+    m.at(500, m.mark_ready)
+    m.play()
+    assert not m.did("review")
+
+
+@pytest.mark.parametrize("caller", [NEW, OLD])
+def test_only_a_re_run_of_ci_asks_for_a_second_review(caller: str) -> None:
+    m = model(caller, verdict="CHANGES_REQUESTED")
+    m.at(0, m.push, "A", {CI: (10, "success"), EXTRA: (10, "success")})
+    # A workflow with no required check ends after the review.
+    m.at(11, lambda: m.start_ci("A", CI, 30, "success", key=31, needs=True))
+    m.play()
+    assert m.did("reads") == ["reads A"]
+    m.start_ci("A", CI, 5, "success")
+    m.play()
+    assert m.did("reads") == ["reads A"] * 2
 
 
 def test_no_run_waits_for_a_commit_whose_ci_starts_w5_anyway() -> None:
@@ -840,12 +975,15 @@ def test_random_sequences(caller: str) -> None:
         cancelled = False
         for i in range(rng.randint(0, 8)):
             time = rng.randint(1, 300)
-            kind = rng.choice(["push", "rerun", "rerun-old", "cancel"])
+            kind = rng.choice(["push", "rerun", "rerun-old", "cancel", "draft"])
             if kind == "push":
                 m.at(time, m.push, f"P{i}", ci())
             elif kind == "cancel":
                 m.at(time, m.cancel)
                 cancelled = True
+            elif kind == "draft":
+                m.at(time, m.convert_to_draft)
+                m.at(time + rng.randint(1, 30), m.mark_ready, rng.choice([0, 0, 5]))
             else:
                 index = -1 if kind == "rerun" else 1
                 minutes, conclusion = rng.randint(1, 30), rng.choice(["success", "failure"])

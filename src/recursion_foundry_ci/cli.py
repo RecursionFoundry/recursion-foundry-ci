@@ -325,6 +325,10 @@ def _resolve_backend_tracker_settings(config: Config) -> _BackendTrackerSettings
     )
 
 
+def _int_or_none(text: str) -> int | None:
+    return int(text) if text else None
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="rf-ci",
@@ -561,15 +565,25 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_gate.add_argument("--repo", default=None, help="Repository owner/name.")
     p_gate.add_argument("--pr", type=int, required=True, help="Pull request number.")
-    p_gate.add_argument("--run-sha", default="", help="Head SHA of the completed CI workflow_run.")
+    p_gate.add_argument(
+        "--run-sha",
+        default="",
+        help="Head SHA of the completed CI workflow_run. Empty if no CI run started W5.",
+    )
     p_gate.add_argument(
         "--workflow-id",
-        type=int,
+        type=_int_or_none,
         default=None,
         help=(
             "Workflow of the completed CI run. If --run-sha is an older commit, act on the "
             "PR's head anyway, unless this workflow is still running there."
         ),
+    )
+    p_gate.add_argument(
+        "--run-attempt",
+        type=_int_or_none,
+        default=None,
+        help="`run_attempt` of the completed CI run. Only a re-run may request a second review.",
     )
     p_gate.add_argument(
         "--preflight-proceed",
@@ -1399,6 +1413,10 @@ def run_cli(
             run_sha = args.run_sha.strip()
             preflight_head_sha = args.preflight_head_sha.strip()
             is_outdated = bool(run_sha) and run_sha != preflight_head_sha
+            # Whoever re-runs CI of the head may want another review of it. Nothing else is a
+            # reason: a draft that is marked ready, another workflow, or an older commit.
+            # Without `--run-attempt`, it may be a re-run.
+            is_rerun = run_sha == preflight_head_sha and args.run_attempt != 1
             # The run for an older commit may have cancelled or replaced the one for the
             # head, so it does that one's work. If the same workflow has yet to end for the
             # head, that starts W5 again, and there is nothing to do before.
@@ -1431,9 +1449,9 @@ def run_cli(
                 approved_stale = is_approved_label_stale(
                     reviews, config.bots.reviewer_login, head_committed_at, live_head_sha
                 )
-                # The commit's date can be later than its approval if a clock is wrong. CI
-                # of an older commit is no reason to doubt an approval of exactly the head.
-                if is_outdated and approves_commit(
+                # The commit's date can be later than its approval if a clock is wrong. Without
+                # a re-run, there is no reason to doubt an approval of exactly the head.
+                if not is_rerun and approves_commit(
                     reviews, config.bots.reviewer_login, live_head_sha
                 ):
                     approved_stale = False
@@ -1448,11 +1466,10 @@ def run_cli(
             )
 
             # W3 and W5 push nothing to a review-only PR, so the same commit would
-            # get the same review again whenever someone re-runs CI. On any PR, the end of
-            # CI for an older commit is no reason to review the head again.
+            # get the same review again whenever someone re-runs CI.
             awaiting_fix = already_approved = False
             if process_ci and (
-                is_outdated or args.preflight_fixes_allowed.strip().lower() == "false"
+                not is_rerun or args.preflight_fixes_allowed.strip().lower() == "false"
             ):
                 gh = get_client()
                 reviews = gh.list_pr_reviews(repo, args.pr)
@@ -1462,7 +1479,7 @@ def run_cli(
                     config,
                     lambda: gh.list_issue_events(repo, args.pr),
                 )
-                already_approved = is_outdated and approves_commit(
+                already_approved = not is_rerun and approves_commit(
                     reviews, config.bots.reviewer_login, preflight_head_sha
                 )
 

@@ -1783,11 +1783,13 @@ def test_w5_ci_review_gate_conversion_invariants() -> None:
 
     # Trigger + zizmor annotation + concurrency stay on the thin caller.
     caller_on = caller[True] if True in caller else caller["on"]
-    assert set(caller_on) == {"workflow_run"}, sorted(caller_on)
+    assert set(caller_on) == {"workflow_run", "pull_request"}, sorted(caller_on)
+    assert caller_on["pull_request"] == {"types": ["ready_for_review"]}
     assert caller_on["workflow_run"] == {"workflows": ["CI"], "types": ["completed"]}
     assert "# zizmor: ignore[dangerous-triggers]" in caller_path.read_text(encoding="utf-8")
     assert caller_job["concurrency"] == {
-        "group": "ci-review-gate-${{ github.event.workflow_run.head_branch }}",
+        "group": "ci-review-gate-${{ github.event.workflow_run.head_branch"
+        " || github.event.pull_request.head.ref }}",
         "cancel-in-progress": False,
     }
 
@@ -2421,6 +2423,21 @@ def test_consumer_caller_templates_mirror_dogfood_caller_contracts() -> None:
                     trigger = _workflow_on(dogfood)["pull_request_target"]
                     trigger["types"] = _workflow_on(doc)["pull_request_target"]["types"]
 
+            if name == "ci-review-gate.yml":
+                # REC-136 and REC-138: the reusable workflow of v0.4.0, which the examples pin,
+                # loses runs without `cancel-in-progress`, and skips `ready_for_review`. Such a
+                # run would only cancel a CI fix.
+                (e_job,) = doc["jobs"].values()
+                (d_job,) = dogfood["jobs"].values()
+                del _workflow_on(dogfood)["pull_request"]
+                d_job["if"] = (
+                    "github.event.workflow_run.event == 'pull_request' && "
+                    "github.event.workflow_run.head_repository.full_name == github.repository"
+                )
+                cancel = e_job["concurrency"]["cancel-in-progress"]
+                group = "ci-review-gate-${{ github.event.workflow_run.head_branch }}"
+                d_job["concurrency"] = {"group": group, "cancel-in-progress": cancel}
+
             assert doc.get("name") == dogfood.get("name")
             assert _workflow_on(doc) == _workflow_on(dogfood)
             assert doc.get("permissions") == dogfood.get("permissions")
@@ -2429,11 +2446,6 @@ def test_consumer_caller_templates_mirror_dogfood_caller_contracts() -> None:
             assert list(doc["jobs"]) == list(dogfood["jobs"]), f"{template_set}/{name}: job keys"
             (e_job,) = doc["jobs"].values()
             (d_job,) = dogfood["jobs"].values()
-            if name == "ci-review-gate.yml":
-                # REC-136: `false` is wrong with the reusable workflow of v0.4.0, which the
-                # examples pin. `test_w5_sequences.py` covers both values with this one.
-                cancel = e_job["concurrency"]["cancel-in-progress"]
-                d_job["concurrency"]["cancel-in-progress"] = cancel
             assert _caller_contract(e_job) == _caller_contract(d_job), (
                 f"{template_set}/{name}: caller-owned job contract drifted from "
                 f"the dogfood caller {name}"
@@ -3436,6 +3448,86 @@ def test_job_gates_for_prs_without_ai_pr(name: str, event: dict[str, str]) -> No
             assert _eval_if(expression, {**labelled, **author})
 
 
+def test_w5_gate_for_drafts_that_are_marked_ready() -> None:
+    """REC-138. Like W3, this event runs the PR's own workflow file with secrets."""
+    ready: dict[str, Any] = {
+        "github.repository": "org/repo",
+        "github.event.action": "ready_for_review",
+        "github.event.pull_request.head.repo.full_name": "org/repo",
+        "github.event.pull_request.labels.*.name": ["ai-pr"],
+        "github.event.pull_request.user.login": "octocat",
+    }
+    unlabelled = {**ready, "github.event.pull_request.labels.*.name": ["bug"]}
+    opted_in = {**unlabelled, "vars.RF_CI_REVIEW_UNLABELED_PRS": "true"}
+    fork = {"github.event.pull_request.head.repo.full_name": "attacker/repo"}
+    ci: dict[str, Any] = {
+        "github.repository": "org/repo",
+        "github.event.action": "completed",
+        "github.event.workflow_run.event": "pull_request",
+        "github.event.workflow_run.head_repository.full_name": "org/repo",
+    }
+    names = ("ci-review-gate.yml", "reusable-ci-review-gate.yml")
+    for name in names:
+        (job,) = _load_yaml_if_available(WORKFLOWS_DIR / name)["jobs"].values()
+
+        def starts(
+            values: dict[str, Any], expression: str = str(job["if"]), **changes: str
+        ) -> bool:
+            return _eval_if(expression, values | changes)
+
+        assert starts(ready) and starts(opted_in) and not starts(unlabelled)
+        assert not starts({**ready, **fork}) and not starts({**opted_in, **fork})
+        for bot in DEPENDENCY_BOT_LOGINS:
+            author = {"github.event.pull_request.user.login": bot}
+            assert not starts({**opted_in, **author}) and starts({**ready, **author})
+        for action in ("opened", "synchronize", "reopened", "labeled", "converted_to_draft"):
+            assert not starts({**ready, "github.event.action": action})
+        # The end of CI, as before. `[pr_admission]` decides about the label.
+        assert starts(ci)
+        assert not starts({**ci, "github.event.workflow_run.event": "push"})
+        other = {"github.event.workflow_run.head_repository.full_name": "attacker/repo"}
+        assert not starts({**ci, **other})
+
+
+@pytest.mark.parametrize(
+    ("event", "expected"),
+    [
+        (
+            {
+                "action": "completed",
+                "workflow_run": {
+                    "pull_requests": [{"number": 5}],
+                    "head_sha": "sha-1",
+                    "html_url": "https://github.com/run/1",
+                    "workflow_id": 7,
+                    "run_attempt": 2,
+                },
+            },
+            ["false", "5", "sha-1", "https://github.com/run/1", "7", "2"],
+        ),
+        (
+            {"action": "ready_for_review", "pull_request": {"number": 5, "head": {"sha": "x"}}},
+            ["false", "5", "", "", "", ""],
+        ),
+        ({"action": "completed", "workflow_run": {"pull_requests": []}}, ["true"]),
+    ],
+)
+def test_w5_reads_the_pr_from_either_event(
+    tmp_path: Path, event: dict[str, Any], expected: list[str]
+) -> None:
+    (step,) = [s for s in _reusable_steps("reusable-ci-review-gate.yml") if s.get("id") == "pr"]
+    (tmp_path / "event").write_text(json.dumps(event), encoding="utf-8")
+    env = {
+        "PATH": os.environ["PATH"],
+        "GITHUB_EVENT_PATH": str(tmp_path / "event"),
+        "GITHUB_OUTPUT": str(tmp_path / "out"),
+    }
+    subprocess.run(["bash", "-c", step["run"]], env=env, check=True)
+    lines = (tmp_path / "out").read_text(encoding="utf-8").splitlines()
+    names = ["skip", "pr_number", "run_sha", "run_url", "workflow_id", "run_attempt"]
+    assert lines == [f"{k}={v}" for k, v in zip(names, expected, strict=False)]
+
+
 def test_require_ai_pr_flag_is_gone() -> None:
     for path in WORKFLOWS_DIR.glob("*.yml"):
         assert "--require-ai-pr" not in path.read_text(encoding="utf-8"), path.name
@@ -3457,7 +3549,7 @@ def test_w2_refuses_a_mode_that_w3_and_w4_would_ignore(sample_config: Config) ->
     "name",
     ["reusable-address-feedback.yml", "reusable-pr-approved.yml", "reusable-ci-review-gate.yml"],
 )
-@pytest.mark.parametrize("engine", ["current", "v0.4.0", "f273e0f", "v0.2.1"])
+@pytest.mark.parametrize("engine", ["current", "452cbcf", "v0.4.0", "f273e0f", "v0.2.1"])
 def test_preflight_step_rejects_an_older_engine(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], name: str, engine: str
 ) -> None:
@@ -3465,15 +3557,17 @@ def test_preflight_step_rejects_an_older_engine(
 
     The examples pinned f273e0f before v0.3.0. It has no `--after-ci-fix`, which argparse
     reports with exit code 2, as if the scan had found changes. W3 does not need it. W5 needs
-    `--job-status`, or it would fail only after the paid part.
+    `--run-attempt`.
     """
     usage = "--pr PR"
     if engine == "current":
-        for command in ("scan-protected-paths", "decide-ci-post-run"):
+        for command in ("scan-protected-paths", "decide-ci-gate"):
             assert run_cli([command, "--help"]) == 0
         usage = capsys.readouterr().out
     elif engine == "v0.4.0":
-        usage = "--after-ci-fix"
+        usage = "--after-ci-fix --run-sha"
+    elif engine == "452cbcf":
+        usage = "--after-ci-fix --run-sha --workflow-id --job-status"
     engine_output = "proceed=true" if engine == "v0.2.1" else "admitted=false\\nfixes_allowed=false"
     (step,) = [s for s in _reusable_steps(name) if s.get("id") == "preflight"]
     output = tmp_path / "out"
@@ -3496,8 +3590,8 @@ def test_preflight_step_rejects_an_older_engine(
     accepted = (
         engine
         in {
-            "reusable-address-feedback.yml": ("current", "v0.4.0", "f273e0f"),
-            "reusable-pr-approved.yml": ("current", "v0.4.0"),
+            "reusable-address-feedback.yml": ("current", "452cbcf", "v0.4.0", "f273e0f"),
+            "reusable-pr-approved.yml": ("current", "452cbcf", "v0.4.0"),
             "reusable-ci-review-gate.yml": ("current",),
         }[name]
     )
@@ -3519,6 +3613,7 @@ def test_w5_gate_step_passes_on_what_it_knows(
         "steps.pr.outputs.run_sha": "sha-1",
         "steps.pr.outputs.run_url": "https://github.com/org/repo/actions/runs/1",
         "steps.pr.outputs.workflow_id": "7",
+        "steps.pr.outputs.run_attempt": "1",
     }
     env = {
         key: values.get(str(expr).removeprefix("${{ ").removesuffix(" }}"), "x")
@@ -3538,7 +3633,7 @@ def test_w5_gate_step_passes_on_what_it_knows(
     subprocess.run(["bash", "-c", step["run"]], env=env, check=True, capture_output=True)
     call = log.read_text(encoding="utf-8")
     assert f"--preflight-fixes-allowed {fixes_allowed}" in call
-    assert "--run-sha sha-1 --workflow-id 7" in call
+    assert "--run-sha sha-1 --workflow-id 7 --run-attempt 1" in call
     # REC-136: the agent and people must not be sent to the CI run of an older commit.
     url = {
         "sha-1": "https://github.com/org/repo/actions/runs/1",
@@ -4037,6 +4132,39 @@ def _checks_json(all_green: bool, any_failed: bool) -> str:
             True,
             id="needs-human",
         ),
+        # A draft that is marked ready: no CI run started W5. The approval is of exactly the
+        # head, although a wrong clock dates the commit later.
+        pytest.param(
+            _checks_json(False, False),
+            1,
+            {
+                "labels": ["ai-pr", "ai-approved"],
+                "approved": "sha-1",
+                "at": "2026-10-01T00:30:00Z",
+                "run": "",
+                "workflow": "",
+                "attempt": "",
+            },
+            0,
+            [],
+            True,
+            id="ready-and-approved",
+        ),
+        # The same, but a first CI run of the head ended after its review.
+        pytest.param(
+            _checks_json(False, False),
+            1,
+            {
+                "labels": ["ai-pr", "ai-approved"],
+                "approved": "sha-1",
+                "at": "2026-10-01T00:30:00Z",
+                "run": "sha-1",
+            },
+            0,
+            [],
+            True,
+            id="late-ci-and-approved",
+        ),
         # The label must not stay on during the wait. The clearing step tries again.
         pytest.param(
             _checks_json(False, False),
@@ -4073,6 +4201,7 @@ def test_w5_waits_for_unfinished_checks_before_it_reads_the_pr(
         **preflight_env,
         "RUN_SHA": "${{ steps.pr.outputs.run_sha }}",
         "WORKFLOW_ID": "${{ steps.pr.outputs.workflow_id }}",
+        "RUN_ATTEMPT": "${{ steps.pr.outputs.run_attempt }}",
         "LABEL_APPROVED": "${{ steps.cfg.outputs.label_approved }}",
     }
 
@@ -4083,7 +4212,7 @@ def test_w5_waits_for_unfinished_checks_before_it_reads_the_pr(
         "user": {"login": reviewer},
         "state": "APPROVED",
         "commit_id": pr.get("approved"),
-        "submitted_at": "2026-10-01T02:00:00Z",
+        "submitted_at": pr.get("at", "2026-10-01T02:00:00Z"),
     }
     head = {"ref": "feature/x", "sha": "sha-1", "repo": {"full_name": "org/repo"}}
     ci_run = {"workflow_id": 7, "event": "pull_request", "status": pr.get("ci", "completed")}
@@ -4129,7 +4258,8 @@ exit {gh_exit_code}
         "GH_REPO": "org/repo",
         "PR_NUMBER": "1",
         "RUN_SHA": pr.get("run", "sha-1"),
-        "WORKFLOW_ID": "7",
+        "WORKFLOW_ID": pr.get("workflow", "7"),
+        "RUN_ATTEMPT": pr.get("attempt", "1"),
         "LABEL_APPROVED": "ai-approved",
     }
     result = subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True, text=True)

@@ -3570,6 +3570,56 @@ def test_ci_of_an_older_commit_starts_no_second_review(
 
 
 @pytest.mark.parametrize(
+    ("run_sha", "attempt", "again"),
+    [
+        ("sha-new", "1", False),  # another workflow, or CI on `ready_for_review`
+        ("sha-new", "2", True),
+        ("sha-new", "", True),  # not known, so it may be a re-run
+        ("", "", False),  # a draft was marked ready
+        ("sha-old", "2", False),
+    ],
+)
+@pytest.mark.parametrize("state", ["APPROVED", "CHANGES_REQUESTED"])
+def test_only_a_re_run_of_ci_reviews_a_commit_again(
+    fake_client: FakeGitHubClient, run_sha: str, attempt: str, again: bool, state: str
+) -> None:
+    """REC-138: W4 or W3 may have removed `ai-review-pending` already."""
+    config = load_config(Path(DOGFOOD_CFG))
+    fake_client.prs[5] = {"head": {"sha": "sha-new"}}
+    # A clock is wrong, so the commit's date is later than its review.
+    fake_client.commits["sha-new"] = {"commit": {"committer": {"date": "2026-10-01T02:00:00Z"}}}
+    fake_client.reviews[5] = [
+        {
+            "id": 1,
+            "user": {"login": config.bots.reviewer_login},
+            "state": state,
+            "commit_id": "sha-new",
+            "submitted_at": "2026-10-01T01:00:00Z",
+        }
+    ]
+
+    def gate(proceed: str, reason: str, *labels: str) -> dict[str, Any]:
+        args = ["--config", DOGFOOD_CFG, "decide-ci-gate", "--repo", "org/repo", "--pr", "5"]
+        args += ["--run-sha", run_sha, "--run-attempt", attempt]
+        args += ["--workflow-id", "7" if run_sha else "", "--preflight-reason", reason]
+        args += ["--preflight-proceed", proceed, "--preflight-head-sha", "sha-new"]
+        code, out, err = _invoke(
+            [*args, "--preflight-labels", json.dumps(labels)], client=fake_client
+        )
+        assert code == 0, err
+        return json.loads(out)
+
+    result = gate("true", "ok")
+    # Red checks still get their fix.
+    assert result["process_ci"] is True and result["stale_run"] is False
+    assert result["awaiting_fix"] is (state == "CHANGES_REQUESTED" and not again)
+    assert result["already_approved"] is (state == "APPROVED" and not again)
+    if state == "APPROVED":
+        label = config.labels.approved
+        assert gate("false", f"blocked_label:{label}", label)["approved_stale"] is again
+
+
+@pytest.mark.parametrize(
     ("status", "email", "check", "expected"),
     [
         ("cancelled", None, "failure", "interrupted"),

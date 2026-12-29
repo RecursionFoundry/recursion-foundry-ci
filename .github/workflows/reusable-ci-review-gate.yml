@@ -1,10 +1,10 @@
 name: CI Review Gate (W5, reusable)
 
-# Reusable form of the CI Review Gate (W5): observes CI completion, requests
-# automated review when checks are green, or runs bounded CI-fix remediation
-# with a post-agent tamper sweep and protected-path safety net. Called by the
-# thin dogfood caller `ci-review-gate.yml`; any repository may call it directly
-# for standalone verification (REC-80).
+# Reusable form of the CI Review Gate (W5): observes CI completion, and drafts that
+# are marked ready. Requests automated review when checks are green, or runs bounded
+# CI-fix remediation with a post-agent tamper sweep and protected-path safety net.
+# Called by the thin dogfood caller `ci-review-gate.yml`; any repository may call it
+# directly for standalone verification (REC-80).
 #
 # Reusable-workflow contract (REC-92 / 81c). Inside a reusable workflow called
 # from another repository, `uses: ./...` resolves against the CALLER's
@@ -106,9 +106,21 @@ jobs:
     timeout-minutes: 215
     # Defense-in-depth same-repo fork-PR gate (mirrors the caller gate so
     # external consumers that omit the caller `if:` still fail closed).
+    # CI does not run again when a draft is marked ready. That event runs the workflow
+    # file from the PR itself, as in W3, so it has the same gate.
     if: >-
-      github.event.workflow_run.event == 'pull_request' &&
-      github.event.workflow_run.head_repository.full_name == github.repository
+      (
+        github.event.workflow_run.event == 'pull_request' &&
+        github.event.workflow_run.head_repository.full_name == github.repository
+      ) ||
+      (
+        github.event.action == 'ready_for_review' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        (contains(github.event.pull_request.labels.*.name, 'ai-pr') ||
+        (vars.RF_CI_REVIEW_UNLABELED_PRS == 'true' &&
+        github.event.pull_request.user.login != 'dependabot[bot]' &&
+        github.event.pull_request.user.login != 'renovate[bot]'))
+      )
     permissions:
       contents: read
       pull-requests: write
@@ -148,16 +160,18 @@ jobs:
           set -euo pipefail
           rf-ci --config "$RF_CI_CONFIG" --github-output "$GITHUB_OUTPUT" validate-config >/dev/null
 
-      - name: Resolve PR context from workflow_run payload
+      # Without a CI run, everything but the PR number is empty.
+      - name: Resolve PR context from the event payload
         id: pr
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          PR_NUMBER="$(jq -r '.workflow_run.pull_requests[0].number // empty' "$GITHUB_EVENT_PATH")"
+          PR_NUMBER="$(jq -r '.workflow_run.pull_requests[0].number // .pull_request.number // empty' "$GITHUB_EVENT_PATH")"
           RUN_SHA="$(jq -r '.workflow_run.head_sha // empty' "$GITHUB_EVENT_PATH")"
           RUN_URL="$(jq -r '.workflow_run.html_url // empty' "$GITHUB_EVENT_PATH")"
           WORKFLOW_ID="$(jq -r '.workflow_run.workflow_id // empty' "$GITHUB_EVENT_PATH")"
+          RUN_ATTEMPT="$(jq -r '.workflow_run.run_attempt // empty' "$GITHUB_EVENT_PATH")"
 
           if [ -z "$PR_NUMBER" ]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
@@ -170,6 +184,7 @@ jobs:
             echo "run_sha=${RUN_SHA}"
             echo "run_url=${RUN_URL}"
             echo "workflow_id=${WORKFLOW_ID}"
+            echo "run_attempt=${RUN_ATTEMPT}"
           } >> "$GITHUB_OUTPUT"
 
       # A required check can still be running in another workflow run, such as the one
@@ -190,6 +205,7 @@ jobs:
           PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
           RUN_SHA: ${{ steps.pr.outputs.run_sha }}
           WORKFLOW_ID: ${{ steps.pr.outputs.workflow_id }}
+          RUN_ATTEMPT: ${{ steps.pr.outputs.run_attempt }}
           LABEL_APPROVED: ${{ steps.cfg.outputs.label_approved }}
         run: |
           set -euo pipefail
@@ -215,6 +231,7 @@ jobs:
             --pr "$PR_NUMBER" \
             --run-sha "$RUN_SHA" \
             --workflow-id "$WORKFLOW_ID" \
+            --run-attempt "$RUN_ATTEMPT" \
             --preflight-proceed "$(jq -r '.proceed' <<< "$PREFLIGHT")" \
             --preflight-reason "$(jq -r '.reason' <<< "$PREFLIGHT")" \
             --preflight-head-sha "$(jq -r '.head_sha' <<< "$PREFLIGHT")" \
@@ -247,7 +264,7 @@ jobs:
           set -euo pipefail
           rf-ci --config "$RF_CI_CONFIG" --github-output "$GITHUB_OUTPUT" \
             preflight-pr --repo "$GH_REPO" --pr "$PR_NUMBER"
-          if [[ "$(rf-ci decide-ci-post-run --help)" != *--job-status* ]]; then
+          if [[ "$(rf-ci decide-ci-gate --help)" != *--run-attempt* ]]; then
             echo "::error::rf-ci is older than this workflow: set control-plane-ref to the same SHA as the reusable workflow." >&2
             exit 1
           fi
@@ -302,6 +319,7 @@ jobs:
           RUN_SHA: ${{ steps.pr.outputs.run_sha }}
           RUN_URL: ${{ steps.pr.outputs.run_url }}
           WORKFLOW_ID: ${{ steps.pr.outputs.workflow_id }}
+          RUN_ATTEMPT: ${{ steps.pr.outputs.run_attempt }}
           PREFLIGHT_PROCEED: ${{ steps.preflight.outputs.proceed }}
           PREFLIGHT_REASON: ${{ steps.preflight.outputs.reason }}
           PREFLIGHT_HEAD_SHA: ${{ steps.preflight.outputs.head_sha }}
@@ -315,12 +333,13 @@ jobs:
             --pr "$PR_NUMBER" \
             --run-sha "$RUN_SHA" \
             --workflow-id "$WORKFLOW_ID" \
+            --run-attempt "$RUN_ATTEMPT" \
             --preflight-proceed "$PREFLIGHT_PROCEED" \
             --preflight-reason "$PREFLIGHT_REASON" \
             --preflight-head-sha "$PREFLIGHT_HEAD_SHA" \
             --preflight-labels "$PREFLIGHT_LABELS" \
             --preflight-fixes-allowed "$FIXES_ALLOWED" >/dev/null
-          # The run of an older commit says nothing about this one.
+          # The run of an older commit says nothing about this one, and there may be no run.
           if [ "$RUN_SHA" != "$PREFLIGHT_HEAD_SHA" ]; then
             RUN_URL="${GITHUB_SERVER_URL}/${GH_REPO}/commit/${PREFLIGHT_HEAD_SHA}/checks"
           fi

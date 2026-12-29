@@ -165,6 +165,8 @@ def _read_workflow(
     try:
         triggers = _read_triggers(workflow["on"])
         reports_on_prs = _may_report_on_prs(triggers)
+        if _starts_for_no_commit(triggers):
+            return
         if "pull_request" in triggers:
             if name := workflow_name(text):
                 names[file] = name
@@ -250,6 +252,14 @@ def _job_names(workflow: dict[str, _Node]) -> Iterator[str]:
             yield _static_name(job["name"]) if "name" in job else job_id
         except _Unresolved:
             continue
+
+
+def _starts_for_no_commit(triggers: dict[str, _Node]) -> bool:
+    """Whether it only waits for drafts to be marked ready, as W5 does. That is no CI."""
+    if "pull_request" not in triggers or "push" in triggers:
+        return False
+    types = _mapping(triggers["pull_request"]).get("types")
+    return types is not None and _str_list(types) == ["ready_for_review"]
 
 
 def _require_every_pr(filters: dict[str, _Node], default_branch: str) -> None:
