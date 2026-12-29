@@ -57,6 +57,9 @@ class World:
         self.events: list[str] = []
         self.interrupt_at = -1
         self.browser_works = True
+        self.shared: list[str] = []  # Variables of the organization.
+        self.prompt = "enabled"  # In the settings of `gh`.
+        self.apps_error = ""
 
     def event(self, name: str) -> None:
         self.events.append(name)
@@ -70,6 +73,8 @@ class World:
         def error(text: str) -> subprocess.CompletedProcess[str]:
             return subprocess.CompletedProcess(args, 1, "", text)
 
+        if args == ["config", "get", "prompt"]:
+            return answer(f"{self.prompt}\n")
         if args[0] == "api":
             assert not {"-X", "--method", "-f", "-F", "--input"} & set(args)
             path = args[1].removeprefix("repos/acme/widgets")
@@ -82,6 +87,10 @@ class World:
                 return answer()
             if path.startswith("/labels"):
                 return answer("".join(f"{name}\n" for name in self.labels))
+            if path.startswith("/actions/organization-"):
+                return answer("".join(f"{x}\n" for x in self.shared if path.endswith("variables")))
+            if self.apps_error and path.startswith("apps/"):
+                return error(self.apps_error)
             if (name := path.removeprefix("/actions/variables/")) in self.variables:
                 return answer(self.variables[name] + "\n")
             if (slug := path.removeprefix("apps/")) in self.apps:
@@ -188,7 +197,7 @@ class Terminal(io.StringIO):
 
 CONSENT = "Change acme/widgets now?"
 CLIENT_ID = "REVIEWER_APP_CLIENT_ID: "
-INSTALLED = "Press Enter when it is installed"
+INSTALLED = "Press Enter when that is done"
 SET_SECRET = "Set it now?"
 TRY_AGAIN = "Try again now?"
 ANSWERS: dict[str, Any] = {
@@ -290,7 +299,7 @@ LINEAR_ANSWERS = {
     "What is the key of the Linear team?": "REC",
     "Which Linear account": "u-1",
     "Which Linear state": "Todo",
-    "Where should the worker ask": "1",
+    "noop\nNumber:": "1",
 }
 
 
@@ -335,7 +344,8 @@ def test_whole_set_up(
     left = text[text.index("What is left to do") :]
     for done in ("gh label", "gh variable", "gh secret", "Install the"):
         assert done not in left
-    assert "git switch -c set-up-rf-ci && git add .agentic-ci.toml" in left
+    assert "git switch -c set-up-rf-ci origin/main && git add .agentic-ci.toml" in left
+    assert ".opencode" not in left
     assert "After the files are merged: add the label" in left
     assert ("In Linear, create the labels" in left) == (answers is LINEAR_ANSWERS)
     for name in re.findall(r"Written: \.github/workflows/(\S+)", text):
@@ -368,21 +378,22 @@ def test_wrong_answers_are_asked_again(world: World, repo: Path) -> None:
         answers={
             "Number (Enter = review-only)": ["9", "everything", "0", "review-only"],
             "a Reviewer App for this repository already?": ["acme-reviewer", "acme-reviewer[bot]"],
-            "one at a time:": ["", "1"],
+            "or one name:": ["", "1,9", "1"],
             "One more": [" unit (1, x) ", ""],
             CLIENT_ID: ["has space", "Iv23abc"],
             "LLM_BASE_URL: ": ["llm.example.com", f"https://user:{SECRET[::-1]}@x.example", URL],
-            "REVIEWER_MODEL: ": ["glm", "litellm/other"],
+            "REVIEWER_MODEL: ": ["my model", "openai/other"],
             CONSENT: ["what", "Y"],
         },
     )
     assert world.variables == {
         "REVIEWER_APP_CLIENT_ID": "Iv23abc",
         "LLM_BASE_URL": URL,
-        "REVIEWER_MODEL": "litellm/other",
+        "REVIEWER_MODEL": "litellm/openai/other",
     }
     assert load_config(repo / CONFIG).checks.required == ("Tests", "unit (1, x)")
     assert text.count("That does not work: LLM_BASE_URL must be a URL") == 2
+    assert text.count("Please enter numbers from 1 to 1.") == 1
     assert world.apps_created == 0
     # Of an App that init did not create, the key and the installation are left.
     left = text[text.index("What is left to do") :]
@@ -399,7 +410,7 @@ def test_what_can_wait_is_left(world: World, repo: Path) -> None:
     assert set(world.secrets) == {"REVIEWER_APP_PRIVATE_KEY"}
     # The next run comes back to all three.
     text = _talk(world)
-    assert text.count("Press Enter when it is installed") == 1
+    assert text.count(INSTALLED) == 1
     assert world.variables["LLM_BASE_URL"] == URL and "LLM_API_KEY" in world.secrets
     assert world.apps_created == 1
 
@@ -460,8 +471,13 @@ def test_apply_excludes_dry_run(world: World, repo: Path, capsys: Any) -> None:
 
 def test_without_admin_rights_only_files(world: World, repo: Path) -> None:
     world.admin = False
-    text = _talk(world, answers={"What is the login of the Reviewer App?": "r[bot]"})
-    assert "not an admin" in text and "Change acme/widgets now?" not in text
+    # The reason comes before all questions.
+    before = _tree(repo)
+    text = _talk(world, answers={"Go on?": ""}, code=1)
+    assert "not an admin" in text and "Nothing was changed" in text
+    assert "What should the loop do?" not in text and _tree(repo) == before
+    text = _talk(world, answers={"Go on?": "f", "What is the login of the Reviewer": "r[bot]"})
+    assert "Change acme/widgets now?" not in text
     assert world.writes == [] and (repo / CONFIG).is_file()
     (repo / CONFIG).unlink()
     data, _ = _agent(world, "--apply", *REVIEWER, code=1)
@@ -491,6 +507,7 @@ def test_apply(world: World, repo: Path, extra: list[str]) -> None:
     left = {(step["kind"], step["name"]): step for step in data["left"]}
     assert ("secret", "LLM_API_KEY") in left and ("app", "reviewer") in left
     assert left["app", "reviewer"]["url"].endswith("acme-widgets-reviewer/installations/new")
+    assert left["app", "reviewer"]["text"].endswith("/apps/acme-widgets-reviewer/permissions")
     assert left["secret", "LLM_API_KEY"]["command"].startswith("gh secret set LLM_API_KEY")
     assert not {("variable", "LLM_BASE_URL"), ("label", "ai-pr")} & left.keys()
     assert (("variable", "AGENT_MODEL") in left) == bool(extra)
@@ -545,6 +562,8 @@ def test_nobody_creates_the_app(world: World, repo: Path, monkeypatch: pytest.Mo
         f"LLM_BASE_URL=https://x.example/?key={SECRET}",
         f"LLM_BASE_URL=https://user:{SECRET}@x.example",
         "REVIEWER_MODEL=" + SECRET,
+        "REVIEWER_APP_CLIENT_ID=" + SECRET,
+        f"REVIEWER_APP_CLIENT_ID=ghp_{SECRET}",
         f"REVIEWER_APP_CLIENT_ID=-----BEGIN KEY-----\n{SECRET}",
         "AGENT_MODEL=litellm/x",  # Not in this mode.
     ],
@@ -599,6 +618,19 @@ def test_no_app_if_the_config_exists(world: World, repo: Path) -> None:
     assert [question["option"] for question in data["questions"]] == ["--reviewer-login"]
     assert "--apply" not in data["questions"][0]["text"]
     assert world.writes == [] and (repo / CONFIG).read_text() == "mine\n"
+
+
+def test_no_app_if_its_client_id_is_given(world: World, repo: Path) -> None:
+    data, _ = _agent(world, "--apply", "--variable", "REVIEWER_APP_CLIENT_ID=Iv23mine", code=3)
+    assert [question["option"] for question in data["questions"]] == ["--reviewer-login"]
+    assert "REVIEWER_APP_CLIENT_ID=Iv23mine" in data["next_command"] and world.writes == []
+
+
+def test_what_the_organization_shares_is_there(world: World, repo: Path) -> None:
+    world.shared = ["LLM_BASE_URL", "REVIEWER_MODEL"]
+    text = _talk(world)
+    assert "LLM_BASE_URL: " not in text and "REVIEWER_MODEL: " not in text
+    assert world.variables.keys() == {"REVIEWER_APP_CLIENT_ID"}
 
 
 @pytest.mark.parametrize("name", ["REVIEWER_APP_CLIENT_ID", "REVIEWER_APP_PRIVATE_KEY"])
@@ -743,6 +775,133 @@ def test_deleted_app_is_created_again(world: World, repo: Path) -> None:
     assert world.apps_created == 2 and world.variables["REVIEWER_APP_CLIENT_ID"] == "Iv23app2"
 
 
+def test_app_that_cannot_be_looked_up_is_not_created_again(world: World, repo: Path) -> None:
+    world.failures["REVIEWER_APP_PRIVATE_KEY"] = ["HTTP 403"] * 3
+    _agent(world, "--apply", *VARIABLES, code=1)
+    world.apps_error = "gh: Server Error (HTTP 502)"
+    _agent(world, "--apply", *VARIABLES)
+    assert world.apps_created == 1 and world.variables["REVIEWER_APP_CLIENT_ID"] == "Iv23app1"
+
+
+def _start_over(repo: Path) -> None:
+    """Delete the files, as init says, to let it write others."""
+    (repo / CONFIG).unlink()
+    for path in (repo / WORKFLOWS).iterdir():
+        if path.name != "ci.yml":
+            path.unlink()
+
+
+def test_worker_app_gets_the_permission_for_the_poller(world: World, repo: Path) -> None:
+    _talk(world, answers=STANDALONE)
+    _start_over(repo)
+    answers = LINEAR_ANSWERS | {INSTALLED: "later"}
+    page = "https://github.com/organizations/acme/settings/apps/acme-widgets-worker/permissions"
+    text = _talk(world, answers=answers)
+    assert "give the App more permissions: worker" in text and "to install the App" not in text
+    assert f"The Worker App needs more permissions: open {page}\nSet actions: write, and" in text
+    # Left for later, it is still among the steps, and the next run comes back to it.
+    assert "actions: write" in text[text.index("What is left to do") :]
+    _start_over(repo)
+    text = _talk(world, answers=LINEAR_ANSWERS)
+    assert text.count(INSTALLED) == 1 and world.opened[-1] == page
+    assert "actions: write" not in text[text.index("What is left to do") :]
+    # What an App has too much is no reason to come back.
+    _start_over(repo)
+    assert "more permissions" not in _talk(world, answers=STANDALONE)
+    assert world.apps_created == 2
+
+
+def test_replaced_app_has_to_be_installed(world: World, repo: Path) -> None:
+    _talk(world)
+    # With an App that init did not create.
+    _start_over(repo)
+    world.variables["REVIEWER_APP_CLIENT_ID"] = "Iv23mine"
+    data, _ = _agent(world, "--apply", *REVIEWER)
+    assert "Install the Reviewer App acme-reviewer on" in str(data["left"])
+    # With a new one from init.
+    _start_over(repo)
+    world.variables.clear()
+    world.secrets.clear()
+    world.apps.clear()
+    text = _talk(world, answers={INSTALLED: "later"})
+    assert world.apps_created == 2
+    assert "Install the Reviewer App acme-widgets-reviewer" in text[text.index("What is left") :]
+
+
+@pytest.mark.parametrize("mode", list(init.MODES))
+def test_second_run_proposes_the_same_mode(world: World, repo: Path, mode: str) -> None:
+    _talk(world, "--mode", mode, answers={"Where are the issues?": ""})
+    text = _talk(world, answers={"Where are the issues?": ""})
+    assert f"Number (Enter = {mode}):" in text and "All files are there already" in text
+
+
+def test_several_checks_in_one_answer(world: World, repo: Path) -> None:
+    ci = CI + "  lint:\n    name: Lint\n    runs-on: x\n  e2e:\n    name: 1,2\n    runs-on: x\n"
+    (repo / WORKFLOWS / "ci.yml").write_text(ci + MATRIX, encoding="utf-8")
+    _talk(world, answers={"or one name:": "1, 3", "One more": ""})
+    assert load_config(repo / CONFIG).checks.required == ("Tests", "1,2")
+
+
+def test_a_number_can_be_the_name_of_a_check(world: World, repo: Path) -> None:
+    (repo / WORKFLOWS / "ci.yml").unlink()
+    _talk(world, answers={"Name:": "18", "One more": ""})
+    assert load_config(repo / CONFIG).checks.required == ("18",)
+
+
+def test_another_provider_in_the_users_own_configuration(world: World, repo: Path) -> None:
+    (repo / ".opencode").mkdir()
+    _talk(world, answers={"REVIEWER_MODEL: ": "openai/other"})
+    assert world.variables["REVIEWER_MODEL"] == "openai/other"
+
+
+def test_gh_that_does_not_ask(world: World, repo: Path) -> None:
+    """It would show the secret, and wait for more than Enter."""
+    world.prompt = "disabled"
+    world.secrets["LLM_API_KEY"] = "there"
+    assert "gh config set" not in _talk(world)
+    del world.secrets["LLM_API_KEY"]
+    text = _talk(world)
+    assert SET_SECRET not in text and "gh config set prompt enabled" in text
+    assert "gh secret set LLM_API_KEY" in text[text.index("What is left to do") :]
+
+
+def test_commit_command(world: World, repo: Path, tmp_path: Path) -> None:
+    """It commits what the set-up needs, and nothing else that the user is working on."""
+    _git(tmp_path, "init", "-q", "--bare", "-b", "main", "origin.git")
+    _git(repo, "config", "remote.origin.pushurl", "../origin.git")
+    for name in ("name", "email"):
+        _git(repo, "config", f"user.{name}", "t@example.com")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "one")
+    _git(repo, "push", "-q", "origin", "main")
+    _git(repo, "switch", "-q", "-c", "feature")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "unfinished")
+    (repo / "staged").touch()
+    _git(repo, "add", "staged")
+    text = _talk(world, answers={"REVIEWER_MODEL: ": "other"})
+    (repo / ".opencode").mkdir()
+    (repo / ".opencode" / "opencode.ci.template.json").touch()
+    # The same command, before and after the user has added the folder.
+    again = _talk(world, "--variable", "REVIEWER_MODEL=litellm/other")
+    commands = [line.strip() for line in (text + again).splitlines() if "git switch" in line]
+    assert len(commands) == 2 and commands[0] == commands[1]
+    assert "add an .opencode folder" in text and "add an .opencode folder" not in again
+    subprocess.run(commands[0], shell=True, cwd=repo, check=True, capture_output=True)
+
+    def git(*args: str) -> list[str]:
+        result = subprocess.run(
+            ["git", *args], cwd=repo, check=True, capture_output=True, text=True
+        )
+        return result.stdout.splitlines()
+
+    assert git("log", "--format=%s", "origin/set-up-rf-ci") == [
+        "Set up recursion-foundry-ci",
+        "one",
+    ]
+    files = git("show", "--name-only", "--format=", "origin/set-up-rf-ci")
+    assert {CONFIG, ".opencode/opencode.ci.template.json"} <= set(files) and "staged" not in files
+
+
 def test_renamed_app_is_remembered(world: World, repo: Path) -> None:
     world.new_slug = "my-reviewer"
     world.failures["LLM_API_KEY"] = ["x"]
@@ -778,7 +937,12 @@ def test_memory_has_no_secret_and_is_not_committed(world: World, repo: Path) -> 
     _agent(world, "--apply", *VARIABLES)
     assert json.loads((repo / MEMORY).read_text()) == {
         "acme/widgets": {
-            "reviewer": {"login": "acme-widgets-reviewer[bot]", "client_id": "Iv23app1"}
+            "reviewer": {
+                "login": "acme-widgets-reviewer[bot]",
+                "client_id": "Iv23app1",
+                "permissions": app_manifest.app_permissions("review-only")["reviewer"],
+                "installed": False,
+            }
         }
     }
     _git(repo, "commit", "-q", "--allow-empty", "-m", "one")
@@ -914,7 +1078,7 @@ def test_real_terminal(repo: Path, tmp_path: Path) -> None:
         env,
         ("Value (Enter = later):", "Iv23abc\n"),
         ("Value (Enter = later):", f"{URL}\n"),
-        ("Value (Enter = litellm/glm-5.3-flash):", "\n"),
+        ("Value (Enter = litellm/glm-5.3-flash, if your endpoint has it):", "\n"),
         ("Enter = no)", "y\n"),
         ("Set it now?", "\n"),
         ("Paste your secret: ", f"{SECRET}\n"),

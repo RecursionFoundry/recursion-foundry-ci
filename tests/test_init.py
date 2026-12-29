@@ -79,6 +79,8 @@ class FakeGitHub:
         elif args[:2] == ["api", "repos/acme/widgets/labels?per_page=100"]:
             assert "--paginate" in args
             out = "".join(f"{name}\n" for name in self.labels)
+        elif args[1].startswith("repos/acme/widgets/actions/organization-"):
+            out = ""
         elif args[0] == "api" and args[1].startswith(("apps/", "repos/acme/widgets/actions/var")):
             return subprocess.CompletedProcess(args, 1, "", "gh: Not Found (HTTP 404)")
         elif args[:2] in (["variable", "list"], ["secret", "list"]):
@@ -920,7 +922,7 @@ def test_without_github(
     repo: Path, github: FakeGitHub, monkeypatch: pytest.MonkeyPatch, installed: bool
 ) -> None:
     if installed:
-        github.error = "not logged in\nTry: gh auth login"
+        github.error = "not logged in\nTry: gh auth login."
     else:
 
         def missing(args: list[str], stdin: str) -> None:
@@ -932,6 +934,7 @@ def test_without_github(
     plan = _plan(*REVIEWER, "--default-branch", "main")
     assert (plan["default_branch"], plan["secrets"][0]["is_set"]) == ("main", None)
     (note,) = (note for note in plan["notes"] if "Could not ask GitHub" in note)
+    assert ".. " not in note
     assert "disabled" in note and "public" in note
     # It may also be private.
     assert "paid plan" in plan["repository_settings"][-1]["text"]

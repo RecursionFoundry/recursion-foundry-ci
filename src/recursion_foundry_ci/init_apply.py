@@ -39,6 +39,7 @@ from recursion_foundry_ci.app_manifest import (
 from recursion_foundry_ci.init import (
     DEFAULT_MODEL,
     MODES,
+    PROVIDER,
     TRACKERS,
     UVX_HINT,
     App,
@@ -95,10 +96,14 @@ def _run_init(run: _Run, args: argparse.Namespace) -> tuple[str, int]:
         raise InitError("init does not use --config and --github-output")
     values = {field.name: getattr(args, field.name) for field in fields(Options)}
     given = {k: tuple(v) if isinstance(v, list) else v for k, v in values.items() if v}
+    repo = init.inspect_repo(Options(**given), Path.cwd())
     if run.may_ask:
-        given = _ask_mode(run, given)
+        if repo.existing is None:
+            run.say("\n".join(repo.notes))
+            if run.ask("Go on? (f = only write the files, Enter = stop)").lower() != "f":
+                raise InitError("Nothing was changed. Once this is solved, start again.")
+        given = _ask_mode(run, given, repo)
     options = Options(**given)
-    repo = init.inspect_repo(options, Path.cwd())
     release = init.find_release(options.pin)
     plan = make_plan(_recall_apps(options, repo), repo, release)
 
@@ -224,10 +229,8 @@ class _Run:
 # ---------------------------------------------------------------------------
 
 
-def _ask_mode(run: _Run, given: dict[str, Any]) -> dict[str, Any]:
-    run.say(
-        "rf-ci init sets up the loop here. It shows what it will do before it changes anything."
-    )
+def _ask_mode(run: _Run, given: dict[str, Any], repo: Repo) -> dict[str, Any]:
+    run.say("rf-ci init sets up the loop here. It changes nothing on GitHub before you agree.")
     for field, text, choices in (
         ("mode", "What should the loop do?", MODES),
         ("tracker", "Where are the issues?", TRACKERS),
@@ -235,7 +238,7 @@ def _ask_mode(run: _Run, given: dict[str, Any]) -> dict[str, Any]:
         if field in given or (field == "tracker" and given["mode"] != "full"):
             continue
         run.say(f"\n{text}")
-        default = getattr(Options, field)
+        default = _present_mode(repo) if field == "mode" else Options.tracker
         names = tuple(choices)
         for number, name in enumerate(names, 1):
             run.say(f"  {number}. {name}: {choices[name]}")
@@ -246,6 +249,15 @@ def _ask_mode(run: _Run, given: dict[str, Any]) -> dict[str, Any]:
             run.say(f"Please enter a number from 1 to {len(names)}.")
         given = {**given, field: answer}
     return given
+
+
+def _present_mode(repo: Repo) -> str:
+    """The mode whose files are in the repository, for example after an earlier run."""
+    present = {path.name for path in init.workflow_files(repo.root)}
+    for mode in reversed(MODES):
+        if init._templates(mode).keys() - {init.POLLER} <= present:
+            return mode
+    return Options.mode
 
 
 def _pick(answer: str, candidates: tuple[str, ...]) -> str:
@@ -282,16 +294,24 @@ def _ask_question(run: _Run, plan: Plan, question: Question) -> str | tuple[str,
         is_skipped = question.field == "check" and name in skipped
         note = " (may be skipped, and then counts as green)" if is_skipped else ""
         run.say(f"  {number}. {name}{note}")
-    hint = "Number, or something else" if question.candidates else "Answer"
+    count = len(question.candidates)
     if not isinstance(getattr(plan.options, question.field), tuple):
+        hint = "Number" if count else "Answer"
         while not (answer := _pick(run.ask(f"{hint}:"), question.candidates)):
             run.say("This needs an answer.")
         return answer
     answers: list[str] = []
-    # One at a time, because the name of a check can contain every character.
+    hint = "Numbers, such as 1,2, or one name:" if count else "Name:"
     while True:
-        prompt = "One more (Enter = that is all):" if answers else f"{hint}, one at a time:"
-        if answer := _pick(run.ask(prompt), question.candidates):
+        answer = run.ask("One more (Enter = that is all):" if answers else hint)
+        # Only numbers can be a list, because the name of a check can contain every character.
+        if count and re.fullmatch("[0-9]+([ ,]+[0-9]+)*", answer):
+            picked = [_pick(number, question.candidates) for number in re.split("[ ,]+", answer)]
+            if set(picked) <= set(question.candidates):
+                answers += picked
+            else:
+                run.say(f"Please enter numbers from 1 to {count}.")
+        elif answer:
             answers.append(answer)
         elif answers:
             return tuple(answers)
@@ -315,13 +335,16 @@ def _ask_variables(run: _Run, plan: Plan) -> Plan:
         if setting.is_set or setting.name in new:
             continue
         while setting.name not in (values := variable_values(plan.options)):
-            default = ""
-            if setting.name.endswith("_MODEL"):
-                default = values.get("REVIEWER_MODEL", DEFAULT_MODEL)
+            is_model = setting.name.endswith("_MODEL")
+            default = values.get("REVIEWER_MODEL", DEFAULT_MODEL) if is_model else ""
+            hint = f"{default}, if your endpoint has it" if default else "later"
             run.say(f"\n{setting.name}: {setting.purpose}")
-            answer = run.ask(f"Value (Enter = {default or 'later'}):") or default
+            answer = run.ask(f"Value (Enter = {hint}):") or default
             if not answer:
                 break
+            # The built-in configuration has no other provider.
+            if is_model and not (plan.repo.root / ".opencode").exists():
+                answer = PROVIDER + answer.removeprefix(PROVIDER)
             variables = (*plan.options.variable, f"{setting.name}={answer}")
             plan = _answer(run, plan, "variable", variables)
     return plan
@@ -347,7 +370,14 @@ def _actions(run: _Run, plan: Plan) -> list[tuple[str, str]]:
     actions += [("label", x.name) for x in plan.labels if x.where == "github" and not x.exists]
     actions += [("app", app.role) for app in _new_apps(plan)]
     if run.may_ask:
-        actions += [("installation", app.role) for app in _to_install(plan)]
+        created = _created(plan)
+        actions += [("permissions", role) for role in _missing_permissions(plan)]
+        actions += [
+            ("installation", app.role)
+            for app in plan.apps
+            if app in _new_apps(plan)
+            or (app.role in created and not created[app.role].get("installed"))
+        ]
         actions += [("secret", s.name) for s in plan.secrets if _gh_can_ask(s)]
     return actions + [("file", file.path) for file in plan.files if file.action == "create"]
 
@@ -359,17 +389,6 @@ def _on_github(actions: list[tuple[str, str]]) -> bool:
 def _gh_can_ask(secret: init.Setting) -> bool:
     """Whether the prompt of `gh` can take it. It takes one line, and a key has many."""
     return not secret.is_set and not secret.name.endswith("_APP_PRIVATE_KEY")
-
-
-def _to_install(plan: Plan) -> tuple[App, ...]:
-    """The Apps that init created or will create, unless the user has installed them."""
-    known = _remembered(plan.repo)
-    installed = _installed(plan)
-    return tuple(
-        app
-        for app in plan.apps
-        if app in _new_apps(plan) or (app.role in known and app.role not in installed)
-    )
 
 
 def _summary(run: _Run, plan: Plan) -> str:
@@ -401,6 +420,8 @@ def _summary(run: _Run, plan: Plan) -> str:
             "ID and key",
             f"    ({permissions})",
         ]
+    if roles := names.get("permissions"):
+        lines.append(f"  - open the page to give the App more permissions: {', '.join(roles)}")
     if roles := names.get("installation"):
         lines.append(f"  - open the page to install the App: {', '.join(roles)}")
     if secrets := names.get("secret"):
@@ -449,16 +470,18 @@ def _apply(run: _Run) -> None:
             details = ["--color", label.color, "--description", label.description]
             # Without --force, this never changes a label.
             _change(run, ["label", "create", label.name, *to_repo, *details])
-    to_install = _to_install(plan)
+    actions = _actions(run, plan)
     for app in plan.apps:
-        if app in _new_apps(plan):
+        if ("app", app.role) in actions:
             _create_app(run, target, app)
-        if run.may_ask and app in to_install:
+        if ("permissions", app.role) in actions:
+            _add_permissions(run, app)
+        if ("installation", app.role) in actions:
             _install_app(run, app.role)
-    if run.may_ask:
-        for secret in plan.secrets:
-            if _gh_can_ask(secret) and secret.name not in target.existing:
-                _let_gh_ask(run, secret, to_repo)
+    secrets = [s for s in plan.secrets if _gh_can_ask(s) and s.name not in target.existing]
+    if run.may_ask and secrets and _gh_asks(run):
+        for secret in secrets:
+            _let_gh_ask(run, secret, to_repo)
     # Now with the logins of the new Apps.
     run.plan = make_plan(run.plan.options, run.plan.repo, run.plan.release)
     written = init.write_files(run.plan)
@@ -490,7 +513,9 @@ def _create_app(run: _Run, target: TargetRepo, app: App) -> None:
         run.unsure = ("", "")  # The message says what to do about the App.
         raise
     # At once, so that no later run creates this App again.
-    _remember(repo, app.role, {"login": created.bot_login, "client_id": created.client_id})
+    known_app = {"login": created.bot_login, "client_id": created.client_id}
+    known_app |= {"permissions": app.permissions, "installed": False}
+    _remember(repo, app.role, known_app)
     options = _with_app(run.plan.options, app.role, created.bot_login, created.client_id)
     known = replace(app, login=created.bot_login, can_create=False)
     run.plan = replace(
@@ -523,22 +548,53 @@ def _store_app(run: _Run, target: TargetRepo, created: CreatedApp) -> None:
                 ) from None
 
 
+def _add_permissions(run: _Run, app: App) -> None:
+    """GitHub does not let anyone but the user change the permissions of an App."""
+    assert run.plan and app.login
+    repo = run.plan.repo
+    missing = _missing_permissions(run.plan)[app.role]
+    url = f"{repo.apps_url}/{app.login.removesuffix('[bot]')}/permissions"
+    text = (
+        f"\nThe {app.role.title()} App needs more permissions: open {url}\n"
+        f"Set {', '.join(f'{name}: {level}' for name, level in missing.items())}, and save.\n"
+        "If the App is installed, also accept the change there: "
+        f'https://github.com/{repo.full_name}/settings/installations, then "Configure"'
+    )
+    if _open_page(run, url, text):
+        _remember(repo, app.role, {"permissions": app.permissions})
+
+
 def _install_app(run: _Run, role: str) -> None:
     assert run.plan
     repo = run.plan.repo
     login = getattr(run.plan.options, f"{role}_login")
     url = f"https://github.com/apps/{login.removesuffix('[bot]')}/installations/new"
-    run.say(
+    text = (
         f"\nInstall the {role.title()} App: open {url}\n"
         f'Choose "Only select repositories", then {repo.full_name}, and click "Install".\n'
         f"It is then listed at https://github.com/{repo.full_name}/settings/installations"
     )
+    if _open_page(run, url, text):
+        _remember(repo, role, {"installed": True})
+
+
+def _open_page(run: _Run, url: str, text: str) -> bool:
+    """Open a page of GitHub. Return whether the user has done there what `text` says."""
+    run.say(text)
     # In a thread, because some browsers block until they are closed.
     threading.Thread(target=open_browser, args=(url,), daemon=True).start()
-    while answer := run.ask("Press Enter when it is installed (or type: later)"):
+    while answer := run.ask("Press Enter when that is done (or type: later)"):
         if answer.lower() == "later":
-            return
-    _remember(repo, role, {"installed": True})
+            return False
+    return True
+
+
+def _gh_asks(run: _Run) -> bool:
+    """Whether `gh` asks for a secret. If not, it waits for input without hiding it."""
+    if init.run_gh(["config", "get", "prompt"], "").stdout.strip() != "disabled":
+        return True
+    run.say("\n`gh` is set not to ask. To change that: gh config set prompt enabled")
+    return False
 
 
 def _let_gh_ask(run: _Run, secret: init.Setting, to_repo: list[str]) -> None:
@@ -603,9 +659,29 @@ def _remember(repo: Repo, role: str, values: Mapping[str, Any]) -> None:
     temporary.replace(path)
 
 
-def _installed(plan: Plan) -> frozenset[str]:
+def _created(plan: Plan) -> dict[str, dict[str, Any]]:
+    """What is remembered of the Apps in this plan. The user may use others by now."""
+    logins = {app.role: app.login for app in plan.apps}
     known = _remembered(plan.repo)
-    return frozenset(role for role, app in known.items() if app.get("installed"))
+    return {role: app for role, app in known.items() if app["login"] == logins.get(role)}
+
+
+def _missing_permissions(plan: Plan) -> dict[str, dict[str, str]]:
+    """What the Apps lack, by role, for example since the mode is another one."""
+    missing = {}
+    created = _created(plan)
+    for app in plan.apps:
+        has = created.get(app.role, {}).get("permissions", app.permissions)
+        lacks = {k: v for k, v in app.permissions.items() if has.get(k) not in (v, "write")}
+        if lacks:
+            missing[app.role] = lacks
+    return missing
+
+
+def _installed(plan: Plan) -> frozenset[str]:
+    """The Apps that need nothing more from the user."""
+    installed = {role for role, app in _created(plan).items() if app.get("installed")}
+    return frozenset(installed - _missing_permissions(plan).keys())
 
 
 def _recall_apps(options: Options, repo: Repo) -> Options:

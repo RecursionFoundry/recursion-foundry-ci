@@ -10,8 +10,10 @@ import http.client
 import http.server
 import io
 import json
+import os
 import re
 import subprocess
+import sys
 import threading
 import time
 import traceback
@@ -58,7 +60,6 @@ def _isolated(monkeypatch: pytest.MonkeyPatch) -> None:
     def forbidden(*args: Any, **kwargs: Any) -> None:
         raise AssertionError("a test reached the real browser or gh")
 
-    monkeypatch.setattr(app_manifest.webbrowser, "open", forbidden)
     monkeypatch.setattr(app_manifest.subprocess, "run", forbidden)
 
 
@@ -347,7 +348,6 @@ def test_create_app(
     assert (app.role, app.slug, app.client_id) == ("reviewer", "renamed-by-user", "Iv23abc")
     assert app.private_key == KEY
     assert app.bot_login == "renamed-by-user[bot]"
-    assert app.install_url == "https://github.com/apps/renamed-by-user/installations/new"
 
     out, err = capfd.readouterr()
     assert browser.url in out
@@ -517,12 +517,11 @@ def test_existing_app_is_not_replaced(name: str) -> None:
     with pytest.raises(AppManifestError, match=f"already has {name}\\."):
         _create(repo, open_browser=browser)
     assert browser.url == ""
-    assert not repo.has_app("reviewer")
 
 
 def test_open_browser(monkeypatch: pytest.MonkeyPatch) -> None:
     opened: list[str] = []
-    monkeypatch.setattr(app_manifest.webbrowser, "open", opened.append)
+    monkeypatch.setattr(app_manifest.subprocess, "run", lambda args, **_: opened.append(args[-1]))
     for name in ("BROWSER", "DISPLAY", "WAYLAND_DISPLAY"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(app_manifest.sys, "platform", "linux")
@@ -533,6 +532,32 @@ def test_open_browser(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(app_manifest.sys, "platform", "darwin")
     app_manifest.open_browser("mac")
     assert opened == ["display", "mac"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a script as the browser")
+def test_browser_does_not_get_the_output(tmp_path: Path) -> None:
+    """With `--json`, stdout has only the JSON, and it ends when init ends."""
+    browser, log = tmp_path / "browser", tmp_path / "log"
+    browser.write_text(
+        f"#!{sys.executable}\nimport os, sys\nprint('noise')\nprint('noise', file=sys.stderr)\n"
+        f"open({str(log)!r}, 'a').write(f'{{sys.argv[1]}} {{os.getsid(0)}}')\n"
+    )
+    browser.chmod(0o755)
+    # Python must not run a file from the user's repository.
+    (tmp_path / "webbrowser.py").write_text(f"open({str(log)!r}, 'a').write('planted')")
+    code = "from recursion_foundry_ci import app_manifest as a; a.open_browser('http://x.invalid/')"
+    source = str(Path(app_manifest.__file__).parent.parent)
+    with subprocess.Popen(
+        [sys.executable, "-c", f"import sys; sys.path[0] = {source!r}; {code}"],
+        env={**os.environ, "BROWSER": f"{browser} %s"},
+        cwd=tmp_path,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    ) as process:
+        assert process.communicate(timeout=60)[0] == b""
+    url, session = log.read_text().split()
+    # Ctrl-C in the terminal does not reach it.
+    assert url == "http://x.invalid/" and int(session) != os.getsid(0)
 
 
 # ---------------------------------------------------------------------------
@@ -658,7 +683,11 @@ class Gh:
                 raise failure
             return subprocess.CompletedProcess(args, 1, "", failure)
         out = ""
-        if args[0] == "api":
+        if "/actions/organization-" in args[1]:
+            kind = args[1].rpartition("-")[2]
+            assert args[2:] == ["--hostname", "github.com", "--paginate", "--jq", f".{kind}[].name"]
+            out = "".join(f"{name}\n" for name in self.names.get(f"shared_{kind}", []))
+        elif args[0] == "api":
             out = json.dumps(self.repo)
         elif args[1] == "list":
             out = json.dumps([{"name": name} for name in self.names.get(args[0], [])])
@@ -666,14 +695,18 @@ class Gh:
 
 
 def test_check_repo() -> None:
-    gh = Gh(variable=["REVIEWER_APP_CLIENT_ID"], secret=["REVIEWER_APP_PRIVATE_KEY", "X"])
+    gh = Gh(
+        variable=["REVIEWER_APP_CLIENT_ID"],
+        secret=["REVIEWER_APP_PRIVATE_KEY"],
+        shared_variables=["LLM_BASE_URL", "REVIEWER_MODEL"],
+        shared_secrets=["LLM_API_KEY"],
+    )
     repo = check_repo("acme/old-name", run_gh=gh)
-    names = frozenset({"REVIEWER_APP_CLIENT_ID", "REVIEWER_APP_PRIVATE_KEY", "X"})
-    assert repo == TargetRepo("acme/widgets", "acme", True, names)
-    assert repo.has_app("reviewer")
-    assert not repo.has_app("worker")
+    names = {"REVIEWER_APP_CLIENT_ID", "REVIEWER_APP_PRIVATE_KEY", "LLM_BASE_URL"}
+    names |= {"REVIEWER_MODEL", "LLM_API_KEY"}
+    assert repo == TargetRepo("acme/widgets", "acme", True, frozenset(names))
     target = ["--repo", "github.com/acme/widgets", "--json", "name"]
-    assert gh.calls == [
+    assert gh.calls[:3] == [
         (["api", "repos/acme/old-name", "--hostname", "github.com"], ""),
         (["variable", "list", *target], ""),
         (["secret", "list", *target], ""),
@@ -682,8 +715,11 @@ def test_check_repo() -> None:
 
 def test_check_repo_of_a_user() -> None:
     owner = {"login": "mona", "type": "User"}
-    repo = check_repo("mona/widgets", run_gh=Gh(repo={"owner": owner}))
+    gh = Gh(repo={"owner": owner})
+    repo = check_repo("mona/widgets", run_gh=gh)
     assert not repo.is_organization
+    # GitHub answers them with HTTP 422 if there is no organization.
+    assert not any("organization-" in args[1] for args, _ in gh.calls)
     assert repo.apps_url == "https://github.com/settings/apps"
 
 
@@ -706,6 +742,7 @@ def test_check_repo_refuses(repo: dict[str, Any], message: str) -> None:
     [
         ("please run: gh auth login\n", "please run: gh auth login"),
         (FileNotFoundError(2, "No such file or directory"), r"Install it from https://cli\."),
+        ("unknown flag: --json\n\nUsage:  gh variable list [flags]\n", r"too old\. Update it"),
     ],
 )
 def test_check_repo_gh_problems(command: str, failure: Any, message: str) -> None:

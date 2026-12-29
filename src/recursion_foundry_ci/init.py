@@ -65,8 +65,9 @@ UPSTREAM_URL = f"https://github.com/{UPSTREAM}"
 WORKFLOWS_DIR = ".github/workflows"
 CI_GATE = "ci-review-gate.yml"  # W5
 POLLER = "tracker-intake-poll.yml"
-# The only model that the built-in OpenCode configuration knows.
-DEFAULT_MODEL = "litellm/glm-5.3-flash"
+# The provider of the built-in OpenCode configuration, and the model that it declares.
+PROVIDER = "litellm/"
+DEFAULT_MODEL = f"{PROVIDER}glm-5.3-flash"
 # Goes with a command to run. Nothing shows reliably how this was started.
 UVX_HINT = " (after `uvx --from ...`, if you used it)"
 # The documentation calls the workflows W1 to W6.
@@ -159,7 +160,7 @@ class Repo:
     default_branch: str
     private: bool | None = None
     disabled_workflows: frozenset[str] = frozenset()
-    # Names of the repository's Actions variables and secrets.
+    # Names of its Actions variables and secrets, with those that its organization shares.
     existing: frozenset[str] | None = None
     # Names of its labels in lower case, because GitHub ignores the case.
     labels: frozenset[str] | None = None
@@ -320,9 +321,9 @@ def inspect_repo(options: Options, cwd: Path) -> Repo:
     except AppManifestError as exc:
         missing = "" if facts else "whether the repository is public, "
         notes.append(
-            f"Could not ask GitHub: {exc}. So this plan does not know {missing}whether a "
-            "workflow is disabled, and which variables, secrets and labels there are. Without "
-            "this, init only writes files."
+            f"Could not ask GitHub: {str(exc).rstrip('.')}. So this plan does not know {missing}"
+            "whether a workflow is disabled, and which variables, secrets and labels there are. "
+            "Without this, init only writes files."
         )
     else:
         try:
@@ -578,7 +579,8 @@ def variable_values(options: Options) -> dict[str, str]:
         elif name.endswith("_MODEL"):
             pattern, wanted = r"[\w.-]+/[\w./:@-]+", f"provider/model, such as {DEFAULT_MODEL}"
         else:
-            pattern, wanted = r"[\w.]+", "the App's client ID, such as Iv23abc"
+            # A client secret or a token never starts like this.
+            pattern, wanted = r"Iv[\w.]+", "the App's client ID, such as Iv23abc"
         if not re.fullmatch(pattern, value, re.ASCII):
             raise InitError(f"{name} must be {wanted}")
         values[name] = value
@@ -674,7 +676,7 @@ def _plan_app(
     can_create = (
         login is None
         and repo.existing is not None
-        and not names & repo.existing
+        and not names & (repo.existing | variable_values(options).keys())
         and not (repo.root / DEFAULT_CONFIG_FILENAME).exists()
     )
     if login is None:
@@ -874,8 +876,8 @@ def _plan_settings(
         secrets[key] = f"Private key of the {app.role.title()} App, the whole .pem file"
     variables["LLM_BASE_URL"] = "Address of your OpenAI-compatible LLM endpoint"
     model = (
-        f"such as {DEFAULT_MODEL}. If it takes less than 200,000 tokens of context or 32,000 "
-        'of output, see "Choose the model" in the README'
+        f"as {PROVIDER}<its name at your endpoint>. If it takes less than 200,000 tokens of "
+        'context or 32,000 of output, see "Choose the model" in the README'
     )
     variables["REVIEWER_MODEL"] = f"Model for reviews, {model}"
     if options.mode != "review-only":
@@ -1357,8 +1359,8 @@ def steps_left(plan: Plan, installed: frozenset[str] = frozenset()) -> tuple[Ste
         if app.role not in installed:
             text = (
                 f"Install the {title} {slug} on {repo.full_name}, if it is not listed at "
-                f"https://github.com/{repo.full_name}/settings/installations. "
-                f"Its permissions: {permissions}"
+                f"https://github.com/{repo.full_name}/settings/installations. It needs these "
+                f"permissions: {permissions}. To change them: {app_pages[app.role]}/permissions"
             )
             url = f"https://github.com/apps/{slug}/installations/new"
             steps.append(Step("app", app.role, text, url=url))
@@ -1394,7 +1396,9 @@ def steps_left(plan: Plan, installed: frozenset[str] = frozenset()) -> tuple[Ste
         steps.append(Step("secret", setting.name, text, command))
 
     models = {value for name, value in values.items() if name.endswith("_MODEL")}
-    if models - {DEFAULT_MODEL} and not (repo.root / ".opencode").exists():
+    own_model = bool(models - {DEFAULT_MODEL})
+    has_folder = (repo.root / ".opencode").exists()
+    if own_model and not has_folder:
         text = (
             f"The built-in configuration knows only {DEFAULT_MODEL}. For another model, add an "
             '.opencode folder as described under "Choose the model".'
@@ -1404,11 +1408,17 @@ def steps_left(plan: Plan, installed: frozenset[str] = frozenset()) -> tuple[Ste
         steps.append(Step("repository-setting", item.id, item.text, url=item.url))
 
     changed = _changed_paths(repo, *(file.path for file in plan.files))
-    if paths := [f.path for f in plan.files if f.action == "create" or f.path in changed]:
+    paths = [f.path for f in plan.files if f.action == "create" or f.path in changed]
+    if own_model and (not has_folder or _changed_paths(repo, ".opencode")):
+        paths.append(".opencode")
+    if paths:
         text = f"Commit and push the files, open a pull request, and merge it into {repo.default_branch}"
+        start = shlex.quote(f"origin/{repo.default_branch}")
+        # With the paths, `git commit` leaves out what else is staged.
         command = (
-            f"git switch -c set-up-rf-ci && git add {shlex.join(paths)} && "
-            "git commit -m 'Set up recursion-foundry-ci' && git push -u origin set-up-rf-ci"
+            f"git switch -c set-up-rf-ci {start} && git add {shlex.join(paths)} && "
+            f"git commit -m 'Set up recursion-foundry-ci' -- {shlex.join(paths)} && "
+            "git push -u origin set-up-rf-ci"
         )
         steps.append(Step("files", "", text, command))
     text = f"After the files are merged: {_after_merge(plan.options)}"

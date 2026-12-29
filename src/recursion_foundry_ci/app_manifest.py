@@ -26,7 +26,6 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import webbrowser
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -56,7 +55,7 @@ class TargetRepo:
     full_name: str
     owner: str
     is_organization: bool
-    # Names of the repository's Actions variables and secrets.
+    # Names of its Actions variables and secrets, with those that its organization shares.
     existing: frozenset[str]
 
     @property
@@ -64,9 +63,6 @@ class TargetRepo:
         """Settings page that lists the owner's Apps."""
         account = f"organizations/{self.owner}/" if self.is_organization else ""
         return f"https://github.com/{account}settings/apps"
-
-    def has_app(self, role: str) -> bool:
-        return set(setting_names(role)) <= self.existing
 
 
 @dataclass(frozen=True)
@@ -81,11 +77,6 @@ class CreatedApp:
     def bot_login(self) -> str:
         """For `[bots].reviewer_login` or `worker_login`."""
         return f"{self.slug}[bot]"
-
-    @property
-    def install_url(self) -> str:
-        """Where the user has to install the App on the repository."""
-        return f"https://github.com/apps/{self.slug}/installations/new"
 
 
 def app_permissions(mode: str, *, poller: bool = False) -> dict[str, dict[str, str]]:
@@ -165,15 +156,17 @@ def check_repo(full_name: str, *, run_gh: RunGh = run_gh) -> TargetRepo:
     if not re.fullmatch(r"[\w-]+/[\w.-]+", full_name, re.ASCII):
         raise AppManifestError(f"Not a repository in the form owner/name: {full_name!r}")
 
-    def query(*args: str) -> Any:
+    def query(*args: str) -> str:
         result = _gh(run_gh, list(args))
+        if "unknown flag" in result.stderr:
+            raise AppManifestError("This `gh` is too old. Update it: https://cli.github.com")
         if result.returncode:
             raise AppManifestError(
                 f"`gh {' '.join(args[:2])}` failed for {full_name}: {result.stderr.strip()}"
             )
-        return json.loads(result.stdout)
+        return result.stdout
 
-    data = query("api", f"repos/{full_name}", "--hostname", "github.com")
+    data = json.loads(query("api", f"repos/{full_name}", "--hostname", "github.com"))
     full_name = data["full_name"]  # The current name, if the repository was renamed.
     if not data.get("permissions", {}).get("admin"):
         raise AppManifestError(
@@ -184,12 +177,18 @@ def check_repo(full_name: str, *, run_gh: RunGh = run_gh) -> TargetRepo:
     existing = {
         item["name"]
         for kind in ("variable", "secret")
-        for item in query(kind, "list", "--repo", f"github.com/{full_name}", "--json", "name")
+        for item in json.loads(
+            query(kind, "list", "--repo", f"github.com/{full_name}", "--json", "name")
+        )
     }
     owner = data["owner"]
-    return TargetRepo(
-        full_name, owner["login"], owner["type"] == "Organization", frozenset(existing)
-    )
+    is_organization = owner["type"] == "Organization"
+    # For the repository of a user, GitHub answers with an error.
+    for kind in ("variables", "secrets") if is_organization else ():
+        path = f"repos/{full_name}/actions/organization-{kind}"
+        names = ("--paginate", "--jq", f".{kind}[].name")
+        existing.update(query("api", path, "--hostname", "github.com", *names).split())
+    return TargetRepo(full_name, owner["login"], is_organization, frozenset(existing))
 
 
 def open_browser(url: str) -> None:
@@ -198,9 +197,18 @@ def open_browser(url: str) -> None:
         os.environ.get(name) for name in ("BROWSER", "DISPLAY", "WAYLAND_DISPLAY")
     )
     if has_display:
-        # If it fails, the user still has the URL.
-        with contextlib.suppress(webbrowser.Error, OSError):
-            webbrowser.open(url)
+        # A process of its own, because a browser may write to the output that it inherits, and
+        # keep it open. In its own session, because Ctrl-C in this terminal is not for the
+        # browser. If it fails, the user still has the URL.
+        with contextlib.suppress(OSError):
+            subprocess.run(
+                [sys.executable, "-I", "-m", "webbrowser", url],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                check=False,
+            )
 
 
 def create_app(
