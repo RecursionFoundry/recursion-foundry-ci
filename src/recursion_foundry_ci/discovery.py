@@ -50,6 +50,9 @@ class CiDiscovery:
     workflow_names: tuple[str, ...]
     checks: tuple[CheckCandidate, ...]
     unresolved: tuple[UnresolvedItem, ...]
+    # The names of all workflows that run on `pull_request`, also of those that a filter
+    # keeps from some PRs, by file.
+    name_by_file: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -93,7 +96,7 @@ def discover_ci(
     `disabled` holds the names of workflow files to leave out, because GitHub does not
     run them. The files do not show that.
     """
-    names: list[str] = []
+    names: dict[str, str] = {}
     checks: list[CheckCandidate] = []
     unresolved: list[UnresolvedItem] = []
     # Files of the jobs that can report a check on a PR, by check name.
@@ -116,10 +119,12 @@ def discover_ci(
                 f"{len(files)} jobs can report a check named {check.name!r}: {', '.join(files)}"
             )
             unresolved.append(UnresolvedItem(check.workflow_file, check.job_id, reason))
+    partial = {item.workflow_file for item in unresolved if not item.job_id}
     return CiDiscovery(
-        workflow_names=tuple(dict.fromkeys(names)),
+        workflow_names=tuple(dict.fromkeys(n for file, n in names.items() if file not in partial)),
         checks=tuple(check for check in checks if len(reporters[check.name]) == 1),
         unresolved=tuple(unresolved),
+        name_by_file=names,
     )
 
 
@@ -141,7 +146,7 @@ def _read_workflow(
     text: str,
     file: str,
     default_branch: str,
-    names: list[str],
+    names: dict[str, str],
     checks: list[CheckCandidate],
     unresolved: list[UnresolvedItem],
     reporters: defaultdict[str, list[str]],
@@ -158,6 +163,8 @@ def _read_workflow(
         triggers = _read_triggers(workflow["on"])
         reports_on_prs = _may_report_on_prs(triggers)
         if "pull_request" in triggers:
+            if name := workflow_name(text):
+                names[file] = name
             _require_every_pr(_mapping(triggers["pull_request"]), default_branch)
     finally:
         if reports_on_prs:
@@ -171,7 +178,7 @@ def _read_workflow(
     try:
         if "name" not in workflow:
             raise _Unresolved("has no `name`, which W5 needs to find the workflow")
-        names.append(_static_name(workflow["name"]))
+        _static_name(workflow["name"])
     except _Unresolved as exc:
         unresolved.append(UnresolvedItem(file, "", str(exc)))
 
@@ -186,6 +193,11 @@ def _read_workflow(
                 raise _Unresolved(
                     "has a matrix, so its check names depend on the matrix values. Require a "
                     "job with `if: always()` that fails unless this one succeeded"
+                )
+            ignores_failure = job.get("continue-on-error", _Node("false")).inline
+            if ignores_failure.partition("#")[0].strip() != "false":
+                raise _Unresolved(
+                    "has `continue-on-error`: if it fails, the workflow goes on, but its check is red"
                 )
             name = _static_name(job["name"]) if "name" in job else job_id
             checks.append(CheckCandidate(name, file, job_id, _may_be_skipped(job)))

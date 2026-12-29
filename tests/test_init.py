@@ -249,7 +249,8 @@ def test_every_set_up(name: str, repo: Path, monkeypatch: pytest.MonkeyPatch) ->
     before = _tree(repo)
     plan = _plan(*SET_UPS[name])
     assert plan["status"] == "ready"
-    assert _run("--dry-run", *SET_UPS[name])[0] == 0
+    code, out, _ = _run("--dry-run", *SET_UPS[name])
+    assert code == 0 and "uvx --from" in out.splitlines()[-2]
     assert _tree(repo) == before, "--dry-run changed files"
 
     code, out, _ = _run("--json", *SET_UPS[name])
@@ -344,6 +345,24 @@ def test_steps_on_github(name: str, repo: Path) -> None:
         assert ("linear", "Ready for work") in labels
 
 
+@pytest.mark.parametrize("name", SET_UPS)
+def test_the_last_step_starts_the_loop(name: str, repo: Path) -> None:
+    """By default, nothing happens to a PR or an issue without its label."""
+    plan = _plan(*SET_UPS[name])
+    ready = {"full-github": "Ready for work", "full-linear": "Ready for work"}
+    ready["full-jira"] = "ready-for-work"
+    expected = {"ai-pr"} | ({ready[name]} if name in ready else set())
+    if name != "review-only":
+        # There, `ai-pr` alone starts nothing before the next CI run.
+        expected.add("ai-review-requested")
+    assert set(re.findall("`(.+?)`", plan["after_merge"])) == expected
+    assert expected <= {label["name"] for label in plan["labels"]}
+    code, out, _ = _run(*SET_UPS[name])
+    assert code == 0
+    last_step = out[out.index("After the files are merged") :].splitlines()[0]
+    assert all(f"`{label}`" in last_step for label in expected)
+
+
 def test_labels_are_those_of_the_readme() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     pattern = r'^gh label create "(.+?)"\s+--force --color (\w+) --description "(.+)"$'
@@ -379,6 +398,7 @@ def test_json_format(repo: Path) -> None:
         "variables",
         "secrets",
         "repository_settings",
+        "after_merge",
         "notes",
     ]
     assert plan["directory"] == str(repo.resolve())
@@ -433,6 +453,7 @@ def test_open_questions(repo: Path, args: list[str], expected: list[str]) -> Non
     assert all(file["content"] is None for file in plan["files"])
     code, out, _ = _run(*args)
     assert code == 3 and "Nothing was written" in out
+    assert "uvx --from" in out.splitlines()[-2]
     assert _tree(repo) == before
 
     # The command names every option, and its placeholders are no answers.
@@ -488,6 +509,22 @@ def test_checks_are_not_guessed(repo: Path, ci: str | None, candidates: list[str
     assert any("'unit (1)'" in note for note in answered["notes"])
 
 
+def test_jobs_without_a_certain_name_are_named(repo: Path) -> None:
+    """Their checks are no candidates, so nobody would notice that the tests are missing."""
+    (repo / WORKFLOWS / "ci.yml").write_text(_with_jobs(MATRIX), encoding="utf-8")
+
+    def noted(*checks: str) -> bool:
+        plan = _plan(*REVIEWER, *(arg for name in checks for arg in ("--check", name)))
+        return any("ci.yml (unit)" in note for note in plan["notes"])
+
+    assert "ci.yml (unit)" in _plan(*REVIEWER, code=3)["questions"][0]["text"]
+    assert noted("Tests")
+    # This can be the name of such a check.
+    assert not noted("Tests", "unit (1)")
+    (repo / WORKFLOWS / "ci.yml").write_text(_with_jobs(SKIPPED), encoding="utf-8")
+    assert not noted("Tests")
+
+
 def test_ci_workflow_names(repo: Path) -> None:
     standalone = SET_UPS["standalone-review"]
     (repo / WORKFLOWS / "lint.yml").write_text(
@@ -498,9 +535,49 @@ def test_ci_workflow_names(repo: Path) -> None:
     assert _gate(plan)["workflows"] == ["CI", "Lint: all"]
     assert _gate(_plan(*standalone, "--ci-workflow", "CI"))["workflows"] == ["CI"]
 
+    # Each run that ends can cancel a CI fix, so only the required checks count.
+    assert _gate(_plan(*standalone, "--check", "Lint"))["workflows"] == ["Lint: all"]
+    assert _open(_plan(*standalone, "--check", "from-an-app", code=3)) == ["--ci-workflow"]
+    matrix = _with_jobs(MATRIX).replace("CI", "Matrix").replace("Tests", "Other")
+    (repo / WORKFLOWS / "matrix.yml").write_text(matrix, encoding="utf-8")
+    plan = _plan(*standalone, "--check", "Lint", "--check", "unit (1)")
+    assert plan["ci_workflows"] == ["Lint: all", "Matrix"]
+    # The checks decide about the workflows, so they come first.
+    assert _open(_plan(*standalone, code=3)) == ["--check"]
+    (repo / WORKFLOWS / "matrix.yml").unlink()
+
     for name in ("ci.yml", "lint.yml"):
         (repo / WORKFLOWS / name).unlink()
     assert _open(_plan(*standalone, "--check", "x", code=3)) == ["--ci-workflow"]
+
+
+@pytest.mark.parametrize(
+    ("ci", "expected"),
+    [
+        (CI.replace("on: pull_request", "on:\n  pull_request:\n    paths-ignore: [docs]"), ["CI"]),
+        # W5 cannot start after these.
+        (CI.replace("on: pull_request", "on: push"), []),
+        (CI.removeprefix("name: CI\n"), []),
+    ],
+)
+def test_another_workflow_does_not_stand_in_for_ci(
+    repo: Path, ci: str, expected: list[str]
+) -> None:
+    labeler = CI.replace("CI", "Labeler").replace("Tests", "label")
+    (repo / WORKFLOWS / "labeler.yml").write_text(labeler, encoding="utf-8")
+    (repo / WORKFLOWS / "ci.yml").write_text(ci, encoding="utf-8")
+    args = [*SET_UPS["standalone-review"], "--check", "Tests"]
+    plan = _plan(*args, code=0 if expected else 3)
+    assert plan["ci_workflows"] == expected
+    assert _open(plan) == ([] if expected else ["--ci-workflow"])
+
+
+def test_ci_workflow_that_is_not_in_the_files(repo: Path) -> None:
+    def noted(name: str) -> bool:
+        notes = _plan(*SET_UPS["standalone-review"], "--ci-workflow", name)["notes"]
+        return any(repr(name) in note for note in notes)
+
+    assert noted("Cl") and not noted("CI")
 
 
 def _gate(plan: dict[str, Any]) -> dict[str, Any]:
@@ -532,6 +609,35 @@ def test_unusual_names_survive(repo: Path, name: str) -> None:
     # Also as an answer, and in the text.
     assert _plan(*REVIEWER, "--check", name)["checks"]["required"] == [name]
     assert name in _run("--dry-run", *REVIEWER)[1]
+
+
+def test_names_cannot_control_the_terminal(repo: Path) -> None:
+    ci = CI.replace("Tests", '"\\u001b[2JTests\\u202e\\nQuestions"')
+    (repo / WORKFLOWS / "ci.yml").write_text(ci, encoding="utf-8")
+    (repo / WORKFLOWS / "a\x1b[2J.yml").write_text(CI.replace("CI", "x: y"), encoding="utf-8")
+    out = _run("--dry-run", *REVIEWER)[1]
+    assert not re.search("[\x1b\u202e]|^Questions", out, re.M)
+    assert "\\u001b[2JTests\\u202e\\u000aQuestions (ci.yml)" in out and "a\\u001b[2J.yml" in out
+    (repo / WORKFLOWS / "a\x1b[2J.yml").write_text(CI.replace("CI", "PR Approved (W4)"))
+    assert "\x1b" not in _error(*REVIEWER, "--check", "x")
+
+
+def test_output_that_is_not_utf_8(repo: Path) -> None:
+    (repo / WORKFLOWS / "ci.yml").write_text(CI.replace("Tests", "Tests ✅"), encoding="utf-8")
+    raw = io.BytesIO()
+    out = io.TextIOWrapper(raw, encoding="cp1252")
+    assert run_cli(["init", *REVIEWER], stdout=out, stderr=io.StringIO()) == 0
+    out.flush()
+    assert b"Tests \\u2705 (ci.yml)" in raw.getvalue() and b"files are written" in raw.getvalue()
+    assert load_config(repo / CONFIG).checks.required == ("Tests ✅",)
+
+
+def test_files_that_cannot_be_read(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(*args: Any, **kwargs: Any) -> None:
+        raise PermissionError(13, "Permission denied", "ci.yml")
+
+    monkeypatch.setattr(init, "discover_ci", refuse)
+    assert "Permission denied" in _error(*REVIEWER)
 
 
 def test_quote_escapes_what_toml_and_yaml_forbid() -> None:
@@ -686,7 +792,11 @@ def test_what_github_knows(repo: Path, github: FakeGitHub) -> None:
     assert _open(plan) == ["--reviewer-login"]
     assert "set already" in plan["questions"][0]["text"]
     assert plan["repository_settings"][0]["id"] == "allow-pull-request-target"
-    assert "organizations/acme/settings/apps" in _run("--dry-run")[1]
+    assert "organizations/acme/settings/apps" in plan["questions"][0]["text"]
+    # A command for them would replace a value that works.
+    out = _run("--dry-run")[1]
+    assert "REVIEWER_APP_PRIVATE_KEY is set already" in out
+    assert "gh secret set LLM_API_KEY" in out and "set REVIEWER_APP" not in out
 
     github.repo["private"] = True
     ids = [setting["id"] for setting in _plan(*REVIEWER)["repository_settings"]]
@@ -698,23 +808,45 @@ def test_what_github_knows(repo: Path, github: FakeGitHub) -> None:
     assert any("not an admin" in note for note in plan["notes"])
 
 
+def test_fork(repo: Path, github: FakeGitHub) -> None:
+    def notes() -> list[str]:
+        return [note for note in _plan(*REVIEWER)["notes"] if "fork" in note]
+
+    assert notes() == []
+    github.repo |= {"fork": True, "parent": {"full_name": "upstream/widgets"}}
+    (note,) = notes()
+    assert "--repo upstream/widgets" in note
+
+
+def test_each_app_has_its_own_key_file(repo: Path) -> None:
+    out = _run("--dry-run", *SET_UPS["standalone-review"])[1]
+    files = dict(re.findall(r"gh secret set (\w+)_APP_PRIVATE_KEY .* < (\S+)", out))
+    assert files == {
+        "REVIEWER": "path/to/reviewer.private-key.pem",
+        "WORKER": "path/to/worker.private-key.pem",
+    }
+
+
 @pytest.mark.parametrize("installed", [True, False])
 def test_without_github(
     repo: Path, github: FakeGitHub, monkeypatch: pytest.MonkeyPatch, installed: bool
 ) -> None:
     if installed:
-        github.error = "not logged in"
+        github.error = "not logged in\nTry: gh auth login"
     else:
 
         def missing(args: list[str], stdin: str) -> None:
             raise FileNotFoundError(2, "No such file or directory")
 
         monkeypatch.setattr(init, "run_gh", missing)
-    assert "--default-branch" in _error(*REVIEWER)
+    error = _error(*REVIEWER)
+    assert "--default-branch" in error and "Could not ask GitHub" in error
     plan = _plan(*REVIEWER, "--default-branch", "main")
     assert (plan["default_branch"], plan["secrets"][0]["is_set"]) == ("main", None)
     (note,) = (note for note in plan["notes"] if "Could not ask GitHub" in note)
     assert "disabled" in note and "public" in note
+    # The text escapes line breaks that names bring along, but not those of `gh`.
+    assert "u000a" not in _run("--dry-run", *REVIEWER, "--default-branch", "main")[1]
     assert plan["repository_settings"][0]["text"].startswith("If the repository is public")
 
     # A clone knows the default branch too.
@@ -800,6 +932,30 @@ def test_workflows_that_differ_from_the_default_branch(repo: Path) -> None:
     assert _run(*REVIEWER)[0] == 0
     assert note() == []
 
+    # A new workflow on the default branch that this clone does not have yet.
+    (repo / WORKFLOWS / "new.yml").write_text(CI, encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "two")
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    (repo / WORKFLOWS / "new.yml").unlink()
+    # Our own file was deleted so that init writes it again.
+    (repo / WORKFLOWS / "pr-approved.yml").unlink()
+    assert "origin/main: new.yml." in note()[0]
+
+
+def test_sparse_checkout(repo: Path) -> None:
+    (repo / CONFIG).write_text("mine\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "one")
+    # What a sparse checkout does with the files that it leaves out.
+    _git(repo, "update-index", "--skip-worktree", CONFIG)
+    assert "other content" in _error(*REVIEWER)
+    (repo / CONFIG).unlink()
+    assert f"leaves out {CONFIG}" in _error(*REVIEWER)
+    # As our message about files in the way says: commit, delete, start again.
+    _git(repo, "update-index", "--no-skip-worktree", CONFIG)
+    assert _run(*REVIEWER)[0] == 0
+
 
 def test_own_opencode_folder(repo: Path) -> None:
     def noted() -> bool:
@@ -827,7 +983,7 @@ def test_other_content_is_never_replaced(repo: Path, path: str) -> None:
         # With open questions there is nothing to compare it with yet.
         plan = _plan(code=3)
         assert plan["files"][0]["action"] == "exists"
-        assert any(CONFIG in note for note in plan["notes"])
+        assert any(CONFIG in note and "init stops" in note for note in plan["notes"])
 
 
 def test_missing_files_are_added(repo: Path) -> None:

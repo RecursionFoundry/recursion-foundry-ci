@@ -76,8 +76,11 @@ _GITHUB_URL_RE = re.compile(
     r"(?P<repo>[\w-]+/[\w.-]+?)(?:\.git)?/?",
     re.ASCII | re.IGNORECASE,
 )
-# Control characters, and the line breaks that YAML and Python know besides "\n".
-_UNSAFE_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]")
+# Control characters, the line breaks that YAML and Python know besides "\n", and characters
+# that change the direction of text.
+_UNSAFE_CHARS_RE = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff]"
+)
 
 # Color and description of each label, by field of `LabelsConfig`.
 _LABELS = {
@@ -238,6 +241,13 @@ class Plan:
 def inspect_repo(options: Options, cwd: Path) -> Repo:
     """Read the clone that contains `cwd`, and ask GitHub about the repository. Read-only."""
     root = Path(_git(cwd, "rev-parse", "--show-toplevel", problem="This is not a git repository"))
+    paths = (WORKFLOWS_DIR, DEFAULT_CONFIG_FILENAME)
+    tracked = _git(root, "ls-files", "-t", "-z", "--", *paths, problem="Could not list the files")
+    for tag, path in (entry.split(" ", 1) for entry in tracked.split("\0") if entry):
+        if tag == "S" and not (root / path).exists():
+            raise InitError(
+                f"This sparse checkout leaves out {path}. Run `git sparse-checkout disable` first."
+            )
     full_name = options.repo
     if not full_name:
         hint = "Pass --repo owner/name if the repository is on GitHub."
@@ -262,6 +272,11 @@ def inspect_repo(options: Options, cwd: Path) -> Repo:
         facts["apps_url"] = TargetRepo(
             full_name, owner["login"], owner["type"] == "Organization", frozenset()
         ).apps_url
+        if parent := data.get("parent"):
+            notes.append(
+                f"{full_name} is a fork. To set up the original, use --repo {parent['full_name']}. "
+                "In a fork, workflows run only after you enable them in its Actions tab."
+            )
         disabled = _gh_api(
             f"repos/{full_name}/actions/workflows",
             "--paginate",
@@ -287,7 +302,8 @@ def inspect_repo(options: Options, cwd: Path) -> Repo:
         raise InitError(f"The default branch of {full_name} is {default_branch!r}. Check it.")
     default_branch = default_branch or options.default_branch
     if not default_branch:
-        hint = "Pass the default branch of the repository with --default-branch."
+        # Without the default branch, there is no plan that could show the notes.
+        hint = " ".join([*notes, "Pass the default branch with --default-branch."])
         remote_head = _git(root, "rev-parse", "--abbrev-ref", "origin/HEAD", problem=hint)
         default_branch = remote_head.removeprefix("origin/")
     return Repo(root, full_name, default_branch, notes=tuple(notes), **facts)
@@ -364,7 +380,7 @@ def _gh_api(path: str, *args: str) -> str:
     except OSError as exc:
         raise AppManifestError(f"could not run `gh`: {exc.strerror}") from exc
     if result.returncode:
-        raise AppManifestError(f"`gh api {path}`: {result.stderr.strip()}")
+        raise AppManifestError(f"`gh api {path}`: {' '.join(result.stderr.split())}")
     return result.stdout
 
 
@@ -388,15 +404,20 @@ def make_plan(options: Options, repo: Repo, release: Release) -> Plan:
     answers = replace(options, check=_choose_checks(options, ci, questions, notes))
     ci_workflows: tuple[str, ...] = ()
     if has_worker:
-        ci_workflows = options.ci_workflow or ci.workflow_names
-        if not ci_workflows:
-            text = "What is the `name:` of your CI workflow? W5 starts when it has finished."
-            questions.append(Question("ci_workflow", text))
-        elif len(ci_workflows) > 1 and not options.ci_workflow:
-            notes.append(
-                f"W5 starts each time one of these workflows ends: {', '.join(ci_workflows)}. "
-                "To name only some of them, use --ci-workflow."
+        ci_workflows = options.ci_workflow or _find_ci_workflows(ci, answers.check)
+        # While the checks are open, it is too early to ask.
+        if not ci_workflows and answers.check:
+            text = (
+                f"What is the `name:` of your CI workflow? {CI_GATE} starts when it has finished. "
+                "It has to run on `pull_request`."
             )
+            questions.append(Question("ci_workflow", text))
+        for name in options.ci_workflow:
+            if name not in ci.name_by_file.values():
+                notes.append(
+                    f"No workflow file shows a workflow named {name!r} that runs on "
+                    f"`pull_request`. {CI_GATE} starts only after such a workflow."
+                )
 
     apps = tuple(
         _plan_app(role, permissions, options, repo, questions)
@@ -434,8 +455,8 @@ def make_plan(options: Options, repo: Repo, release: Release) -> Plan:
     files = _compare(repo.root, contents)
     if existing := [file.path for file in files if file.action == "exists"]:
         notes.append(
-            f"There already: {', '.join(existing)}. Once no question is open, this is compared "
-            "with the plan. It is never overwritten."
+            f"There already: {', '.join(existing)}. It is never overwritten: if it is not "
+            "exactly what init would write, init stops. To let init write it, commit and delete it."
         )
 
     _add_notes(options, repo, release, ci, notes)
@@ -503,29 +524,53 @@ def _choose_checks(
 ) -> tuple[str, ...]:
     """Return the required checks. Without an answer, only if nothing about them is unclear."""
     found = tuple(check.name for check in ci.checks)
+    unclear: dict[str, list[str]] = {}
+    for item in ci.unresolved:
+        if item.job_id:
+            unclear.setdefault(item.workflow_file, []).append(item.job_id)
+    jobs = ", ".join(f"{file} ({', '.join(ids)})" for file, ids in unclear.items())
     if options.check:
-        for name in dict.fromkeys(options.check):
-            if name not in found:
-                notes.append(
-                    f"No workflow file shows that every PR gets a check named {name!r}. Compare "
-                    "the name with a recent PR: reviews wait for it, and never start if it is wrong."
-                )
+        unknown = [name for name in dict.fromkeys(options.check) if name not in found]
+        for name in unknown:
+            notes.append(
+                f"No workflow file shows that every PR gets a check named {name!r}. Compare "
+                "the name with a recent PR: reviews wait for it, and never start if it is wrong."
+            )
+        if jobs and not unknown:
+            notes.append(
+                f"No check of these jobs is required, so a PR can be approved while they fail: {jobs}"
+            )
         return tuple(dict.fromkeys(options.check))
     if found and not ci.unresolved and not any(check.may_be_skipped for check in ci.checks):
         return found
     text = "Which checks must be green before a review starts? "
     if found:
-        text += (
-            "The workflow files do not settle it, see the list of checks. A recent pull request "
-            "shows the exact names."
-        )
+        text += "The workflow files do not settle it, see the list of checks."
     else:
         text += (
             "No check was found that every PR gets, and the loop needs at least one. Add a CI "
             "workflow that runs on `pull_request`, or name a check."
         )
+    if jobs:
+        text += f" These jobs are not among the checks that were found: {jobs}."
+    if ci.checks or ci.unresolved:
+        text += " A recent pull request shows the exact names."
     questions.append(Question("check", text, found))
     return ()
+
+
+def _find_ci_workflows(ci: CiDiscovery, required: tuple[str, ...]) -> tuple[str, ...]:
+    """Return the workflows that can report the required checks.
+
+    Each run of a listed workflow that ends makes W5 start again, which cancels a CI fix that is
+    still running. So those that only do other things, such as a preview build, are left out.
+    """
+    found = {check.name: check.workflow_file for check in ci.checks}
+    files = {found[name] for name in required if name in found}
+    if not found.keys() >= set(required):
+        # Such as a job in a matrix, or in a workflow with a `paths` filter.
+        files |= {item.workflow_file for item in ci.unresolved}
+    return tuple(dict.fromkeys(n for file, n in ci.name_by_file.items() if file in files))
 
 
 def _plan_app(
@@ -538,11 +583,15 @@ def _plan_app(
     login = getattr(options, f"{role}_login") or None
     has_settings = None if repo.existing is None else set(setting_names(role)) <= repo.existing
     if login is None:
+        place = repo.apps_url or "https://github.com/settings/apps"
         text = f"What is the login of the {role.title()} App? "
         if has_settings:
-            text += "Its variable and secret are set already, so it should exist."
+            text += f"Its variable and secret are set already, so it should be at {place}."
         else:
-            text += "If it does not exist, create it first (see the steps)."
+            text += (
+                f"If it does not exist, create it at {place} with the permissions that this plan "
+                f"lists (how to: {UPSTREAM_URL}#quickstart)."
+            )
         text += " The login is the App's name in its URL plus [bot]."
         questions.append(Question(f"{role}_login", text))
     return App(role, login, permissions, has_settings)
@@ -682,6 +731,22 @@ def _ready_label(options: Options) -> str:
     return "-".join(default.lower().split()) if options.tracker == "jira" else default
 
 
+def _after_merge(options: Options) -> str:
+    """How to start the loop. Without these labels, a finished set-up does nothing."""
+    labels = LabelsConfig()
+    text = f"add the label `{labels.ai_pr}` to each pull request that should be reviewed."
+    if options.mode == "review-only":
+        return text
+    text += (
+        " The review starts when CI has run again. To start it at once, also add "
+        f"`{labels.review_requested}`."
+    )
+    if options.mode == "full":
+        place = "" if options.tracker == "github" else f" in {TRACKERS[options.tracker]}"
+        text = f"add the label `{_ready_label(options)}` to an issue{place}, or {text}"
+    return text
+
+
 def _plan_settings(
     options: Options, repo: Repo, apps: tuple[App, ...]
 ) -> tuple[tuple[Setting, ...], tuple[Setting, ...]]:
@@ -758,9 +823,12 @@ def _add_notes(
     if disabled := sorted(repo.disabled_workflows & present):
         notes.append(f"Left out, because they are disabled on GitHub: {', '.join(disabled)}")
     read = {item.workflow_file for item in (*ci.checks, *ci.unresolved)}
-    if changed := sorted(read & _changed_workflows(repo)):
+    changed = _changed_workflows(repo)
+    # Those that this plan creates may have been deleted for that.
+    missing = {name for name in changed - present if name.endswith((".yml", ".yaml"))}
+    if differs := sorted((read & changed) | (missing - _templates("full").keys())):
         notes.append(
-            f"Not the same as on origin/{repo.default_branch}: {', '.join(changed)}. The checks "
+            f"Not the same as on origin/{repo.default_branch}: {', '.join(differs)}. The checks "
             "above come from your working tree."
         )
     opencode = root / ".opencode"
@@ -771,8 +839,8 @@ def _add_notes(
         )
     if repo.private:
         notes.append(
-            "W6 runs every 30 minutes, and in a private repository GitHub bills each run as at "
-            "least one minute. You can change the `cron` in ai-review-watchdog.yml."
+            "ai-review-watchdog.yml runs every 30 minutes, and in a private repository GitHub "
+            "bills each run as at least one minute. You can change its `cron`."
         )
     if options.mode == "full" and options.hitl in ("slack", "telegram"):
         notes.append(
@@ -827,8 +895,11 @@ def _flow_list(names: tuple[str, ...]) -> str:
 def _quote(text: str) -> str:
     """Quote a string for TOML and for YAML."""
     # Both read JSON's escapes, except for the surrogates that `ensure_ascii` would write.
-    quoted = json.dumps(text, ensure_ascii=False)
-    return _UNSAFE_CHARS_RE.sub(lambda match: f"\\u{ord(match[0]):04x}", quoted)
+    return _escape(json.dumps(text, ensure_ascii=False))
+
+
+def _escape(text: str) -> str:
+    return _UNSAFE_CHARS_RE.sub(lambda match: f"\\u{ord(match[0]):04x}", text)
 
 
 def _render_config(answers: Options, repo: Repo, release: Release) -> str:
@@ -927,7 +998,7 @@ def _compare(root: Path, contents: dict[str, str | None]) -> tuple[PlannedFile, 
         elif name in names or _LOOP_CALL_RE.search(text):
             conflicts[path] = "runs a part of the loop that this set-up does not have"
     if conflicts:
-        listed = "".join(f"\n  {path}: {reason}" for path, reason in conflicts.items())
+        listed = "".join(f"\n  {_escape(path)}: {reason}" for path, reason in conflicts.items())
         raise InitError(
             f"These files are in the way, and init never replaces a file:{listed}\n"
             "To replace them, commit them, delete them and start again. Then `git diff` shows "
@@ -991,7 +1062,7 @@ def run_init(args: argparse.Namespace, out: TextIO) -> int:
     try:
         plan = make_plan(options, inspect_repo(options, Path.cwd()), find_release(options.pin))
         written = () if args.dry_run or plan.questions else write_files(plan)
-    except InitError as exc:
+    except (InitError, OSError, ValueError) as exc:
         if not args.json:
             raise
         out.write(json.dumps({"schema": 1, "status": "error", "error": str(exc)}, indent=2) + "\n")
@@ -1063,6 +1134,7 @@ def to_json(plan: Plan, written: tuple[str, ...] = ()) -> dict[str, Any]:
         "variables": [asdict(variable) for variable in plan.variables],
         "secrets": [asdict(secret) for secret in plan.secrets],
         "repository_settings": [asdict(setting) for setting in plan.repo_settings],
+        "after_merge": f"To start the loop, {_after_merge(plan.options)}",
         "notes": list(plan.notes),
     }
 
@@ -1107,6 +1179,8 @@ def to_text(plan: Plan, written: tuple[str, ...] = (), *, dry_run: bool = True) 
         lines += [f"  {line}".rstrip() for line in config.splitlines()]
 
     lines += ["", *_steps(plan)]
+    # Nothing shows reliably how this was started, and PyPI may have a version without `init`.
+    uvx = " (after `uvx --from ...`, if you used it)"
     if plan.notes:
         lines += ["", "Notes", *(f"  - {note}" for note in plan.notes)]
     if plan.questions:
@@ -1116,15 +1190,20 @@ def to_text(plan: Plan, written: tuple[str, ...] = (), *, dry_run: bool = True) 
             if question.candidates and question.field != "check":
                 lines.append(f"     Possible: {', '.join(question.candidates)}")
             lines.append(f"     Answer with {question.option}")
-        lines += ["", "Nothing was written. Answer the questions, for example with:"]
+        lines += ["", f"Nothing was written. Answer the questions, for example with{uvx}:"]
         lines.append(f"  {next_command(plan)} --dry-run")
     elif written:
-        lines += ["", "The files are written. Do the steps above, then merge the files."]
+        lines += [
+            "",
+            "The files are written. Do the steps above, and merge the files before the last one.",
+        ]
     elif all(file.action == "unchanged" for file in plan.files):
         lines += ["", "All files are there already. Nothing was written."]
     elif dry_run:
-        lines += ["", "Nothing was written. To write the files, run:", f"  {next_command(plan)}"]
-    return "\n".join(lines) + "\n"
+        lines += ["", f"Nothing was written. To write the files, run{uvx}:"]
+        lines.append(f"  {next_command(plan)}")
+    # The names of jobs and files may come from someone else.
+    return "".join(f"{_escape(line)}\n" for line in lines)
 
 
 def _steps(plan: Plan) -> list[str]:
@@ -1139,9 +1218,6 @@ def _steps(plan: Plan) -> list[str]:
             f"  - {app.role.title()} App ({known}), installed on {repo.full_name}, with the",
             f"    permissions {wanted}",
         ]
-    if any(app.login is None for app in plan.apps):
-        place = repo.apps_url or "https://github.com/settings/apps"
-        lines.append(f"    Create Apps at {place}. How to: {UPSTREAM_URL}#quickstart")
     lines.append("  - Labels")
     lines += [
         f"    gh label create {shlex.quote(label.name)} --repo {target} --force "
@@ -1154,11 +1230,15 @@ def _steps(plan: Plan) -> list[str]:
     for kind, settings in (("variable", plan.variables), ("secret", plan.secrets)):
         lines.append(f"  - {kind.title()}s. The commands ask for the value")
         for setting in settings:
-            done = " (set already)" if setting.is_set else ""
+            if setting.is_set:
+                lines.append(f"    {setting.name} is set already")
+                continue
             # The prompt of `gh` takes only one line.
-            source = " < path/to/private-key.pem" if setting.name.endswith("_PRIVATE_KEY") else ""
+            role, is_key, _ = setting.name.partition("_APP_PRIVATE_KEY")
+            source = f" < path/to/{role.lower()}.private-key.pem" if is_key else ""
             lines.append(f"    gh {kind} set {setting.name} --repo {target}{source}")
-            lines.append(f"      {setting.purpose}{done}")
+            lines.append(f"      {setting.purpose}")
     for setting in plan.repo_settings:
         lines += [f"  - {setting.text}", f"    {setting.url}"]
+    lines.append(f"  - After the files are merged: {_after_merge(plan.options)}")
     return lines

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import secrets
@@ -403,7 +404,7 @@ def _build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="NAME",
-        help="Name of a CI workflow that starts W5 (default: all that run on every PR).",
+        help="Name of a CI workflow that starts W5 (default: those with the required checks).",
     )
     p_init.add_argument(
         "--hitl",
@@ -1011,6 +1012,9 @@ def run_cli(
         if args.command == "init":
             if args.config or args.github_output:
                 raise InitError("init does not use --config and --github-output")
+            if isinstance(out, io.TextIOWrapper):
+                # On Windows, a pipe or file may not take every character of a check's name.
+                out.reconfigure(errors="backslashreplace")
             return run_init(args, out)
 
         config = _load_or_default_config(args.config)
