@@ -23,11 +23,15 @@ Next to W5, the `review-only/` file would review PRs twice.
 
 ## Adoption checklist
 
+`rf-ci init` does steps 1, 2 and 4 for you and lists what is left (see the
+[main README](../../README.md#2-wire-into-your-repository)). By hand:
+
 1. Copy the chosen set into your repository's `.github/workflows/`
    **keeping the public filenames** (`tracker-intake-poll.yml` dispatches
    `issue-to-pr.yml` by name, and W6 looks for the files of W3, W4 and W5). In
    `ci-review-gate.yml`, change `workflows: [CI]` to the `name:` of your CI
-   workflow.
+   workflow. GitHub reads it as a pattern: put a `\` before each of
+   `\ * ? + ! [ ]` in the name, and quote it, as in `['C/C\+\+ CI']`.
 2. Check the pin. Every file names one upstream commit twice: the
    `uses: …reusable-*.yml@<SHA>` ref and the matching `control-plane-ref: <SHA>`
    input. Keep both equal, and the same in all files. The templates need

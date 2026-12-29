@@ -22,6 +22,8 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -554,8 +556,8 @@ def test_release_workflow_permissions_are_least_privilege() -> None:
 
 def test_release_smoke_test_runs_for_real_when_uv_is_available() -> None:
     """Best-effort local mirror of the release smoke test: build the wheel and
-    verify bundled-prompt resolution from a clean venv. Skipped when `uv` is
-    unavailable (CI always has it via astral-sh/setup-uv)."""
+    verify bundled-prompt resolution and `rf-ci init` from a clean venv. Skipped when
+    `uv` is unavailable (CI always has it via astral-sh/setup-uv)."""
     uv = shutil.which("uv")
     if uv is None:  # pragma: no cover - local convenience only
         pytest.skip("uv not installed")
@@ -592,6 +594,45 @@ def test_release_smoke_test_runs_for_real_when_uv_is_available() -> None:
             text=True,
         )
         assert "Review pull request #5" in out.read_text(encoding="utf-8")
+
+        # `rf-ci init` needs the caller templates (REC-104).
+        examples = REPO_ROOT / "examples" / "caller-workflows"
+        expected = {
+            f"recursion_foundry_ci/caller_templates/{path.relative_to(examples).as_posix()}"
+            for path in examples.glob("*/*")
+        }
+        (sdist,) = (tmp / "dist").glob("*.tar.gz")
+        with zipfile.ZipFile(wheels[0]) as wheel, tarfile.open(sdist) as source:
+            assert {n for n in wheel.namelist() if "/caller_templates/" in n} == expected
+            in_sdist = {m.name.split("/src/", 1)[-1] for m in source if m.isfile()}
+        assert expected <= in_sdist
+        target = tmp / "target"
+        target.mkdir()
+        subprocess.run(["git", "init", "-q", str(target)], check=True)
+        # Without `gh`, and with a proxy that does not exist, so that nothing is looked up.
+        env = {"PATH": str(tmp / "bin"), "HTTPS_PROXY": "http://127.0.0.1:9"}
+        (tmp / "bin").mkdir()
+        (tmp / "bin" / "git").symlink_to(str(shutil.which("git")))
+        command = [str(rfci), "init", "--json", "--repo", "acme/widgets", "--check", "Tests"]
+        command += ["--default-branch", "main", "--reviewer-login", "acme-reviewer[bot]"]
+        result = subprocess.run(
+            [*command, "--pin", _released_commit()],
+            cwd=target,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert len(list((target / ".github" / "workflows").iterdir())) == 3
+        subprocess.run([str(rfci), "validate-config"], cwd=target, check=True, capture_output=True)
+
+
+def _released_commit() -> str:
+    """The commit that the templates pin."""
+    text = (REPO_ROOT / "examples/caller-workflows/full/pr-approved.yml").read_text("utf-8")
+    match = re.search(r"control-plane-ref: ([0-9a-f]{40})", text)
+    assert match
+    return match[1]
 
 
 # ---------------------------------------------------------------------------

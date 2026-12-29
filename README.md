@@ -43,7 +43,7 @@
 
 `recursion-foundry-ci` is a **fail-closed foundry harness**: GitHub Actions workflows (`W1`–`W6`) and a small engine (`rf-ci`) that run in your own repository. It is not a hosted service and not another coding agent.
 
-It checks pull requests from **any agent**, and from people: Copilot, Claude Code, Codex, Devin, agents started from Linear or Jira (Rovo), or its own worker (`W1`).
+It checks pull requests from **any agent**, and from people: Copilot, Claude Code, Codex, Devin, agents started from Linear or Jira (Rovo), or its own worker (`W1`). PRs from forks are skipped.
 
 - It waits until your required CI checks are green.
 - A separate reviewer agent reads the diff and approves or requests changes.
@@ -190,7 +190,7 @@ Then run `gh variable set RF_CI_REVIEW_UNLABELED_PRS --body true`.
 - **Read [PR admission](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/docs/threat-model.md#which-prs-reach-the-agents-pr_admission) first.** The variable lets W4 run a PR's own workflow files with your secrets.
 - **To find an agent's login**, use `gh api repos/{owner}/{repo}/pulls/<PR number> --jq .user.login`. Some agents open PRs under the account of the person who started them.
 - **Copilot:** by default, GitHub runs CI on its PRs only after someone clicks **Approve and run workflows**. Until then, the review waits, and gives up after 30 minutes.
-- PRs from forks, Dependabot and Renovate are not covered. Drafts are, once they are marked ready.
+- PRs from forks, Dependabot and Renovate are not covered. Drafts are, once they are marked ready and, if you use W5, CI has run again.
 
 What happens after that, and how to restart a review: [Review-only install](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/docs/architecture.md#review-only-install-w2-w4-and-w6-with-only-the-reviewer-app).
 
@@ -419,11 +419,25 @@ per file — which run the workflows **from this upstream repository** via
 .agentic-ci.toml             # your trusted control-plane config (default branch)
 ```
 
-Copy the set you chose: `standalone-review/` (W2–W6, for PRs from any agent or
+From a clone of this repository, `rf-ci init` can write these files and
+`.agentic-ci.toml` for you. It reads your CI workflows, asks about what it cannot
+know, and lists the labels, variables, secrets and Apps you still have to set up. It
+changes nothing on GitHub and never replaces a file. Start with the plan, in your own
+repository:
+
+```bash
+uvx --from ../recursion-foundry-ci rf-ci init --mode standalone-review --dry-run
+```
+
+The other modes are `review-only` and `full`. The plan ends with the options that
+answer its questions. Without `--dry-run`, the same command writes the files.
+
+To do it by hand, copy the set you chose: `standalone-review/` (W2–W6, for PRs from any agent or
 person) or `full/` (also W1 and the poller for Linear or Jira). If you started
 with `review-only/`, replace its files: here W5 requests the reviews, not W2
 itself. In `ci-review-gate.yml`, change `workflows: [CI]` to the `name:` of your
-CI workflow.
+CI workflow. GitHub reads it as a pattern: put a `\` before each of
+`\ * ? + ! [ ]` in the name, and quote it, as in `['C/C\+\+ CI']`.
 
 Every file pins one upstream commit twice, in `uses:` and in
 `control-plane-ref`. Keep both equal, and the same in all files. The reusable
@@ -491,7 +505,7 @@ Create the labels configured under `[labels]` in `.agentic-ci.toml`:
 
 ```bash
 gh label create "Ready for work"             --force --color 0E8A16 --description "Issue is queued for the autonomous loop"
-gh label create "ai-pr"                      --force --color 1D76DB --description "PR opened by the worker agent"
+gh label create "ai-pr"                      --force --color 1D76DB --description "PR is handled by the loop"
 gh label create "ai-review-requested"        --force --color 0F766E --description "Automated review requested (triggers W2)"
 gh label create "ai-review-pending"          --force --color 5B616A --description "Automated review in progress"
 gh label create "ai-approved"                --force --color 15803D --description "Bot approval verified against live head SHA"

@@ -13,12 +13,15 @@ from __future__ import annotations
 import json
 import re
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from recursion_foundry_ci.jira import UrllibJiraClient
 from recursion_foundry_ci.linear import UrllibLinearClient
+
+# How the reason for a workflow with a filter on `pull_request` starts.
+NOT_EVERY_PR = "does not run on every PR"
 
 
 @dataclass(frozen=True)
@@ -50,6 +53,9 @@ class CiDiscovery:
     workflow_names: tuple[str, ...]
     checks: tuple[CheckCandidate, ...]
     unresolved: tuple[UnresolvedItem, ...]
+    # The names of all workflows that run on `pull_request`, also of those that a filter
+    # keeps from some PRs, by file.
+    name_by_file: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -85,15 +91,21 @@ def discover_jira(*, base_url: str, project_key: str) -> TrackerDiscovery:
     return TrackerDiscovery(account_id, states)
 
 
-def discover_ci(repo_root: str | Path, *, default_branch: str = "main") -> CiDiscovery:
-    """Find the CI workflow names and check names of PRs to `default_branch`."""
-    names: list[str] = []
+def discover_ci(
+    repo_root: str | Path, *, default_branch: str = "main", disabled: Collection[str] = ()
+) -> CiDiscovery:
+    """Find the CI workflow names and check names of PRs to `default_branch`.
+
+    `disabled` holds the names of workflow files to leave out, because GitHub does not
+    run them. The files do not show that.
+    """
+    names: dict[str, str] = {}
     checks: list[CheckCandidate] = []
     unresolved: list[UnresolvedItem] = []
     # Files of the jobs that can report a check on a PR, by check name.
     reporters: defaultdict[str, list[str]] = defaultdict(list)
-    for path in sorted(Path(repo_root, ".github", "workflows").glob("*")):
-        if path.suffix not in (".yml", ".yaml") or not path.is_file():
+    for path in workflow_files(repo_root):
+        if path.name in disabled:
             continue
         try:
             text = path.read_text(encoding="utf-8-sig")
@@ -110,18 +122,34 @@ def discover_ci(repo_root: str | Path, *, default_branch: str = "main") -> CiDis
                 f"{len(files)} jobs can report a check named {check.name!r}: {', '.join(files)}"
             )
             unresolved.append(UnresolvedItem(check.workflow_file, check.job_id, reason))
+    partial = {item.workflow_file for item in unresolved if not item.job_id}
     return CiDiscovery(
-        workflow_names=tuple(dict.fromkeys(names)),
+        workflow_names=tuple(dict.fromkeys(n for file, n in names.items() if file not in partial)),
         checks=tuple(check for check in checks if len(reporters[check.name]) == 1),
         unresolved=tuple(unresolved),
+        name_by_file=names,
     )
+
+
+def workflow_files(repo_root: str | Path) -> list[Path]:
+    paths = sorted(Path(repo_root, ".github", "workflows").glob("*"))
+    return [path for path in paths if path.suffix in (".yml", ".yaml") and path.is_file()]
+
+
+def workflow_name(text: str) -> str | None:
+    """Return the `name:` of a workflow, or None if it has none that can be read."""
+    try:
+        workflow = _parse_mapping(_drop_document_start(text.split("\n")))
+        return _static_name(workflow["name"]) if "name" in workflow else None
+    except _Unresolved:
+        return None
 
 
 def _read_workflow(
     text: str,
     file: str,
     default_branch: str,
-    names: list[str],
+    names: dict[str, str],
     checks: list[CheckCandidate],
     unresolved: list[UnresolvedItem],
     reporters: defaultdict[str, list[str]],
@@ -138,6 +166,8 @@ def _read_workflow(
         triggers = _read_triggers(workflow["on"])
         reports_on_prs = _may_report_on_prs(triggers)
         if "pull_request" in triggers:
+            if name := workflow_name(text):
+                names[file] = name
             _require_every_pr(_mapping(triggers["pull_request"]), default_branch)
     finally:
         if reports_on_prs:
@@ -145,13 +175,15 @@ def _read_workflow(
                 reporters[name].append(file)
     if "pull_request" not in triggers:
         if reports_on_prs and "push" in triggers:
-            raise _Unresolved("runs on `push`, but W5 needs CI that runs on `pull_request`")
+            raise _Unresolved(
+                "runs on `push`, but not on `pull_request`, as ci-review-gate.yml needs it"
+            )
         return
 
     try:
         if "name" not in workflow:
-            raise _Unresolved("has no `name`, which W5 needs to find the workflow")
-        names.append(_static_name(workflow["name"]))
+            raise _Unresolved("has no `name`, which ci-review-gate.yml needs to find it")
+        _static_name(workflow["name"])
     except _Unresolved as exc:
         unresolved.append(UnresolvedItem(file, "", str(exc)))
 
@@ -166,6 +198,11 @@ def _read_workflow(
                 raise _Unresolved(
                     "has a matrix, so its check names depend on the matrix values. Require a "
                     "job with `if: always()` that fails unless this one succeeded"
+                )
+            ignores_failure = job.get("continue-on-error", _Node("false")).inline
+            if ignores_failure.partition("#")[0].strip() != "false":
+                raise _Unresolved(
+                    "has `continue-on-error`: if it fails, the workflow goes on, but its check is red"
                 )
             name = _static_name(job["name"]) if "name" in job else job_id
             checks.append(CheckCandidate(name, file, job_id, _may_be_skipped(job)))
@@ -226,13 +263,13 @@ def _require_every_pr(filters: dict[str, _Node], default_branch: str) -> None:
             matching = {default_branch, "**"} | (set() if "/" in default_branch else {"*"})
             if patterns & matching and not any(p.startswith("!") for p in patterns):
                 continue
-        raise _Unresolved(f"does not run on every PR: `pull_request` has a `{key}` filter")
+        raise _Unresolved(f"{NOT_EVERY_PR}: `pull_request` has a `{key}` filter")
 
 
 def _may_be_skipped(job: dict[str, _Node]) -> bool:
     if "if" not in job:
         return "needs" in job
-    condition = "\n".join([job["if"].inline, *_content(job["if"].children)])
+    condition = "\n".join([_COMMENT_RE.sub("", job["if"].inline), *_content(job["if"].children)])
     return condition not in ("always()", "${{ always() }}")
 
 

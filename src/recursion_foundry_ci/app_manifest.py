@@ -66,7 +66,7 @@ class TargetRepo:
         return f"https://github.com/{account}settings/apps"
 
     def has_app(self, role: str) -> bool:
-        return set(_setting_names(role)) <= self.existing
+        return set(setting_names(role)) <= self.existing
 
 
 @dataclass(frozen=True)
@@ -212,7 +212,7 @@ def create_app(
     Pass the result to `store_app` at once. Ctrl-C while waiting raises
     `KeyboardInterrupt`, with the local server closed.
     """
-    client_id_name, key_name = _setting_names(role)
+    client_id_name, key_name = setting_names(role)
     present = sorted(repo.existing & {client_id_name, key_name})
     if present:
         raise AppManifestError(
@@ -251,7 +251,7 @@ def store_app(repo: TargetRepo, app: CreatedApp, *, run_gh: RunGh = run_gh) -> N
     After a `StoreError`, call this again with the same `app` once the cause is fixed.
     When the process ends, the key is gone, and the user has to follow the message.
     """
-    client_id_name, key_name = _setting_names(app.role)
+    client_id_name, key_name = setting_names(app.role)
     target = ["--repo", f"github.com/{repo.full_name}"]
     set_key = ["secret", "set", key_name, *target]
     set_client_id = ["variable", "set", client_id_name, *target, "--body", app.client_id]
@@ -275,7 +275,7 @@ def store_app(repo: TargetRepo, app: CreatedApp, *, run_gh: RunGh = run_gh) -> N
         )
 
 
-def _setting_names(role: str) -> tuple[str, str]:
+def setting_names(role: str) -> tuple[str, str]:
     """Names of the variable and the secret that the workflows read."""
     return f"{role.upper()}_APP_CLIENT_ID", f"{role.upper()}_APP_PRIVATE_KEY"
 

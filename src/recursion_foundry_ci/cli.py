@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import secrets
@@ -14,6 +15,7 @@ from typing import Any, TextIO
 from recursion_foundry_ci.checks import evaluate_checks_live, wait_for_checks
 from recursion_foundry_ci.config import (
     DEFAULT_CONFIG_FILENAME,
+    VALID_HITL_BACKENDS,
     Config,
     ConfigError,
     config_warnings,
@@ -23,6 +25,7 @@ from recursion_foundry_ci.config import (
 )
 from recursion_foundry_ci.github import GitHubAPIError, GitHubClient, UrllibGitHubClient
 from recursion_foundry_ci.hitl import HitlContext, HitlError, create_hitl_backend
+from recursion_foundry_ci.init import MODES, TRACKERS, InitError, run_init
 from recursion_foundry_ci.jira import JiraAPIError
 from recursion_foundry_ci.linear import LinearAPIError
 from recursion_foundry_ci.markers import MARKER_PROTECTED_PATHS_FLAGGED
@@ -342,6 +345,74 @@ def _build_parser() -> argparse.ArgumentParser:
 
     # 1. validate-config
     sub.add_parser("validate-config", help="Validate .agentic-ci.toml and emit parsed JSON.")
+
+    # init
+    p_init = sub.add_parser(
+        "init",
+        help="Plan a set-up in this repository, and write its config and workflow files.",
+        description=(
+            "Writes .agentic-ci.toml and the workflow files, and lists what to set up on GitHub. "
+            "It changes nothing on GitHub and never replaces a file. While a question is open, it "
+            "writes nothing."
+        ),
+        epilog=(
+            "Exit codes: 0 the plan is complete, 1 error, 2 wrong usage, 3 there are open "
+            "questions. Set LINEAR_API_KEY, or JIRA_EMAIL and JIRA_API_TOKEN, to look up the "
+            "worker account and the states."
+        ),
+    )
+    p_init.add_argument("--dry-run", action="store_true", help="Show the plan. Write nothing.")
+    p_init.add_argument("--json", action="store_true", help="Print the plan as JSON.")
+    p_init.add_argument(
+        "--mode",
+        choices=list(MODES),
+        default="review-only",
+        help="What the loop does (default: review-only).",
+    )
+    p_init.add_argument(
+        "--tracker",
+        choices=list(TRACKERS),
+        default="github",
+        help="Where the issues are, for --mode full (default: github).",
+    )
+    p_init.add_argument(
+        "--check",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="A check that must be green before a review. Repeat it for more.",
+    )
+    for option, metavar, text in (
+        ("--reviewer-login", "LOGIN", "Login of the Reviewer App, such as 'acme-reviewer[bot]'."),
+        ("--worker-login", "LOGIN", "Login of the Worker App."),
+        ("--linear-team", "KEY", "Key of the Linear team, such as REC."),
+        ("--jira-url", "URL", "Address of the Jira site."),
+        ("--jira-project", "KEY", "Key of the Jira project, such as PROJ."),
+        ("--worker-account", "ID", "ID of the worker's Linear or Jira account."),
+        (
+            "--state-ready",
+            "NAME",
+            "Linear or Jira state of an issue that goes back into the queue.",
+        ),
+        ("--repo", "OWNER/NAME", "Repository on GitHub (default: from the remote `origin`)."),
+        ("--default-branch", "NAME", "Default branch (default: from GitHub, or `origin/HEAD`)."),
+        ("--pin", "SHA", "Commit of this rf-ci release, if it cannot be looked up."),
+    ):
+        p_init.add_argument(option, default="", metavar=metavar, help=text)
+    p_init.add_argument(
+        "--ci-workflow",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="Name of a CI workflow after which ci-review-gate.yml starts (default: those with "
+        "the required checks). Repeat it for more.",
+    )
+    p_init.add_argument(
+        "--hitl",
+        choices=sorted(VALID_HITL_BACKENDS),
+        default="",
+        help="Where the loop asks questions and sends notices.",
+    )
 
     # 2. preflight-issue
     p_issue = sub.add_parser("preflight-issue", help="Run live-API W1 issue preflight guard.")
@@ -938,6 +1009,12 @@ def run_cli(
             else:
                 out.write(rendered)
             return 0
+
+        if args.command == "init":
+            if isinstance(out, io.TextIOWrapper):
+                # On Windows, a pipe or file may not take every character of a check's name.
+                out.reconfigure(errors="backslashreplace")
+            return run_init(args, out)
 
         config = _load_or_default_config(args.config)
 
@@ -1759,6 +1836,7 @@ def run_cli(
         JiraAPIError,
         PromptRenderError,
         HitlError,
+        InitError,
         WatchdogAllFetchesFailedError,
         ValueError,
         OSError,

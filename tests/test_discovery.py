@@ -244,6 +244,37 @@ def test_job_names_that_are_not_guessed(tmp_path: Path, body: str, reason: str) 
     assert reason in item.reason
 
 
+@pytest.mark.parametrize(
+    ("value", "is_red_when_ignored"),
+    [("true", True), ("${{ inputs.experimental }}", True), ("false # no", False)],
+)
+def test_jobs_whose_failure_the_workflow_ignores(
+    tmp_path: Path, value: str, is_red_when_ignored: bool
+) -> None:
+    """Their check is red all the same, so nobody should require it without knowing."""
+    result = _discover(
+        tmp_path,
+        _job(f"    continue-on-error: {value}\n  other:\n    runs-on: x\n"),
+    )
+    assert _names(result) == (["other"] if is_red_when_ignored else ["test", "other"])
+    assert [item.job_id for item in result.unresolved] == ["test"] * is_red_when_ignored
+
+
+def test_steps_whose_failure_is_ignored(tmp_path: Path) -> None:
+    """There, the job stays green."""
+    steps = "    steps:\n      - run: x\n        continue-on-error: true\n"
+    result = _discover(tmp_path, _job(steps))
+    assert (_names(result), result.unresolved) == (["test"], ())
+
+
+def test_names_of_workflows_that_a_filter_limits(tmp_path: Path) -> None:
+    """W5 can start after them, but nothing says that each PR has them."""
+    filtered = _job("    runs-on: x\n", on="on:\n  pull_request:\n    paths: [src]")
+    pushed = _job("    runs-on: x\n", on="on: push").replace("CI", "Push")
+    result = _discover(tmp_path, filtered, pushed)
+    assert (result.workflow_names, result.name_by_file) == ((), {"w0.yml": "CI"})
+
+
 def test_unnamed_workflow_still_yields_checks(tmp_path: Path) -> None:
     result = _discover(tmp_path, _job("    runs-on: x\n").removeprefix("name: CI\n"))
     assert result.workflow_names == ()
@@ -324,6 +355,8 @@ def test_unusual_whitespace_is_not_interpreted(tmp_path: Path, char: str) -> Non
         ("    runs-on: x\n", False),
         ("    needs: lint\n", True),
         ("    needs: lint\n    if: always()\n", False),
+        ("    needs: lint\n    if: always() # also after a failure\n", False),
+        ("    needs: lint\n    if: success() # not always()\n", True),
         ("    needs: lint\n    if: ${{ always() }}\n", False),
         ("    if: github.event_name == 'push'\n", True),
         ("    if: always()\n      && github.event_name == 'push'\n", True),
