@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import io
 import json
 import re
@@ -10,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from recursion_foundry_ci.checks import wait_for_checks
 from recursion_foundry_ci.cli import run_cli, write_github_outputs
 from recursion_foundry_ci.config import load_config
 from recursion_foundry_ci.github import GitHubAPIError
@@ -585,7 +587,11 @@ def test_cli_w5_ci_gate_budget_and_post_run_subcommands(
     assert budget_data["next_attempt"] == 1
     assert "run_fix=true" in budget_out.read_text(encoding="utf-8")
 
-    # decide-ci-post-run: unchanged SHA with worker success -> escalate
+    # decide-ci-post-run: unchanged SHA with worker success and a red check -> escalate
+    required = load_config(Path(DOGFOOD_CFG)).checks.required
+    fake_client.check_runs["sha-new"] = [
+        {"name": name, "status": "completed", "conclusion": "failure"} for name in required
+    ]
     code, out, err = _invoke(
         [
             "--config",
@@ -607,7 +613,10 @@ def test_cli_w5_ci_gate_budget_and_post_run_subcommands(
     assert post_data["escalate"] is True
     assert post_data["reason"] == "unchanged_head_sha"
 
-    # decide-ci-post-run: head moved -> no escalation
+    # decide-ci-post-run: the worker pushed -> no escalation
+    worker = load_config(Path(DOGFOOD_CFG)).bots.commit_author_email
+    commit = {"sha": "sha-new", "commit": {"committer": {"email": worker}}}
+    fake_client.compares["sha-old", "sha-new"] = {"commits": [commit]}
     code, out, err = _invoke(
         [
             "--config",
@@ -3488,3 +3497,214 @@ def test_cli_validate_config_warnings_leave_outputs_unchanged(
     assert stderr.count("\n") == 1
     assert set(json.loads(stdout)) == {"valid", "config"}
     assert "warning" not in outputs.lower()
+
+
+@pytest.mark.parametrize(
+    ("run_sha", "workflow", "event", "status", "acts"),
+    [
+        ("sha-old", 7, "pull_request", "completed", True),
+        # Its end starts W5 again.
+        ("sha-old", 7, "pull_request", "in_progress", False),
+        ("sha-old", 7, "pull_request", "queued", False),
+        # The end of these does not, as far as W5 knows.
+        ("sha-old", 7, "push", "in_progress", True),
+        ("sha-old", 8, "pull_request", "in_progress", True),
+        ("sha-old", None, "", "", True),
+        ("sha-new", 7, "pull_request", "in_progress", True),
+    ],
+)
+def test_ci_gate_acts_on_the_head_after_ci_of_an_older_commit(
+    fake_client: FakeGitHubClient,
+    run_sha: str,
+    workflow: int | None,
+    event: str,
+    status: str,
+    acts: bool,
+) -> None:
+    """REC-136: that run may have cancelled or replaced the one for the head."""
+    if workflow:
+        run = {"workflow_id": workflow, "event": event, "status": status}
+        fake_client.workflow_runs_by_sha["sha-new"] = [run]
+    args = ["--config", DOGFOOD_CFG, "decide-ci-gate", "--repo", "org/repo", "--pr", "5"]
+    args += ["--run-sha", run_sha, "--preflight-proceed", "true"]
+    args += ["--preflight-head-sha", "sha-new", "--preflight-labels", "[]"]
+    code, out, err = _invoke([*args, "--workflow-id", "7"], client=fake_client)
+    assert code == 0, err
+    gate = json.loads(out)
+    assert gate["process_ci"] is acts and gate["stale_run"] is not acts
+    # An older workflow file passes no workflow, and expects the old answer.
+    code, out, err = _invoke(args, client=fake_client)
+    assert code == 0 and json.loads(out)["process_ci"] is (run_sha == "sha-new")
+
+
+@pytest.mark.parametrize(
+    ("run_sha", "fixes_allowed", "awaiting_fix"),
+    [
+        ("sha-new", "true", False),
+        ("sha-old", "true", True),
+        # A review-only PR never gets the same review twice.
+        ("sha-new", "false", True),
+        ("sha-old", "false", True),
+    ],
+)
+def test_ci_of_an_older_commit_starts_no_second_review(
+    fake_client: FakeGitHubClient, run_sha: str, fixes_allowed: str, awaiting_fix: bool
+) -> None:
+    """W3 may still be working on the review of the head."""
+    fake_client.reviews[5] = [
+        {
+            "id": 1,
+            "user": {"login": load_config(Path(DOGFOOD_CFG)).bots.reviewer_login},
+            "state": "CHANGES_REQUESTED",
+            "commit_id": "sha-new",
+            "submitted_at": "2026-10-01T01:00:00Z",
+        }
+    ]
+    args = ["--config", DOGFOOD_CFG, "decide-ci-gate", "--repo", "org/repo", "--pr", "5"]
+    args += ["--run-sha", run_sha, "--workflow-id", "7", "--preflight-proceed", "true"]
+    args += ["--preflight-head-sha", "sha-new", "--preflight-labels", "[]"]
+    args += ["--preflight-fixes-allowed", fixes_allowed]
+    code, out, err = _invoke(args, client=fake_client)
+    assert code == 0, err
+    assert json.loads(out)["awaiting_fix"] is awaiting_fix
+
+
+@pytest.mark.parametrize(
+    ("status", "email", "check", "expected"),
+    [
+        ("cancelled", None, "failure", "interrupted"),
+        ("success", None, "failure", "escalate"),
+        ("success", None, "success", "interrupted"),
+        ("success", None, None, "none"),
+        ("success", "octocat@example.com", "failure", "interrupted"),
+    ],
+)
+def test_ci_post_run_reads_the_job_status_the_pushes_and_the_checks(
+    fake_client: FakeGitHubClient, status: str, email: str | None, check: str | None, expected: str
+) -> None:
+    required = load_config(Path(DOGFOOD_CFG)).checks.required
+    runs = [{"name": n, "status": "completed", "conclusion": check} for n in required]
+    fake_client.check_runs["old"] = runs if check else []
+    fake_client.prs[5] = {"labels": [], "head": {"sha": "new" if email else "old"}}
+    commit = {"sha": "new", "commit": {"committer": {"email": email}}}
+    fake_client.compares["old", "new"] = {"commits": [commit]}
+    args = ["--config", DOGFOOD_CFG, "decide-ci-post-run", "--repo", "org/repo", "--pr", "5"]
+    args += ["--before-sha", "old", "--worker-outcome", "cancelled", "--job-status", status]
+    code, out, err = _invoke(args, client=fake_client)
+    assert code == 0, err
+    assert json.loads(out)["action"] == expected
+
+
+def test_wait_for_push_and_the_wait_for_checks_end_after_a_push(
+    fake_client: FakeGitHubClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_client.prs[5] = {"head": {"sha": "new"}}
+    commit = {"sha": "new", "commit": {"committer": {"email": "octocat@example.com"}}}
+    fake_client.compares["old", "new"] = {"commits": [commit]}
+    args = ["--config", DOGFOOD_CFG, "wait-for-push", "--repo", "org/repo", "--pr", "5"]
+    code, out, err = _invoke([*args, "--head-sha", "old"], client=fake_client)
+    assert code == 0, err
+    assert json.loads(out) == {"head_sha": "new"}
+    fake_client.check_runs["new"] = [
+        {"name": name, "status": "completed", "conclusion": "success"}
+        for name in load_config(Path(DOGFOOD_CFG)).checks.required
+    ]
+    code, out, err = _invoke([*args, "--head-sha", "new", "--or-green"], client=fake_client)
+    assert code == 0 and json.loads(out) == {"head_sha": "new"}, err
+    fake_client.check_runs.clear()
+
+    now = [0.0]
+    fake_time = functools.partial(
+        wait_for_checks,
+        monotonic=lambda: now[0],
+        sleep=lambda seconds: now.__setitem__(0, now[0] + seconds),
+    )
+    monkeypatch.setattr("recursion_foundry_ci.cli.wait_for_checks", fake_time)
+    args = ["--config", DOGFOOD_CFG, "evaluate-checks", "--repo", "org/repo", "--wait"]
+
+    def waited(*more: str) -> float:
+        now[0] = 0.0
+        assert _invoke([*args, *more], client=fake_client)[0] == 1
+        return now[0]
+
+    assert waited("--ref", "old", "--pr", "5") == 60
+    assert waited("--ref", "new", "--pr", "5") == 1800
+    assert waited("--ref", "old") == 1800
+
+
+@pytest.mark.parametrize(
+    ("run_sha", "states", "already_approved"),
+    [
+        ("sha-old", ["sha-new APPROVED"], True),
+        ("sha-old", ["sha-new CHANGES_REQUESTED", "sha-new APPROVED"], True),
+        # Not the last word, or not about the head.
+        ("sha-old", ["sha-new APPROVED", "sha-new CHANGES_REQUESTED"], False),
+        ("sha-old", ["sha-old APPROVED"], False),
+        ("sha-old", ["sha-new DISMISSED"], False),
+        ("sha-old", [], False),
+        # Somebody re-ran CI of the head, as before.
+        ("sha-new", ["sha-new APPROVED"], False),
+    ],
+)
+def test_ci_of_an_older_commit_starts_no_review_of_an_approved_head(
+    fake_client: FakeGitHubClient, run_sha: str, states: list[str], already_approved: bool
+) -> None:
+    """REC-136: without W4, nothing else tells W5 that the bot has approved the head."""
+    fake_client.reviews[5] = [
+        {
+            "id": i,
+            "user": {"login": load_config(Path(DOGFOOD_CFG)).bots.reviewer_login},
+            "commit_id": state.split()[0],
+            "state": state.split()[1],
+            "submitted_at": f"2026-10-01T0{i}:00:00Z",
+        }
+        for i, state in enumerate(states)
+    ]
+    args = ["--config", DOGFOOD_CFG, "decide-ci-gate", "--repo", "org/repo", "--pr", "5"]
+    args += ["--run-sha", run_sha, "--workflow-id", "7", "--preflight-proceed", "true"]
+    args += ["--preflight-head-sha", "sha-new", "--preflight-labels", "[]"]
+    # Also on a review-only PR.
+    for fixes_allowed in ("true", "false"):
+        more = ["--preflight-fixes-allowed", fixes_allowed]
+        code, out, err = _invoke([*args, *more], client=fake_client)
+        assert code == 0, err
+        gate = json.loads(out)
+        # If a check of the head has failed, W5 still fixes it.
+        assert gate["process_ci"] is True and gate["already_approved"] is already_approved
+
+
+@pytest.mark.parametrize(
+    ("run_sha", "approved", "clears"),
+    [
+        # The commit's date is later than its approval, because a clock is wrong.
+        ("sha-old", "sha-new", False),
+        ("sha-new", "sha-new", True),
+        ("sha-old", "sha-old", True),
+    ],
+)
+def test_ci_of_an_older_commit_leaves_the_approval_of_the_head_alone(
+    fake_client: FakeGitHubClient, run_sha: str, approved: str, clears: bool
+) -> None:
+    """REC-136: W5 would clear `ai-approved` and, with this approval, request no new review."""
+    config = load_config(Path(DOGFOOD_CFG))
+    fake_client.prs[5] = {"head": {"sha": "sha-new"}}
+    fake_client.commits["sha-new"] = {"commit": {"committer": {"date": "2026-10-01T10:15:00Z"}}}
+    fake_client.reviews[5] = [
+        {
+            "id": 1,
+            "user": {"login": config.bots.reviewer_login},
+            "commit_id": approved,
+            "state": "APPROVED",
+            "submitted_at": "2026-10-01T10:10:00Z",
+        }
+    ]
+    label = config.labels.approved
+    args = ["--config", DOGFOOD_CFG, "decide-ci-gate", "--repo", "org/repo", "--pr", "5"]
+    args += ["--run-sha", run_sha, "--workflow-id", "7", "--preflight-proceed", "false"]
+    args += ["--preflight-reason", f"blocked_label:{label}", "--preflight-head-sha", "sha-new"]
+    code, out, err = _invoke([*args, "--preflight-labels", json.dumps([label])], client=fake_client)
+    assert code == 0, err
+    gate = json.loads(out)
+    assert gate["process_ci"] is gate["approved_stale"] is clears
+    # Whoever clears the label also lets a new review start.
+    assert not (clears and gate["already_approved"])

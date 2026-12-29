@@ -178,6 +178,16 @@ def validate_approval_freshness(
     return live_head_sha.strip() == review_commit_id.strip()
 
 
+def approves_commit(reviews: Sequence[dict[str, Any]], reviewer_login: str, sha: str) -> bool:
+    """True if the latest live verdict from `reviewer_login` approves exactly this commit."""
+    verdict = latest_substantive_verdict(reviews, reviewer_login)
+    return (
+        verdict is not None
+        and verdict.state == "APPROVED"
+        and validate_approval_freshness(sha, verdict.commit_id)
+    )
+
+
 def latest_approval(
     reviews: Sequence[dict[str, Any]],
     reviewer_login: str,

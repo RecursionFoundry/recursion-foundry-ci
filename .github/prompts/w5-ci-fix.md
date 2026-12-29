@@ -23,6 +23,7 @@ ${CI_DETAILS}
    ```bash
    git push origin "${BRANCH}"
    ```
+   If the push is rejected because someone else has pushed, stop. Do not pull, rebase or force-push: their commit gets its own CI run and, if needed, its own fix.
 5. Do NOT add `ai-review-requested` or `ai-approved` labels — CI orchestration handles review triggering once checks pass.
 6. Do NOT modify protected paths configured in `.agentic-ci.toml` (`[security].protected_paths`, by default `.github/`, `.opencode/`, `.agentic-ci.toml`). If fixing CI strictly requires protected-path changes, explain the required changes in a PR comment, add `needs-human`, and stop.
 7. If you cannot get checks green after a focused attempt and need human judgment on the root cause:

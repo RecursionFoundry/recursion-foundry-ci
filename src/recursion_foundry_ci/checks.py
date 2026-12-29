@@ -10,6 +10,10 @@ from typing import Any
 from recursion_foundry_ci.config import ChecksConfig
 from recursion_foundry_ci.github import GitHubAPIError, GitHubClient
 
+# How often a wait looks whether its commit is still the newest. `GITHUB_TOKEN` has 1,000
+# requests per hour for the whole repository.
+HEAD_POLL_SECONDS = 60
+
 
 @dataclass(frozen=True)
 class SingleCheckStatus:
@@ -344,18 +348,25 @@ def wait_for_checks(
     ref: str,
     checks_config: ChecksConfig,
     *,
+    is_outdated: Callable[[], bool] | None = None,
     monotonic: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> CheckEvaluation:
     """Poll paginated check-runs until all required checks pass, any fails, or timeout expires.
 
     Matches W2's wait-for-CI behavior: fails fast as soon as any required check completes
-    with a non-green conclusion instead of burning the rest of the timeout.
+    with a non-green conclusion instead of burning the rest of the timeout. Also ends once
+    `is_outdated` says that nobody needs the result any more.
     """
     deadline = monotonic() + checks_config.poll_timeout_seconds
+    next_head_poll = monotonic() + HEAD_POLL_SECONDS
     while True:
+        outdated = False
         try:
             evaluation = evaluate_checks_live(client, repo, ref, checks_config)
+            if is_outdated is not None and monotonic() >= next_head_poll:
+                next_head_poll = monotonic() + HEAD_POLL_SECONDS
+                outdated = is_outdated()
         except GitHubAPIError as exc:
             # A network or server error must not end a long wait. Asking again does not help
             # against a missing permission, and GitHub forbids it after a rate limit.
@@ -364,7 +375,7 @@ def wait_for_checks(
             if not is_transient or now >= deadline:
                 raise
         else:
-            if evaluation.any_failed or evaluation.all_green:
+            if evaluation.any_failed or evaluation.all_green or outdated:
                 return evaluation
             now = monotonic()
             if now >= deadline:

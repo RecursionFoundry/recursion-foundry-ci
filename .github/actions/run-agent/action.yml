@@ -166,6 +166,19 @@ inputs:
   pr-url:
     description: Optional PR or issue URL attached to HITL notifications.
     default: ''
+  stop-on-push-to-pr:
+    description: >-
+      Optional pull request number. Stops the agent when somebody other than the
+      worker pushes to this PR. Needs head-sha.
+    default: ''
+  head-sha:
+    description: Head of that PR when the agent starts.
+    default: ''
+  stop-on-green-checks:
+    description: >-
+      Set to 'true' to stop the agent also once the required checks of head-sha are
+      green. Needs stop-on-push-to-pr.
+    default: ''
   tailscale-oauth-client-id:
     description: >-
       Optional Tailscale OAuth client id (passed by the caller). Empty disables
@@ -541,6 +554,9 @@ runs:
         TELEGRAM_CHAT_ID: ${{ inputs.telegram-chat-id }}
         HITL_WEBHOOK_URL: ${{ inputs.hitl-webhook-url }}
         PR_URL: ${{ inputs.pr-url }}
+        RF_CI_STOP_ON_PUSH_TO_PR: ${{ inputs.stop-on-push-to-pr }}
+        RF_CI_HEAD_SHA: ${{ inputs.head-sha }}
+        RF_CI_STOP_ON_GREEN_CHECKS: ${{ inputs.stop-on-green-checks }}
       run: |
         set -euo pipefail
 
@@ -579,6 +595,35 @@ runs:
         fi
 
         PROMPT_CONTENT="$(cat "$RF_CI_PROMPT_FILE")"
+
+        # If this fails, for example because the App token has expired after an hour, the
+        # agent runs on. Its own pushes fail then too.
+        stop_on_push() {
+          trap 'kill $(jobs -p) 2>/dev/null; exit 0' TERM
+          local args=(--pr "$RF_CI_STOP_ON_PUSH_TO_PR" --head-sha "$RF_CI_HEAD_SHA")
+          local reason="Someone else pushed to PR #${RF_CI_STOP_ON_PUSH_TO_PR}"
+          if [ "$RF_CI_STOP_ON_GREEN_CHECKS" = "true" ]; then
+            args+=(--or-green)
+            reason+=" or its required checks turned green"
+          fi
+          rf-ci wait-for-push "${args[@]}" >/dev/null &
+          wait $! || exit 0
+          # The agent may not have started yet. Without /proc it is not found, and runs on.
+          while kill -0 $$ 2>/dev/null; do
+            for pid in $(cat "/proc/$$/task/$$/children" 2>/dev/null); do
+              if [ "$(cat "/proc/${pid}/comm" 2>/dev/null)" = timeout ]; then
+                echo "::notice::${reason}, so the agent is stopped."
+                kill "$pid"
+                exit 0
+              fi
+            done
+            sleep 1
+          done
+        }
+        if [ -n "$RF_CI_STOP_ON_PUSH_TO_PR" ]; then
+          stop_on_push &
+          trap 'kill '"$!"' 2>/dev/null || true' EXIT
+        fi
 
         case "$RF_CI_RUNTIME" in
           opencode)

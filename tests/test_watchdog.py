@@ -19,6 +19,7 @@ from recursion_foundry_ci.linear import LinearAPIError
 from recursion_foundry_ci.markers import (
     MARKER_MIRROR_NEEDS_HUMAN,
     MARKER_MIRROR_REQUEUED,
+    MARKER_TEST_FIX_ATTEMPT,
     MARKER_WATCHDOG_FLAGGED,
 )
 from recursion_foundry_ci.preflight import check_pr_preflight
@@ -2523,3 +2524,28 @@ def test_watchdog_never_waits_for_the_worker_bot(
     fake_client.reviews[1] = reviews
     report = run_watchdog_scan(fake_client, "org/repo", sample_config, now=NOW)
     assert report.flagged_prs == (1,)
+
+
+@pytest.mark.parametrize(
+    ("minutes_ago", "author", "active"),
+    [(100, "github-actions[bot]", True), (200, "github-actions[bot]", False), (100, "x", False)],
+)
+def test_watchdog_leaves_a_pr_alone_while_w5_fixes_ci(
+    fake_client: FakeGitHubClient,
+    sample_config: Config,
+    minutes_ago: int,
+    author: str,
+    active: bool,
+) -> None:
+    """REC-136: W5 waits for its previous run, so CI can be over for hours when a fix starts."""
+    fake_client.prs[1] = _open_pr(1, "ai-pr")
+    fake_client.comments[1] = [
+        {
+            "body": f"{MARKER_TEST_FIX_ATTEMPT}\nStarting",
+            "user": {"login": author},
+            "created_at": (NOW - timedelta(minutes=minutes_ago)).isoformat(),
+        }
+    ]
+    report = run_watchdog_scan(fake_client, "org/repo", sample_config, now=NOW)
+    assert report.flagged_prs == (() if active else (1,))
+    assert ("ci_fix=True" in report.candidates[0].reason) is active

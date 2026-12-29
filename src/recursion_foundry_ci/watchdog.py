@@ -14,6 +14,7 @@ from recursion_foundry_ci.github import GitHubAPIError, GitHubClient
 from recursion_foundry_ci.markers import (
     MARKER_MIRROR_NEEDS_HUMAN,
     MARKER_MIRROR_REQUEUED,
+    MARKER_TEST_FIX_ATTEMPT,
     MARKER_WATCHDOG_FLAGGED,
     ORCHESTRATION_LOGIN,
     count_marker,
@@ -686,7 +687,23 @@ def evaluate_watchdog_candidate(
         pr_data.get("updatedAt") or pr_data.get("updated_at"), cutoff
     )
 
-    if runs_active or checks_active or events_active or approval_active or update_active:
+    # W5 may have waited for its previous run to end, so CI can be over for a while when
+    # it starts a fix.
+    fix_active = _is_after_cutoff(
+        latest_marker_timestamp(
+            comments, MARKER_TEST_FIX_ATTEMPT, author_login=ORCHESTRATION_LOGIN
+        ),
+        cutoff,
+    )
+
+    if (
+        runs_active
+        or checks_active
+        or events_active
+        or approval_active
+        or update_active
+        or fix_active
+    ):
         return WatchdogCandidateEvaluation(
             pr_number=pr_number,
             branch=branch,
@@ -699,6 +716,7 @@ def evaluate_watchdog_candidate(
                 f"checks={checks_active},label_events={events_active}"
                 f"{',approval=True' if approval_active else ''}"
                 f"{',pr_updated=True' if update_active else ''}"
+                f"{',ci_fix=True' if fix_active else ''}"
             ),
             head_sha=head_sha,
             labels=labels,

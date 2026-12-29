@@ -35,6 +35,7 @@ import re
 import stat
 import subprocess
 import sys
+import time
 import venv
 import zipfile
 from pathlib import Path
@@ -1158,3 +1159,123 @@ def test_run_agent_checks_the_model_before_the_agent_starts() -> None:
     # A failed step stops the action unless a later one asks to run anyway.
     assert "continue-on-error" not in steps[prepare]
     assert "if" not in steps[names.index("Execute agent runtime")]
+
+
+# ---------------------------------------------------------------------------
+# Stopping the agent when somebody else pushes (REC-136)
+# ---------------------------------------------------------------------------
+
+
+def _run_agent_step(
+    tmp_path: Path,
+    rf_ci: str,
+    agent: str,
+    *,
+    pr: str = "7",
+    runtime: str = "custom-command",
+    proc: str = "/proc",
+    or_green: str = "",
+) -> tuple[int, str, float]:
+    """Run the real step with `agent` as the command. `rf_ci` is what the stub does."""
+    step = _get_step(_load_action(RUN_AGENT_ACTION_PATH), "Execute agent runtime")
+    (tmp_path / "prompt").write_text("Fix it", encoding="utf-8")
+    stub = tmp_path / "rf-ci"
+    stub.write_text(f'#!/bin/bash\necho "$*" >> "{tmp_path}/calls"\n{rf_ci}\n', encoding="utf-8")
+    stub.chmod(0o755)
+    env = dict.fromkeys(step["env"], "") | {
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "RF_CI_RUNTIME": runtime,
+        "OPENCODE_VERSION": "1",
+        "RF_CI_CUSTOM_COMMAND": agent,
+        "RF_CI_TIMEOUT_MINUTES": "1",
+        "RF_CI_PROMPT_FILE": str(tmp_path / "prompt"),
+        "RF_CI_HITL_BACKEND": "noop",
+        "RF_CI_STOP_ON_PUSH_TO_PR": pr,
+        "RF_CI_HEAD_SHA": "sha-1",
+        "RF_CI_STOP_ON_GREEN_CHECKS": or_green,
+    }
+    started = time.monotonic()
+    # Reading the output to its end also shows that no process is left behind.
+    result = subprocess.run(
+        ["bash", "-c", step["run"].replace("/proc", proc)],
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+    return result.returncode, result.stdout, time.monotonic() - started
+
+
+@pytest.mark.parametrize("delay", ["0", "0.5"])
+def test_run_agent_stops_the_agent_after_a_push(tmp_path: Path, delay: str) -> None:
+    # The agent's own children must end too.
+    agent = "sleep 40 & sleep 40; touch finished"
+    code, out, seconds = _run_agent_step(tmp_path, f"sleep {delay}", agent)
+    assert code != 0 and seconds < 20
+    assert "::notice::Someone else pushed to PR #7" in out
+    assert not (tmp_path / "finished").exists()
+    calls = (tmp_path / "calls").read_text(encoding="utf-8")
+    assert calls == "wait-for-push --pr 7 --head-sha sha-1\n"
+
+
+def test_run_agent_stops_the_agent_after_green_checks_if_asked_to(tmp_path: Path) -> None:
+    code, out, seconds = _run_agent_step(tmp_path, "", "sleep 40", or_green="true")
+    assert code != 0 and seconds < 20
+    assert "PR #7 or its required checks turned green, so the agent is stopped." in out
+    calls = (tmp_path / "calls").read_text(encoding="utf-8")
+    assert calls == "wait-for-push --pr 7 --head-sha sha-1 --or-green\n"
+
+
+def test_run_agent_stops_an_agent_that_has_not_started_yet(tmp_path: Path) -> None:
+    opencode = tmp_path / "opencode"
+    opencode.write_text(
+        '#!/bin/bash\nif [ "$1" = --version ]; then sleep 1.5; echo "opencode v1"; exit; fi\n'
+        "sleep 40; touch finished\n",
+        encoding="utf-8",
+    )
+    opencode.chmod(0o755)
+    code, out, seconds = _run_agent_step(tmp_path, "exit 0", "", runtime="opencode")
+    assert code != 0 and seconds < 20 and "so the agent is stopped" in out
+
+
+def test_run_agent_lets_the_agent_finish_without_a_push(tmp_path: Path) -> None:
+    # Nobody pushes. The waiting process must not outlive the agent.
+    code, out, seconds = _run_agent_step(tmp_path, "exec sleep 40", "sleep 0.5; echo done")
+    assert (code, out) == (0, "done\n") and seconds < 20
+    # The exit code is still the agent's.
+    assert _run_agent_step(tmp_path, "exec sleep 40", "exit 3")[0] == 3
+    # The check fails, for example because the token has expired.
+    code, out, _ = _run_agent_step(tmp_path, "exit 1", "sleep 0.5; echo done")
+    assert (code, out) == (0, "done\n")
+
+
+def test_run_agent_does_not_claim_to_have_stopped_an_agent_it_cannot_find(tmp_path: Path) -> None:
+    code, out, seconds = _run_agent_step(tmp_path, "", "sleep 2; echo done", proc="/missing")
+    assert (code, out) == (0, "done\n") and seconds < 20
+
+
+@pytest.mark.parametrize("agent", ["exit 0", "exit 3", "kill -9 $$", "kill $$"])
+def test_run_agent_keeps_the_exit_code_of_the_agent(tmp_path: Path, agent: str) -> None:
+    codes = [
+        _run_agent_step(tmp_path, "exec sleep 40", agent, pr="")[0],
+        _run_agent_step(tmp_path, "exec sleep 40", agent)[0],
+        _run_agent_step(tmp_path, "exit 1", agent)[0],
+    ]
+    assert codes == [{"exit 0": 0, "exit 3": 3, "kill -9 $$": 137, "kill $$": 143}[agent]] * 3
+
+
+def test_run_agent_gives_the_watcher_the_environment_of_the_agent(tmp_path: Path) -> None:
+    """So neither sees a credential that the other does not have."""
+    dump = f"env | grep -v '^_=\\|^SHLVL=' | sort > '{tmp_path}/%s'"
+    _run_agent_step(tmp_path, f"{dump % 'watcher'}; exec sleep 40", f"{dump % 'agent'}; sleep 1")
+    agent, watcher = ((tmp_path / name).read_text() for name in ("agent", "watcher"))
+    assert agent == watcher and "RF_CI_HEAD_SHA=sha-1" in agent
+    assert not re.search("^(GITHUB_OUTPUT|GITHUB_ENV|SLACK_BOT_TOKEN)=", watcher, re.M)
+
+
+def test_run_agent_watches_only_if_asked_to(tmp_path: Path) -> None:
+    assert _run_agent_step(tmp_path, "", "sleep 0.5; echo done", pr="")[:2] == (0, "done\n")
+    assert not (tmp_path / "calls").exists()
+    inputs = _load_action(RUN_AGENT_ACTION_PATH)["inputs"]
+    names = ("stop-on-push-to-pr", "head-sha", "stop-on-green-checks")
+    assert [inputs[name]["default"] for name in names] == ["", "", ""]

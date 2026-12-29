@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -18,12 +18,14 @@ from recursion_foundry_ci.markers import (
     MARKER_REVIEW_ESCALATED,
     MARKER_TEST_FIX_ATTEMPT,
     MARKER_TEST_FIX_ESCALATED,
+    MARKER_TEST_FIX_INTERRUPTED,
     ORCHESTRATION_LOGIN,
     count_marker,
     extract_post_marker_section,
     latest_marker_comment,
     latest_marker_timestamp,
 )
+from recursion_foundry_ci.pushes import NO_PUSHES, Pushes
 from recursion_foundry_ci.reviews import parse_iso8601_utc
 
 # Canonical Linear issue identifier: uppercase team key (Linear team keys match
@@ -435,7 +437,7 @@ def decide_noop_round_recovery(
 
 @dataclass(frozen=True)
 class CiRemediationDecision:
-    action: str  # "run_fix" | "escalate" | "none"
+    action: str  # "run_fix" | "escalate" | "interrupted" | "none"
     reason: str
     prior_attempts: int
     next_attempt: int
@@ -449,12 +451,27 @@ class CiRemediationDecision:
             "reason": self.reason,
             "run_fix": self.action == "run_fix",
             "escalate": self.action == "escalate",
+            "interrupted": self.action == "interrupted",
             "prior_attempts": self.prior_attempts,
             "next_attempt": self.next_attempt,
             "max_retries": self.max_retries,
             "already_escalated": self.already_escalated,
             "marker": self.marker,
         }
+
+
+def _count_ci_fix_attempts(comments: Sequence[dict[str, Any]], max_retries: int) -> int:
+    """Attempts that use up the budget.
+
+    An interrupted attempt, which was cut short before it pushed anything, does not, but
+    at most `max_retries` of them are free. So whatever happens, W5 starts the worker at
+    most `2 * max_retries` times per PR.
+    """
+    started, interrupted = (
+        count_marker(comments, marker, author_login=ORCHESTRATION_LOGIN)
+        for marker in (MARKER_TEST_FIX_ATTEMPT, MARKER_TEST_FIX_INTERRUPTED)
+    )
+    return max(0, started - min(interrupted, max_retries))
 
 
 def decide_ci_remediation_budget(
@@ -466,9 +483,7 @@ def decide_ci_remediation_budget(
     Budget markers are counted ONLY when authored by the workflow orchestration
     identity (`github-actions[bot]`); spoofed markers from other accounts are ignored.
     """
-    prior_attempts = count_marker(
-        comments, MARKER_TEST_FIX_ATTEMPT, author_login=ORCHESTRATION_LOGIN
-    )
+    prior_attempts = _count_ci_fix_attempts(comments, max_retries)
     already_escalated = (
         count_marker(comments, MARKER_TEST_FIX_ESCALATED, author_login=ORCHESTRATION_LOGIN) > 0
     )
@@ -529,17 +544,60 @@ def decide_ci_remediation_post_run(
     live_labels: Sequence[str],
     comments: Sequence[dict[str, Any]],
     config: Config,
+    evaluate_head: Callable[[], CheckEvaluation],
+    pushes: Pushes = NO_PUSHES,
+    job_cancelled: bool = False,
 ) -> CiRemediationDecision:
-    """W5 post-fix escalation check: escalate if worker failed OR pushed nothing (unchanged SHA)."""
-    prior_attempts = count_marker(
-        comments, MARKER_TEST_FIX_ATTEMPT, author_login=ORCHESTRATION_LOGIN
-    )
+    """W5 post-fix escalation check: escalate if worker failed OR pushed nothing (unchanged SHA).
+
+    If somebody else pushed (`pushes.superseded`) or the job was cancelled, nobody has to
+    take over: the new commit, or the run that comes next, gets a fix of its own. The same
+    goes if no required check of the head has failed: somebody re-ran CI, or the worker
+    failed after its push. `evaluate_head` is called only if that matters. If any of this
+    kept the worker from pushing, the attempt was `interrupted`.
+    """
+    outcome = worker_outcome.strip().lower()
+    prior_attempts = _count_ci_fix_attempts(comments, config.limits.ci_fix_retries)
     already_escalated = (
         count_marker(comments, MARKER_TEST_FIX_ESCALATED, author_login=ORCHESTRATION_LOGIN) > 0
     )
     has_needs_human = config.labels.needs_human in set(live_labels)
 
-    if worker_outcome.strip().lower() != "success":
+    if pushes.superseded or job_cancelled:
+        # A worker that had ended by itself before the cancellation has used its attempt,
+        # unless the checks are green: then `wait-for-push` has stopped it.
+        interrupted = not pushes.by_worker and (
+            pushes.superseded or outcome in ("cancelled", "skipped") or evaluate_head().all_green
+        )
+        return CiRemediationDecision(
+            action="interrupted" if interrupted else "none",
+            reason="superseded" if pushes.superseded else "job_cancelled",
+            prior_attempts=prior_attempts,
+            next_attempt=prior_attempts,
+            max_retries=config.limits.ci_fix_retries,
+            already_escalated=already_escalated,
+            marker=MARKER_TEST_FIX_INTERRUPTED if interrupted else "",
+        )
+
+    failed = outcome != "success"
+    unchanged = after_sha == before_sha
+    if failed or (unchanged and not has_needs_human):
+        checks = evaluate_head()
+        if not checks.any_failed:
+            # Nothing was left to fix. `wait-for-push` stops the worker then, which may end
+            # with any exit code.
+            interrupted = unchanged and checks.all_green
+            return CiRemediationDecision(
+                action="interrupted" if interrupted else "none",
+                reason="checks_green" if checks.all_green else "checks_not_failed",
+                prior_attempts=prior_attempts,
+                next_attempt=prior_attempts,
+                max_retries=config.limits.ci_fix_retries,
+                already_escalated=already_escalated,
+                marker=MARKER_TEST_FIX_INTERRUPTED if interrupted else "",
+            )
+
+    if failed:
         return CiRemediationDecision(
             action="escalate",
             reason=f"worker_outcome:{worker_outcome}",
@@ -550,7 +608,7 @@ def decide_ci_remediation_post_run(
             marker=MARKER_TEST_FIX_ESCALATED,
         )
 
-    if after_sha == before_sha and not has_needs_human:
+    if unchanged and not has_needs_human:
         return CiRemediationDecision(
             action="escalate",
             reason="unchanged_head_sha",
