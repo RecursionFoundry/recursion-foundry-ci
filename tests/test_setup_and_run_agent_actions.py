@@ -872,6 +872,7 @@ def test_run_agent_prepare_opencode_config_precedence_and_fail_closed(tmp_path: 
             "CP_DIR": str(cp_dir),
             "AGENT_NAME": "reviewer",
             "INPUT_OPENCODE_VERSION": "",
+            "MODEL": "litellm/gpt-5",
             "GITHUB_ACTION_PATH": str(action_path),
             "GITHUB_OUTPUT": str(gh_out),
             "GITHUB_ENV": str(gh_env),
@@ -890,7 +891,7 @@ def test_run_agent_prepare_opencode_config_precedence_and_fail_closed(tmp_path: 
     (cp_dir / ".github" / "opencode-version").write_text("9.9.9\n", encoding="utf-8")
     (cp_dir / ".opencode").mkdir(parents=True)
     (cp_dir / ".opencode" / "opencode.ci.template.json").write_text(
-        '{"default_agent": "${DEFAULT_AGENT}", "source": "caller"}\n',
+        '{"default_agent": "${DEFAULT_AGENT}", "source": "caller", "providers": {"litellm": {}}}\n',
         encoding="utf-8",
     )
     gh_out_2 = tmp_path / "gh_out_2.txt"
@@ -903,6 +904,7 @@ def test_run_agent_prepare_opencode_config_precedence_and_fail_closed(tmp_path: 
             "CP_DIR": str(cp_dir),
             "AGENT_NAME": "worker",
             "INPUT_OPENCODE_VERSION": "",
+            "MODEL": "litellm/gpt-5",
             "GITHUB_ACTION_PATH": str(action_path),
             "GITHUB_OUTPUT": str(gh_out_2),
             "GITHUB_ENV": str(gh_env_2),
@@ -912,7 +914,7 @@ def test_run_agent_prepare_opencode_config_precedence_and_fail_closed(tmp_path: 
     assert res_cp.returncode == 0, res_cp.stderr
     assert gh_out_2.read_text(encoding="utf-8").strip() == "version=9.9.9"
     cfg_2 = json.loads(gh_env_2.read_text(encoding="utf-8").splitlines()[1])
-    assert cfg_2 == {"default_agent": "worker", "source": "caller"}
+    assert (cfg_2["default_agent"], cfg_2["source"]) == ("worker", "caller")
 
     # 3. Explicit opencode-version input wins over control-plane file.
     gh_out_3 = tmp_path / "gh_out_3.txt"
@@ -925,6 +927,7 @@ def test_run_agent_prepare_opencode_config_precedence_and_fail_closed(tmp_path: 
             "CP_DIR": str(cp_dir),
             "AGENT_NAME": "worker",
             "INPUT_OPENCODE_VERSION": "3.1.4",
+            "MODEL": "litellm/gpt-5",
             "GITHUB_ACTION_PATH": str(action_path),
             "GITHUB_OUTPUT": str(gh_out_3),
             "GITHUB_ENV": str(gh_env_3),
@@ -949,6 +952,7 @@ def test_run_agent_prepare_opencode_config_precedence_and_fail_closed(tmp_path: 
             "CP_DIR": str(empty_cp),
             "AGENT_NAME": "worker",
             "INPUT_OPENCODE_VERSION": "",
+            "MODEL": "litellm/gpt-5",
             "GITHUB_ACTION_PATH": str(empty_action),
             "GITHUB_OUTPUT": str(gh_out_4),
             "GITHUB_ENV": str(gh_env_4),
@@ -959,9 +963,9 @@ def test_run_agent_prepare_opencode_config_precedence_and_fail_closed(tmp_path: 
     assert "Missing pinned OpenCode version" in res_fail.stderr
 
 
-def _rendered_opencode_config(
-    tmp_path: Path, model: str, template: dict[str, Any] | None = None
-) -> dict[str, Any]:
+def _prepare_opencode_config(
+    tmp_path: Path, model: str, template: dict[str, Any] | None = None, **env: str
+) -> subprocess.CompletedProcess[str]:
     """Run the real step for `model`. Without `template`, it uses the built-in one."""
     cp_dir = tmp_path / "cp"
     (cp_dir / ".opencode").mkdir(parents=True)
@@ -969,8 +973,7 @@ def _rendered_opencode_config(
         (cp_dir / ".opencode" / "opencode.ci.template.json").write_text(
             json.dumps(template), encoding="utf-8"
         )
-    gh_env = tmp_path / "gh_env"
-    result = _run_action_step(
+    return _run_action_step(
         "Prepare OpenCode runtime config",
         env_overrides={
             "CP_DIR": str(cp_dir),
@@ -979,70 +982,179 @@ def _rendered_opencode_config(
             "MODEL": model,
             "GITHUB_ACTION_PATH": str(ACTIONS_DIR / "run-agent"),
             "GITHUB_OUTPUT": str(tmp_path / "gh_out"),
-            "GITHUB_ENV": str(gh_env),
+            "GITHUB_ENV": str(tmp_path / "gh_env"),
+            **env,
         },
         cwd=tmp_path,
     )
+
+
+def _rendered_opencode_config(
+    tmp_path: Path, model: str, template: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    result = _prepare_opencode_config(tmp_path, model, template)
     assert result.returncode == 0, result.stderr
+    assert "error=" not in (tmp_path / "gh_out").read_text(encoding="utf-8")
     # One variable and nothing else, whatever the model name contains.
-    first, config, last = gh_env.read_text(encoding="utf-8").splitlines()
+    first, config, last = (tmp_path / "gh_env").read_text(encoding="utf-8").splitlines()
     assert first == f"OPENCODE_CONFIG_CONTENT<<{last}"
     return json.loads(config)
 
 
-GLM = {"glm-5.3-flash": {"name": "GLM 5.3 Flash"}}
+def _provider_policies(*allowed: str) -> list[dict[str, str]]:
+    """OpenCode takes the last statement that matches."""
+    return [
+        {"action": "provider.use", "resource": "*", "effect": "deny"},
+        *({"action": "provider.use", "resource": name, "effect": "allow"} for name in allowed),
+    ]
 
 
 @pytest.mark.parametrize(
     ("model", "declared"),
     [
-        ("litellm/gpt-5", {"gpt-5": {}}),
+        ("litellm/gpt-5", "gpt-5"),
         # OpenCode splits at the first slash, and takes what follows `#` as the variant.
-        ("litellm/openai/gpt-5:free", {"openai/gpt-5:free": {}}),
-        ("litellm/openai/gpt-5#high", {"openai/gpt-5": {}}),
-        ("litellm/a\"b'c\\d $(touch pwned) `touch pwned`\nX=1", None),
+        ("litellm/openai/gpt-5:free", "openai/gpt-5:free"),
+        ("litellm/openai/gpt-5#high", "openai/gpt-5"),
+        (
+            "litellm/a\"b'c\\d $(touch pwned) `touch pwned`\nX=1",
+            "a\"b'c\\d $(touch pwned) `touch pwned`\nX=1",
+        ),
         # Already declared: the entry stays as it is.
-        ("litellm/glm-5.3-flash", {}),
-        # No model, or none that OpenCode would accept with this template.
-        ("", {}),
-        ("gpt-5", {}),
-        ("litellm", {}),
-        ("litellm/", {}),
-        ("litellm/#high", {}),
-        ("openai/gpt-5", {}),
+        ("litellm/glm-5.3-flash", None),
     ],
 )
 def test_run_agent_declares_the_requested_model(
-    tmp_path: Path, model: str, declared: dict[str, Any] | None
+    tmp_path: Path, model: str, declared: str | None
 ) -> None:
-    if declared is None:
-        declared = {model.removeprefix("litellm/"): {}}
-    built_in = json.loads(
+    expected = json.loads(
         (REPO_ROOT / ".opencode" / "opencode.ci.template.json").read_text(encoding="utf-8")
     )
-    built_in["default_agent"] = "reviewer"
-    built_in["providers"]["litellm"]["models"] = GLM | declared
+    expected["default_agent"] = "reviewer"
+    if declared is not None:
+        expected["providers"]["litellm"]["models"][declared] = {}
+    expected["experimental"] = {"policies": _provider_policies("litellm")}
 
-    assert _rendered_opencode_config(tmp_path, model) == built_in
+    assert _rendered_opencode_config(tmp_path, model) == expected
     assert not (tmp_path / "pwned").exists()
 
 
+OWN_MODEL = {"acme": {"models": {"m": {"limit": {"context": 8000, "output": 1000}}}}}
+DENY_ACME = {"action": "provider.use", "resource": "acme", "effect": "deny"}
+
+
 @pytest.mark.parametrize(
-    ("providers", "expected"),
+    ("template", "providers", "policies"),
     [
         # Its own settings for the model win.
+        ({"providers": OWN_MODEL}, OWN_MODEL, _provider_policies("acme")),
         (
-            {"acme": {"models": {"m": {"limit": {"context": 8000, "output": 1000}}}}},
-            {"acme": {"models": {"m": {"limit": {"context": 8000, "output": 1000}}}}},
+            {"providers": {"acme": {"name": "Acme"}, "openai": {}}},
+            {"acme": {"name": "Acme", "models": {"m": {}}}, "openai": {}},
+            _provider_policies("acme", "openai"),
         ),
-        ({"acme": {"name": "Acme"}}, {"acme": {"name": "Acme", "models": {"m": {}}}}),
-        ({"other": {"models": {"n": {}}}}, {"other": {"models": {"n": {}}}}),
-        (None, None),
+        # So do its own policies, because they come last.
+        (
+            {"providers": OWN_MODEL, "experimental": {"policies": [DENY_ACME]}},
+            OWN_MODEL,
+            [*_provider_policies("acme"), DENY_ACME],
+        ),
+        # OpenCode still reads these keys of version 1.
+        ({"provider": OWN_MODEL}, None, _provider_policies("acme")),
+        (
+            {"providers": OWN_MODEL | {"b": {}}, "enabled_providers": ["acme"]},
+            OWN_MODEL | {"b": {}},
+            _provider_policies("acme"),
+        ),
+        (
+            {"providers": OWN_MODEL | {"b": {}}, "disabled_providers": ["b"]},
+            OWN_MODEL | {"b": {}},
+            _provider_policies("acme"),
+        ),
     ],
 )
-def test_run_agent_declares_the_model_in_an_own_template(
-    tmp_path: Path, providers: dict[str, Any] | None, expected: dict[str, Any] | None
+def test_run_agent_allows_only_the_providers_of_an_own_template(
+    tmp_path: Path,
+    template: dict[str, Any],
+    providers: dict[str, Any] | None,
+    policies: list[dict[str, str]],
 ) -> None:
-    template = {} if providers is None else {"providers": providers}
     config = _rendered_opencode_config(tmp_path, "acme/m", template)
-    assert config == ({} if expected is None else {"providers": expected})
+    assert config.get("providers") == providers
+    assert config["experimental"]["policies"] == policies
+
+
+@pytest.mark.parametrize("default", ["acme/n#high", {"providerID": "acme", "model": "n"}])
+def test_run_agent_accepts_the_default_model_of_an_own_template(
+    tmp_path: Path, default: str | dict[str, str]
+) -> None:
+    """OpenCode would silently use another model if the default one were not declared."""
+    template = {"model": default, "providers": OWN_MODEL}
+    config = _rendered_opencode_config(tmp_path, "", template)
+    assert config["model"] == default
+    assert config["providers"]["acme"]["models"] == OWN_MODEL["acme"]["models"] | {"n": {}}
+
+
+def test_run_agent_prefers_the_variable_to_the_default_model(tmp_path: Path) -> None:
+    template = {"model": "acme/n", "providers": OWN_MODEL}
+    assert _rendered_opencode_config(tmp_path, "acme/m", template)["providers"] == OWN_MODEL
+
+
+@pytest.mark.parametrize(
+    ("model", "template", "problem", "advice"),
+    [
+        ("", None, "No model is set", "to `litellm/<model>`"),
+        ("gpt-5", None, 'The model "gpt-5" is not `<provider>/<model>`', "json`): litellm."),
+        ("litellm/", None, 'The model "litellm/" is not', "litellm."),
+        ("litellm/#high", None, 'The model "litellm/#high" is not', "litellm."),
+        ("openai/gpt-5", None, 'The model "openai/gpt-5" is not', "litellm."),
+        # Nothing in the name can start a second line, which could be a command.
+        ("x\n::stop::y/z", None, 'The model "x\\n::stop::y/z" is not', "litellm."),
+        (
+            "",
+            {"model": "openai/gpt-5", "providers": OWN_MODEL},
+            'The model "openai/gpt-5"',
+            "acme.",
+        ),
+        ("b/m", {"providers": {"acme": {}, "b": {}}, "disabled_providers": ["b"]}, "", ": acme."),
+        ("acme/m", {}, 'The model "acme/m" is not', "`): none."),
+    ],
+)
+def test_run_agent_stops_without_a_usable_model(
+    tmp_path: Path, model: str, template: dict[str, Any] | None, problem: str, advice: str
+) -> None:
+    result = _prepare_opencode_config(tmp_path, model, template)
+    assert result.returncode != 0
+    (error,) = result.stderr.splitlines()
+    assert error.startswith(f"::error::{problem}") and error.endswith((advice, "."))
+    assert advice in error and "so the agent was not started" in error
+    assert "`REVIEWER_MODEL` or `AGENT_MODEL`" in error
+    # The workflows quote the same text in their comments.
+    output = (tmp_path / "gh_out").read_text(encoding="utf-8").splitlines()
+    assert output[1:] == [f"error={error.removeprefix('::error::')}"]
+    assert not (tmp_path / "gh_env").exists()
+
+
+def test_run_agent_names_the_variable_of_the_worker(tmp_path: Path) -> None:
+    error = _prepare_opencode_config(tmp_path, "", AGENT_NAME="worker").stderr
+    assert "`AGENT_MODEL`" in error and "REVIEWER_MODEL" not in error
+
+
+def test_run_agent_stops_without_any_template(tmp_path: Path) -> None:
+    result = _prepare_opencode_config(
+        tmp_path, "litellm/gpt-5", INPUT_OPENCODE_VERSION="1.2.3", GITHUB_ACTION_PATH=str(tmp_path)
+    )
+    assert result.returncode != 0 and "`): none." in result.stderr
+
+
+def test_run_agent_checks_the_model_before_the_agent_starts() -> None:
+    doc = _load_action(RUN_AGENT_ACTION_PATH)
+    assert doc["outputs"]["error"]["value"] == "${{ steps.opencode-cfg.outputs.error }}"
+    steps = doc["runs"]["steps"]
+    names = [step["name"] for step in steps]
+    prepare = names.index("Prepare OpenCode runtime config")
+    # The setup hook can run code of the PR, which could write a config of its own.
+    assert names.index("Run caller setup hook") < prepare < names.index("Execute agent runtime")
+    # A failed step stops the action unless a later one asks to run anyway.
+    assert "continue-on-error" not in steps[prepare]
+    assert "if" not in steps[names.index("Execute agent runtime")]

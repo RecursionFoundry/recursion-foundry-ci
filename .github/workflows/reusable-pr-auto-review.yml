@@ -808,6 +808,7 @@ jobs:
           HEAD_SHA: ${{ steps.preflight.outputs.head_sha }}
           PRIMARY_OUTCOME: ${{ steps.reviewer.outcome }}
           BASELINE_REVIEW_ID: ${{ steps.baseline.outputs.latest_verdict_id }}
+          AGENT_ERROR: ${{ steps.reviewer.outputs.error }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           # REC-41 outcome mirroring (see the workflow-changes escalation).
           LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
@@ -838,7 +839,9 @@ jobs:
           if [ -n "$RETRY_TOKEN" ]; then
             CMD+=(--retry-token-available)
           fi
-          if [ "$HAS_WORKER_APP" != "true" ]; then
+          # Another run cannot fix a missing model, so go to a person at once, as
+          # without a Worker App.
+          if [ "$HAS_WORKER_APP" != "true" ] || [ -n "$AGENT_ERROR" ]; then
             CMD+=(--no-worker-app)
           fi
 
@@ -872,7 +875,7 @@ jobs:
               NEXT="Please take over review manually."
               if [ "$REASON" = "no_worker_app" ]; then
                 AFTER=""
-                NEXT="Please review it yourself. To try the automated review again, remove \`${{ steps.cfg.outputs.label_needs_human }}\` (from the linked issue too, if set there), then add \`${{ steps.cfg.outputs.label_review_requested }}\`."
+                NEXT="${AGENT_ERROR:+${AGENT_ERROR} }Please review it yourself. To try the automated review again, remove \`${{ steps.cfg.outputs.label_needs_human }}\` (from the linked issue too, if set there), then add \`${{ steps.cfg.outputs.label_review_requested }}\`."
               fi
               gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_needs_human }}"
               # A PR that still has needs-human never gets here, so this is a new
