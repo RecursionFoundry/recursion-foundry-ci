@@ -97,16 +97,21 @@ class LabelsConfig:
         """Spell label names from GitHub as they are configured here.
 
         GitHub ignores case in label names: `Needs-Human` is the label `needs-human`.
-        Not for Jira, where those are two labels.
+        Not for Jira, where those are two labels. If both are configured, both are
+        returned, so that no check misses its label.
         """
-        configured = (
-            self.ready_for_work,
-            self.workflow_changes,
-            *self.loop_labels,
-            *self.container_labels,
+        configured = dict.fromkeys(
+            (
+                self.ready_for_work,
+                self.workflow_changes,
+                *self.loop_labels,
+                *self.container_labels,
+            )
         )
-        known = {name.lower(): name for name in configured}
-        return tuple(known.get(name.lower(), name) for name in names)
+        spelled: list[str] = []
+        for name in names:
+            spelled += [c for c in configured if c.lower() == name.lower()] or [name]
+        return tuple(spelled)
 
 
 @dataclass(frozen=True)

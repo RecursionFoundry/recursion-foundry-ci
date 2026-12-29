@@ -1438,6 +1438,38 @@ def test_case_of_pr_labels_does_not_matter(
     assert (result.reason, result.proceed) == (reason, reason == "ok")
 
 
+@pytest.mark.parametrize("on_github", ["same", "Same"])
+@pytest.mark.parametrize(
+    ("roles", "issue_reason", "pr_reason"),
+    [
+        ({"needs_human": "same", "container_labels": ("Same",)}, "blocked_label", "blocked_label"),
+        ({"approved": "same", "container_labels": ("Same",)}, "container_issue", "blocked_label"),
+        ({"needs_human": "same", "approved": "Same"}, "blocked_label", "blocked_label"),
+        (
+            {"workflow_changes": "same", "review_pending": "Same"},
+            "workflow_changes",
+            "workflow_changes_on_pr",
+        ),
+    ],
+)
+def test_no_role_is_lost_if_names_differ_only_in_case(
+    fake_client: FakeGitHubClient,
+    sample_config: Config,
+    roles: dict[str, object],
+    issue_reason: str,
+    pr_reason: str,
+    on_github: str,
+) -> None:
+    config = replace(sample_config, labels=replace(sample_config.labels, **roles))
+    names = [{"name": "Ready for work"}, {"name": on_github}]
+    fake_client.issues[1] = {"number": 1, "state": "open", "labels": names}
+    fake_client.prs[1] = _admission_pr("ai-pr", on_github)
+    issue = check_issue_preflight(fake_client, "org/repo", 1, config)
+    pr = check_pr_preflight(fake_client, "org/repo", 1, config)
+    assert (issue.proceed, issue.reason.split(":")[0]) == (False, issue_reason)
+    assert (pr.proceed, pr.reason.split(":")[0]) == (False, pr_reason)
+
+
 def test_case_of_labels_on_the_linked_issue_does_not_matter(
     fake_client: FakeGitHubClient, sample_config: Config
 ) -> None:
