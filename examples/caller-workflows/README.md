@@ -31,11 +31,10 @@ Next to W5, the `review-only/` file would review PRs twice.
 2. Check the pin. Every file names one upstream commit twice: the
    `uses: …reusable-*.yml@<SHA>` ref and the matching `control-plane-ref: <SHA>`
    input. Keep both equal, and the same in all files. The templates need
-   **v0.3.0 or newer**. Until that is released, they pin a commit of `main` that
-   has everything they use: keep it. With v0.2.1, `review-only/` does not start,
-   because that release lacks `auto-start` and requires the Worker App key in W4.
-   Once v0.3.0 is out, pin the commit of the latest
-   [release](https://github.com/RecursionFoundry/recursion-foundry-ci/releases).
+   **v0.3.0 or newer** and pin a
+   [release](https://github.com/RecursionFoundry/recursion-foundry-ci/releases)
+   already. With v0.2.1, `review-only/` does not start, because that release lacks
+   `auto-start` and requires the Worker App key in W4.
 3. Create the GitHub Apps of your set and store their keys as
    `REVIEWER_APP_PRIVATE_KEY` and, except for `review-only/`,
    `WORKER_APP_PRIVATE_KEY`. The Worker App needs `actions: read`, or

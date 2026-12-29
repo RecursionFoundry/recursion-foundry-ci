@@ -424,7 +424,7 @@ This covers the standalone set-up with fixes and the full loop. If you started w
 
 ### 1. Install the Engine
 
-You need `rf-ci` on your own machine only to check your configuration. Use the version that your workflows pin. The templates on `main` need v0.3.0: until it is released, install from a clone, because v0.2.1 rejects `[pr_admission]`.
+You need `rf-ci` on your own machine only to check your configuration. Use the version that your workflows pin. v0.2.1 and earlier reject `[pr_admission]`.
 
 **From PyPI** (published automatically on `v*` tags via OIDC Trusted Publishing — no API token secret involved):
 
@@ -731,8 +731,7 @@ reusable workflow** form: every workflow now also ships as a
    name; W5's `workflow_run` filter must match your CI workflow's `name:`).
 2. Pin **both** the `uses: …reusable-*.yml@<SHA>` ref and the
    `with: control-plane-ref: <SHA>` input to the same release SHA, v0.3.0 or
-   newer. Until v0.3.0 is released, keep the commit the templates pin. Do **not**
-   copy `github.sha` or `github.event.repository.default_branch` from this
+   newer. The templates already pin a release. Do **not** copy `github.sha` or `github.event.repository.default_branch` from this
    repository's own dogfood callers — cross-repo those contexts resolve against
    *your* repository, not the upstream foundry.
 3. Delete the vendored `.github/actions/run-agent/`, `.github/prompts/*`
