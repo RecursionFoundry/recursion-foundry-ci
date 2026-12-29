@@ -30,3 +30,8 @@ def last_items(items: Sequence[int], count: int) -> list[int]:
     if count <= 0:
         return []
     return list(items[-count:])
+
+
+def first_items(items: Sequence[int], count: int) -> list[int]:
+    """Return the first ``count`` items in order, or an empty list if ``count`` is 0 or less."""
+    return list(items[: max(count, 0)])

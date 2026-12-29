@@ -1,4 +1,4 @@
-from tests.live_loop_sample import average, chunks, clamp, last_items
+from tests.live_loop_sample import average, chunks, clamp, first_items, last_items
 
 
 def test_clamp_keeps_values_in_range() -> None:
@@ -39,3 +39,9 @@ def test_last_items() -> None:
 def test_last_items_returns_empty_for_count_zero() -> None:
     assert last_items([1, 2, 3], 0) == []
     assert last_items([1, 2, 3], -1) == []
+
+
+def test_first_items() -> None:
+    assert first_items([1, 2, 3], 2) == [1, 2]
+    assert first_items([1, 2, 3], 0) == []
+    assert first_items([1, 2, 3], -1) == []
