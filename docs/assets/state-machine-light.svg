@@ -1,0 +1,149 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000" viewBox="0 0 1000 1000" role="img" aria-label="State machine: an issue labeled Ready for work becomes a pull request (W1), or another agent or a person opens one with the label ai-pr; once the required CI checks are green, if need be after a fix by W5, W5 requests a review. The reviewer agent (W2) requests changes, which W3 fixes before CI runs again, or approves, and W4 adds ai-approved only if the approved commit is still the newest and its checks are green. When a limit is reached, a step cannot be proved safe, or the watchdog (W6) finds a stuck pull request, it gets needs-human and a person takes over.">
+  <style>
+    text { font-family: 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif; }
+  </style>
+
+  <!-- Background: keeps the text legible if a page shows the variant of the other theme -->
+  <rect width="1000" height="1000" rx="10" fill="#FFFFFF"/>
+
+  <!-- Entry -->
+  <rect x="410" y="20" width="270" height="52" rx="26" fill="#334155"/>
+  <text x="545" y="41" font-size="15" font-weight="700" fill="#FFFFFF" text-anchor="middle">Ready for work</text>
+  <text x="545" y="61" font-size="13" fill="#E2E8F0" text-anchor="middle">label on an issue</text>
+  <path d="M 545 72 V 97" fill="none" stroke="#64748B" stroke-width="1.75"/>
+  <polygon points="545,108 539,97 551,97" fill="#64748B"/>
+  <text x="559" y="94" font-size="13.5" fill="#475569">skips epics and workflow-changes</text>
+  <rect x="48" y="108" width="220" height="60" rx="26" fill="#334155"/>
+  <text x="158" y="133" font-size="15" font-weight="700" fill="#FFFFFF" text-anchor="middle">PR by another agent</text>
+  <text x="158" y="153" font-size="13" fill="#E2E8F0" text-anchor="middle">or a person, with ai-pr</text>
+  <path d="M 158 168 V 236 H 399" fill="none" stroke="#64748B" stroke-width="1.75"/>
+  <polygon points="410,236 399,230 399,242" fill="#64748B"/>
+
+  <!-- W1 Issue Worker -->
+  <rect x="410" y="108" width="270" height="60" rx="10" fill="#1D4ED8"/>
+  <text x="545" y="133" font-size="15" font-weight="700" fill="#FFFFFF" text-anchor="middle">W1 · Issue Worker</text>
+  <text x="545" y="153" font-size="13" fill="#E2E8F0" text-anchor="middle">Worker App</text>
+  <path d="M 680 138 H 769" fill="none" stroke="#B91C1C" stroke-width="1.75" stroke-dasharray="6 4"/>
+  <polygon points="780,138 769,132 769,144" fill="#B91C1C"/>
+  <rect x="780" y="124" width="130" height="28" rx="14" fill="#B91C1C"/>
+  <text x="845" y="143" font-size="14" font-weight="700" fill="#FFFFFF" text-anchor="middle">needs-human</text>
+  <text x="780" y="171" font-size="13" fill="#475569">worker failed, or changed</text>
+  <text x="780" y="189" font-size="13" fill="#475569">a protected path</text>
+  <path d="M 545 168 V 209" fill="none" stroke="#64748B" stroke-width="1.75"/>
+  <polygon points="545,220 539,209 551,209" fill="#64748B"/>
+  <text x="559" y="199" font-size="13.5" fill="#475569">opens a PR with ai-pr</text>
+
+  <!-- Required CI checks (not part of the harness) -->
+  <rect x="410" y="220" width="270" height="72" rx="10" fill="#FFFFFF" stroke="#64748B" stroke-width="1.5"/>
+  <text x="545" y="251" font-size="15" font-weight="700" fill="#0F172A" text-anchor="middle">Your required CI checks</text>
+  <text x="545" y="271" font-size="13" fill="#475569" text-anchor="middle">run on every push</text>
+  <path d="M 545 292 V 333" fill="none" stroke="#64748B" stroke-width="1.75"/>
+  <polygon points="545,344 539,333 551,333" fill="#64748B"/>
+  <text x="559" y="323" font-size="13.5" fill="#475569">finished</text>
+
+  <!-- W5 CI Bridge and Auto-Fix -->
+  <rect x="410" y="344" width="270" height="72" rx="10" fill="#1D4ED8"/>
+  <text x="545" y="375" font-size="15" font-weight="700" fill="#FFFFFF" text-anchor="middle">W5 · CI Bridge &amp; Auto-Fix</text>
+  <text x="545" y="395" font-size="13" fill="#E2E8F0" text-anchor="middle">Worker App</text>
+  <path d="M 680 362 H 712 V 256 H 691" fill="none" stroke="#64748B" stroke-width="1.75"/>
+  <polygon points="680,256 691,262 691,250" fill="#64748B"/>
+  <text x="724" y="304" font-size="13.5" fill="#475569">CI red: pushes a fix,</text>
+  <text x="724" y="322" font-size="13.5" fill="#475569">at most 2 times per PR</text>
+  <path d="M 680 394 H 769" fill="none" stroke="#B91C1C" stroke-width="1.75" stroke-dasharray="6 4"/>
+  <polygon points="780,394 769,388 769,400" fill="#B91C1C"/>
+  <rect x="780" y="380" width="130" height="28" rx="14" fill="#B91C1C"/>
+  <text x="845" y="399" font-size="14" font-weight="700" fill="#FFFFFF" text-anchor="middle">needs-human</text>
+  <text x="780" y="427" font-size="13" fill="#475569">fixes used up, no fix pushed,</text>
+  <text x="780" y="445" font-size="13" fill="#475569">or protected path changed</text>
+  <path d="M 545 416 V 461" fill="none" stroke="#64748B" stroke-width="1.75"/>
+  <polygon points="545,472 539,461 551,461" fill="#64748B"/>
+  <text x="559" y="449" font-size="13.5" fill="#475569">CI green</text>
+
+  <!-- Review request -->
+  <rect x="410" y="472" width="270" height="48" rx="24" fill="#0F766E"/>
+  <text x="545" y="501" font-size="15" font-weight="700" fill="#FFFFFF" text-anchor="middle">ai-review-requested</text>
+  <path d="M 545 520 V 557" fill="none" stroke="#64748B" stroke-width="1.75"/>
+  <polygon points="545,568 539,557 551,557" fill="#64748B"/>
+
+  <!-- W2 PR Reviewer -->
+  <rect x="410" y="568" width="270" height="84" rx="10" fill="#6D28D9"/>
+  <text x="545" y="595" font-size="15" font-weight="700" fill="#FFFFFF" text-anchor="middle">W2 · PR Reviewer</text>
+  <text x="545" y="615" font-size="13" fill="#E2E8F0" text-anchor="middle">Reviewer App</text>
+  <text x="545" y="635" font-size="13" fill="#E2E8F0" text-anchor="middle">1 free retry in the same run</text>
+  <path d="M 680 586 H 712 V 506 H 691" fill="none" stroke="#64748B" stroke-width="1.75"/>
+  <polygon points="680,506 691,512 691,500" fill="#64748B"/>
+  <text x="724" y="540" font-size="13.5" fill="#475569">no verdict: starts again,</text>
+  <text x="724" y="558" font-size="13.5" fill="#475569">at most 2 times per PR</text>
+  <path d="M 680 626 H 769" fill="none" stroke="#B91C1C" stroke-width="1.75" stroke-dasharray="6 4"/>
+  <polygon points="780,626 769,620 769,632" fill="#B91C1C"/>
+  <rect x="780" y="612" width="130" height="28" rx="14" fill="#B91C1C"/>
+  <text x="845" y="631" font-size="14" font-weight="700" fill="#FFFFFF" text-anchor="middle">needs-human</text>
+  <text x="780" y="659" font-size="13" fill="#475569">still no verdict, merge</text>
+  <text x="780" y="677" font-size="13" fill="#475569">conflict, workflow-changes</text>
+
+  <!-- W3 Review Responder -->
+  <path d="M 410 610 H 279" fill="none" stroke="#64748B" stroke-width="1.75"/>
+  <polygon points="268,610 279,616 279,604" fill="#64748B"/>
+  <text x="344" y="600" font-size="13.5" fill="#475569" text-anchor="middle">requests changes</text>
+  <rect x="48" y="568" width="220" height="84" rx="10" fill="#1D4ED8"/>
+  <text x="158" y="605" font-size="15" font-weight="700" fill="#FFFFFF" text-anchor="middle">W3 · Review Responder</text>
+  <text x="158" y="625" font-size="13" fill="#E2E8F0" text-anchor="middle">Worker App</text>
+  <path d="M 88 568 V 276 H 399" fill="none" stroke="#64748B" stroke-width="1.75"/>
+  <polygon points="410,276 399,270 399,282" fill="#64748B"/>
+  <text x="100" y="404" font-size="13.5" fill="#475569">pushes a fix</text>
+  <path d="M 230 568 V 496 H 399" fill="none" stroke="#64748B" stroke-width="1.75"/>
+  <polygon points="410,496 399,490 399,502" fill="#64748B"/>
+  <text x="242" y="468" font-size="13.5" fill="#475569">no push needed,</text>
+  <text x="242" y="486" font-size="13.5" fill="#475569">CI green</text>
+  <path d="M 113 652 V 693" fill="none" stroke="#B91C1C" stroke-width="1.75" stroke-dasharray="6 4"/>
+  <polygon points="113,704 107,693 119,693" fill="#B91C1C"/>
+  <rect x="48" y="704" width="130" height="28" rx="14" fill="#B91C1C"/>
+  <text x="113" y="723" font-size="14" font-weight="700" fill="#FFFFFF" text-anchor="middle">needs-human</text>
+  <text x="48" y="751" font-size="13" fill="#475569">7 review rounds, worker failed,</text>
+  <text x="48" y="769" font-size="13" fill="#475569">protected path changed, or</text>
+  <text x="48" y="787" font-size="13" fill="#475569">no push while CI is not green</text>
+
+  <!-- W4 Approval Gate -->
+  <path d="M 545 652 V 693" fill="none" stroke="#64748B" stroke-width="1.75"/>
+  <polygon points="545,704 539,693 551,693" fill="#64748B"/>
+  <text x="559" y="683" font-size="13.5" fill="#475569">approves</text>
+  <rect x="410" y="704" width="270" height="84" rx="10" fill="#6D28D9"/>
+  <text x="545" y="731" font-size="15" font-weight="700" fill="#FFFFFF" text-anchor="middle">W4 · Approval Gate</text>
+  <text x="545" y="751" font-size="13" fill="#E2E8F0" text-anchor="middle">Reviewer App + Worker App</text>
+  <text x="545" y="771" font-size="13" fill="#E2E8F0" text-anchor="middle">still the newest commit? CI green?</text>
+  <path d="M 680 746 H 980 V 484 H 691" fill="none" stroke="#64748B" stroke-width="1.75"/>
+  <polygon points="680,484 691,490 691,478" fill="#64748B"/>
+  <text x="694" y="736" font-size="13.5" fill="#475569">no: approval dismissed,</text>
+  <text x="694" y="764" font-size="13.5" fill="#475569">new review once CI is green</text>
+  <path d="M 545 788 V 825" fill="none" stroke="#64748B" stroke-width="1.75"/>
+  <polygon points="545,836 539,825 551,825" fill="#64748B"/>
+  <text x="559" y="817" font-size="13.5" fill="#475569">yes</text>
+
+  <!-- Approved and merged -->
+  <rect x="410" y="836" width="270" height="52" rx="26" fill="#15803D"/>
+  <text x="545" y="857" font-size="15" font-weight="700" fill="#FFFFFF" text-anchor="middle">ai-approved</text>
+  <text x="545" y="877" font-size="13" fill="#E2E8F0" text-anchor="middle">for exactly this commit</text>
+  <path d="M 410 862 H 24 V 256 H 399" fill="none" stroke="#64748B" stroke-width="1.75"/>
+  <polygon points="410,256 399,250 399,262" fill="#64748B"/>
+  <text x="40" y="852" font-size="13.5" fill="#475569">new commit: W5 removes ai-approved</text>
+  <path d="M 680 862 H 749" fill="none" stroke="#64748B" stroke-width="1.75"/>
+  <polygon points="760,862 749,856 749,868" fill="#64748B"/>
+  <rect x="760" y="836" width="220" height="52" rx="26" fill="#334155"/>
+  <text x="870" y="857" font-size="15" font-weight="700" fill="#FFFFFF" text-anchor="middle">PR merged</text>
+  <text x="870" y="877" font-size="13" fill="#E2E8F0" text-anchor="middle">by you or your merge policy</text>
+
+  <!-- W6 Watchdog -->
+  <rect x="48" y="920" width="220" height="60" rx="10" fill="#475569"/>
+  <text x="158" y="945" font-size="15" font-weight="700" fill="#FFFFFF" text-anchor="middle">W6 · Watchdog</text>
+  <text x="158" y="965" font-size="13" fill="#E2E8F0" text-anchor="middle">GITHUB_TOKEN, every 30 min</text>
+  <path d="M 268 950 H 399" fill="none" stroke="#B91C1C" stroke-width="1.75" stroke-dasharray="6 4"/>
+  <polygon points="410,950 399,944 399,956" fill="#B91C1C"/>
+  <text x="334" y="940" font-size="13.5" fill="#475569" text-anchor="middle">stuck for 3 hours</text>
+  <rect x="410" y="924" width="270" height="52" rx="26" fill="#B91C1C"/>
+  <text x="545" y="945" font-size="15" font-weight="700" fill="#FFFFFF" text-anchor="middle">needs-human</text>
+  <text x="545" y="965" font-size="13" fill="#E2E8F0" text-anchor="middle">the automation stops here</text>
+  <path d="M 680 950 H 749" fill="none" stroke="#64748B" stroke-width="1.75"/>
+  <polygon points="760,950 749,944 749,956" fill="#64748B"/>
+  <rect x="760" y="924" width="220" height="52" rx="26" fill="#334155"/>
+  <text x="870" y="955" font-size="15" font-weight="700" fill="#FFFFFF" text-anchor="middle">A person takes over</text>
+</svg>

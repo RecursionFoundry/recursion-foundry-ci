@@ -240,84 +240,25 @@ Keep your issue tracker, your chat tool, your inner-loop agent harness, and your
 
 Workflow transitions deliberately split identities: **Worker App** and **Reviewer App** emit cross-workflow triggers, while **`GITHUB_TOKEN`** handles non-triggering housekeeping and escalations so infinite recursion is structurally impossible.
 
-```mermaid
-flowchart TD
-    %% ── Identity & Outcome Palette (light + dark mode legible) ─────────
-    classDef worker   fill:#1d4ed8,stroke:#1e40af,color:#ffffff,stroke-width:2px
-    classDef reviewer fill:#6d28d9,stroke:#5b21b6,color:#ffffff,stroke-width:2px
-    classDef token    fill:#475569,stroke:#334155,color:#ffffff,stroke-width:2px
-    classDef gate     fill:#0f766e,stroke:#115e59,color:#ffffff,stroke-width:1.5px
-    classDef approved fill:#15803d,stroke:#166534,color:#ffffff,stroke-width:2px
-    classDef escalate fill:#b91c1c,stroke:#991b1b,color:#ffffff,stroke-width:2px
-    classDef human    fill:#334155,stroke:#1e293b,color:#ffffff,stroke-width:1.5px
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/RecursionFoundry/recursion-foundry-ci/main/docs/assets/state-machine-dark.svg" />
+    <img alt="State machine: an issue labeled Ready for work becomes a pull request (W1), or another agent or a person opens one with the label ai-pr; once the required CI checks are green, if need be after a fix by W5, W5 requests a review. The reviewer agent (W2) requests changes, which W3 fixes before CI runs again, or approves, and W4 adds ai-approved only if the approved commit is still the newest and its checks are green. When a limit is reached, a step cannot be proved safe, or the watchdog (W6) finds a stuck pull request, it gets needs-human and a person takes over." src="https://raw.githubusercontent.com/RecursionFoundry/recursion-foundry-ci/main/docs/assets/state-machine-light.svg" width="880">
+  </picture>
+</p>
 
-    %% ── Entry ──────────────────────────────────────────────────────────
-    Start(["Issue labeled<br/><b>Ready for work</b>"]):::human
-    Start -->|"preflight-issue passes"| W1
-    Start -.->|"container /<br/>workflow-changes"| NeedsHuman
+**Identity key:** **Blue** = Worker App (implements, pushes fixes, requests reviews) · **Purple** = Reviewer App (reviews, approval gate; the Worker App adds `ai-approved`) · **Slate** = `GITHUB_TOKEN` (watchdog) · **Teal/Green/Red** = state labels (`ai-review-requested`, `ai-approved`, `needs-human`) · **Dark** = entry points and people · **Outlined** = your own CI · **Dashed red arrows** = fail-closed escalation, with `GITHUB_TOKEN`.
 
-    %% ── Autonomous PR Loop ─────────────────────────────────────────────
-    subgraph Loop ["Autonomous PR Loop"]
-        direction TB
-        W1["<b>W1 · Issue Worker</b><br/><i>Worker App</i>"]:::worker
-        W5["<b>W5 · CI Bridge & Fixer</b><br/><i>Worker App</i>"]:::worker
-        RevReq(["<b>ai-review-requested</b>"]):::gate
-        W2["<b>W2 · PR Reviewer</b><br/><i>Reviewer App</i><br/><i>Tier 1: 1 free in-job retry</i>"]:::reviewer
-        W3["<b>W3 · Review Responder</b><br/><i>Worker App</i>"]:::worker
-        W4["<b>W4 · Approval Gate</b><br/><i>Reviewer App</i>"]:::reviewer
+**Limits:** the chart shows the defaults of `ci_fix_retries` (2), `review_no_verdict_retries` (2), `review_round_limit` (7) and `watchdog_grace_minutes` (180) under `[limits]`. The label `workflow-changes`, on the PR or its issue, also stops W3 and W5.
 
-        W1 -->|"opens PR [ai-pr]<br/>triggers CI"| W5
-
-        W5 -->|"CI green"| RevReq
-        W5 -->|"CI red · auto-fix<br/>≤ ci_fix_retries"| W5
-
-        RevReq --> W2
-        W2 -->|"no verdict · Tier 2<br/>≤ review_no_verdict_retries"| RevReq
-        W2 -->|"CHANGES_REQUESTED"| W3
-        W2 -->|"APPROVED"| W4
-
-        W3 -->|"pushes fix<br/>triggers CI"| W5
-        W3 -->|"no-op + CI green"| RevReq
-
-        W4 -->|"stale SHA<br/>auto-dismissed"| RevReq
-    end
-
-    %% ── Approval & Merge Path ──────────────────────────────────────────
-    Approved(["<b>ai-approved</b><br/><i>live_head_sha == review_commit_id</i>"]):::approved
-    Merged(["PR merged<br/><i>human · merge queue · auto-merge</i>"]):::human
-
-    W4 -->|"SHA matches"| Approved
-    Approved --> Merged
-    Approved -.->|"new commit<br/>(UTC timestamp check)"| W5
-
-    %% ── Fail-Closed Escalation & Watchdog ──────────────────────────────
-    subgraph Safety ["Fail-Closed Escalation (GITHUB_TOKEN)"]
-        direction TB
-        W6["<b>W6 · Flag-Only Watchdog</b><br/><i>never re-triggers</i>"]:::token
-        NeedsHuman(["<b>needs-human</b>"]):::escalate
-        Takeover(["Human takeover"]):::human
-
-        W6 -.->|"dead-end &gt; grace"| NeedsHuman
-        NeedsHuman --> Takeover
-    end
-
-    W1 -.->|"protected-path /<br/>escalation"| NeedsHuman
-    W5 -.->|"retries exhausted /<br/>unchanged SHA"| NeedsHuman
-    W2 -.->|"budget exhausted /<br/>workflow-changes"| NeedsHuman
-    W3 -.->|"round limit /<br/>protected-path / no-op red"| NeedsHuman
-
-    style Loop   fill:transparent,stroke:#64748b,stroke-width:1.5px,stroke-dasharray: 5 4
-    style Safety fill:transparent,stroke:#b91c1c,stroke-width:1.5px,stroke-dasharray: 5 4
-```
-
-**Identity key:** **Blue** = Worker App (PRs, pushes, CI bridge) · **Purple** = Reviewer App (reviews, approval gate) · **Slate** = `GITHUB_TOKEN` (non-recursive housekeeping/watchdog) · **Teal/Green/Red** = state labels (`ai-review-requested`, `ai-approved`, `needs-human`) · **Dotted arrows** = fail-closed escalation or invalidation.
+**Review-only** has no W1, W3 or W5. The author makes the fixes, and each push starts the next review (`auto-start`), which also removes an outdated `ai-approved`. If a review and its free retry give no verdict, the PR gets `needs-human`.
 
 **Core state labels** (all configurable in `.agentic-ci.toml`):
 `Ready for work` · `ai-pr` · `ai-review-requested` · `ai-review-pending` · `ai-approved` · `needs-human` · `workflow-changes`
 
 ### Workflow Reference
 
-Each node in the diagram maps to a concrete, self-contained GitHub Actions workflow:
+Each box `W1`–`W6` in the diagram is a self-contained GitHub Actions workflow:
 
 | Stage | Workflow File | Trigger | Identity | Responsibility |
 | --- | --- | --- | --- | --- |
