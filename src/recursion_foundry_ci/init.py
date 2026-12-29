@@ -1,4 +1,4 @@
-"""`rf-ci init`: plan a set-up of the loop in a repository, and write its files (REC-104).
+"""The plan of `rf-ci init`: a set-up of the loop in a repository, and its files (REC-104).
 
 `inspect_repo` looks at the clone and, read-only, at GitHub. `make_plan` turns that and
 the user's `Options` into a `Plan`: the files, everything to set on GitHub, and the
@@ -6,11 +6,11 @@ questions that only the user can answer. Each question names the field of `Optio
 answers it. `write_files` writes the files of a plan without open questions.
 
 Nothing here changes anything on GitHub, and no value of a secret is ever read into a plan.
+`init_apply` has the command itself: it asks the questions and carries out the plan.
 """
 
 from __future__ import annotations
 
-import argparse
 import contextlib
 import json
 import os
@@ -21,7 +21,7 @@ import tomllib
 from dataclasses import asdict, dataclass, fields, replace
 from importlib import resources
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any
 
 from recursion_foundry_ci import __version__
 from recursion_foundry_ci.app_manifest import (
@@ -63,9 +63,22 @@ TRACKERS = {"github": "GitHub Issues", "linear": "Linear", "jira": "Jira"}
 UPSTREAM = "RecursionFoundry/recursion-foundry-ci"
 UPSTREAM_URL = f"https://github.com/{UPSTREAM}"
 WORKFLOWS_DIR = ".github/workflows"
-QUESTIONS_OPEN = 3  # Exit code. 2 is wrong usage, from `argparse`.
 CI_GATE = "ci-review-gate.yml"  # W5
 POLLER = "tracker-intake-poll.yml"
+# The only model that the built-in OpenCode configuration knows.
+DEFAULT_MODEL = "litellm/glm-5.3-flash"
+# Goes with a command to run. Nothing shows reliably how this was started.
+UVX_HINT = " (after `uvx --from ...`, if you used it)"
+# The documentation calls the workflows W1 to W6.
+WORKFLOWS = {
+    "issue-to-pr.yml": "W1, turns an issue into a pull request",
+    "pr-auto-review.yml": "W2, reviews a pull request",
+    "address-feedback.yml": "W3, fixes what the review asks for",
+    "pr-approved.yml": "W4, labels an approved pull request",
+    CI_GATE: "W5, fixes failing CI, then requests the review",
+    "ai-review-watchdog.yml": "W6, reports pull requests that are stuck",
+    POLLER: "looks for new issues in Linear or Jira",
+}
 
 _LOOP_CALL_RE = re.compile(
     rf"^\s*uses:\s*[\"']?{UPSTREAM}/\.github/workflows/reusable-", re.MULTILINE | re.IGNORECASE
@@ -134,6 +147,7 @@ class Options:
     worker_account: str = ""
     state_ready: str = ""
     pin: str = ""
+    variable: tuple[str, ...] = ()  # NAME=VALUE
 
 
 @dataclass(frozen=True)
@@ -147,6 +161,8 @@ class Repo:
     disabled_workflows: frozenset[str] = frozenset()
     # Names of the repository's Actions variables and secrets.
     existing: frozenset[str] | None = None
+    # Names of its labels in lower case, because GitHub ignores the case.
+    labels: frozenset[str] | None = None
     apps_url: str | None = None
     notes: tuple[str, ...] = ()
 
@@ -187,6 +203,7 @@ class App:
     login: str | None  # Known once the App exists.
     permissions: dict[str, str]
     has_settings: bool | None  # Whether its variable and its secret are set.
+    can_create: bool  # Whether `--apply` creates it.
 
 
 @dataclass(frozen=True)
@@ -195,6 +212,7 @@ class Label:
     where: str  # "github", "linear" or "jira"
     color: str
     description: str
+    exists: bool | None  # None also for labels of Linear and Jira.
 
 
 @dataclass(frozen=True)
@@ -213,6 +231,18 @@ class RepoSetting:
     id: str
     text: str
     url: str
+
+
+@dataclass(frozen=True)
+class Step:
+    """Something that is left to do."""
+
+    # "app", "label", "variable", "secret", "model", "repository-setting", "files" or "start"
+    kind: str
+    name: str
+    text: str
+    command: str = ""
+    url: str = ""
 
 
 @dataclass(frozen=True)
@@ -291,13 +321,21 @@ def inspect_repo(options: Options, cwd: Path) -> Repo:
         missing = "" if facts else "whether the repository is public, "
         notes.append(
             f"Could not ask GitHub: {exc}. So this plan does not know {missing}whether a "
-            "workflow is disabled, and which variables and secrets are set."
+            "workflow is disabled, and which variables, secrets and labels there are. Without "
+            "this, init only writes files."
         )
     else:
         try:
-            facts["existing"] = check_repo(full_name, run_gh=run_gh).existing
+            existing = check_repo(full_name, run_gh=run_gh).existing
+            names = _gh_api(
+                f"repos/{full_name}/labels?per_page=100", "--paginate", "--jq", ".[].name"
+            )
+            facts |= {"existing": existing, "labels": frozenset(names.lower().splitlines())}
         except AppManifestError as exc:
-            notes.append(f"This plan does not know which variables and secrets are set. {exc}")
+            notes.append(
+                "This plan does not know which variables, secrets and labels there are, and init "
+                f"cannot create any. {exc}"
+            )
 
     if options.default_branch and default_branch not in ("", options.default_branch):
         raise InitError(f"The default branch of {full_name} is {default_branch!r}. Check it.")
@@ -476,7 +514,7 @@ def make_plan(options: Options, repo: Repo, release: Release) -> Plan:
         ci_workflows=ci_workflows,
         tracker=tracker,
         apps=apps,
-        labels=_plan_labels(options),
+        labels=_plan_labels(options, repo),
         variables=variables,
         secrets=secrets,
         repo_settings=_plan_repo_settings(repo),
@@ -488,6 +526,8 @@ def make_plan(options: Options, repo: Repo, release: Release) -> Plan:
 def _check_options(options: Options) -> None:
     for field in fields(options):
         value = getattr(options, field.name)
+        if field.name == "variable":
+            continue  # `variable_values` checks them, without showing a value.
         for item in value if isinstance(value, tuple) else (value,):
             option = _option(field.name)
             if re.fullmatch(r"<.*>", item):
@@ -522,6 +562,27 @@ def _check_options(options: Options) -> None:
                 f"{_option(name)} must be the App's name in its URL plus [bot], such as "
                 f"'acme-reviewer[bot]', got {login!r}"
             )
+    variable_values(options)
+
+
+def variable_values(options: Options) -> dict[str, str]:
+    """Return the values of `--variable`. They end up in public, so a key must not slip in."""
+    values = {}
+    for item in options.variable:
+        name, found, value = item.partition("=")
+        if not found:
+            raise InitError("--variable must have the form NAME=VALUE")
+        if name == "LLM_BASE_URL":
+            # A login or a query could contain a key.
+            pattern, wanted = r"https?://[^\s/?#@]+(/[^\s?#@]*)?", "a URL, without a login or a `?`"
+        elif name.endswith("_MODEL"):
+            pattern, wanted = r"[\w.-]+/[\w./:@-]+", f"provider/model, such as {DEFAULT_MODEL}"
+        else:
+            pattern, wanted = r"[\w.]+", "the App's client ID, such as Iv23abc"
+        if not re.fullmatch(pattern, value, re.ASCII):
+            raise InitError(f"{name} must be {wanted}")
+        values[name] = value
+    return values
 
 
 def _choose_checks(
@@ -607,12 +668,25 @@ def _plan_app(
     questions: list[Question],
 ) -> App:
     login = getattr(options, f"{role}_login") or None
-    has_settings = None if repo.existing is None else set(setting_names(role)) <= repo.existing
+    names = set(setting_names(role))
+    has_settings = None if repo.existing is None else names <= repo.existing
+    # If the config exists, init could not add the login of a new App to it.
+    can_create = (
+        login is None
+        and repo.existing is not None
+        and not names & repo.existing
+        and not (repo.root / DEFAULT_CONFIG_FILENAME).exists()
+    )
     if login is None:
         place = repo.apps_url or "https://github.com/settings/apps"
         text = f"What is the login of the {role.title()} App? "
         if has_settings:
             text += f"Its variable and secret are set already, so it should be at {place}."
+        elif can_create:
+            text += (
+                "If it does not exist, leave this out and add --apply. Then init creates it, and "
+                "a person confirms that in the browser."
+            )
         else:
             text += (
                 f"If it does not exist, create it at {place} with the permissions that this plan "
@@ -620,7 +694,7 @@ def _plan_app(
             )
         text += " The login is the App's name in its URL plus [bot]."
         questions.append(Question(f"{role}_login", text))
-    return App(role, login, permissions, has_settings)
+    return App(role, login, permissions, has_settings, can_create)
 
 
 def _look_up_tracker(
@@ -738,7 +812,7 @@ def _check_config(text: str, *, is_complete: bool) -> None:
         raise InitError(problem)
 
 
-def _plan_labels(options: Options) -> tuple[Label, ...]:
+def _plan_labels(options: Options, repo: Repo) -> tuple[Label, ...]:
     names = LabelsConfig(ready_for_work=_ready_label(options))
     on_github = list(_LABELS)
     if options.mode != "full" or options.tracker != "github":
@@ -748,7 +822,14 @@ def _plan_labels(options: Options) -> tuple[Label, ...]:
     places = [("github", field) for field in on_github]
     if options.tracker != "github":
         places += [(options.tracker, field) for field in _ISSUE_LABELS]
-    return tuple(Label(getattr(names, field), where, *_LABELS[field]) for where, field in places)
+
+    def label(where: str, field: str) -> Label:
+        name = getattr(names, field)
+        known = repo.labels if where == "github" else None
+        exists = None if known is None else name.lower() in known
+        return Label(name, where, *_LABELS[field], exists)
+
+    return tuple(label(*place) for place in places)
 
 
 def _ready_label(options: Options) -> str:
@@ -793,7 +874,7 @@ def _plan_settings(
         secrets[key] = f"Private key of the {app.role.title()} App, the whole .pem file"
     variables["LLM_BASE_URL"] = "Address of your OpenAI-compatible LLM endpoint"
     model = (
-        "such as litellm/glm-5.3-flash. If it takes less than 200,000 tokens of context or 32,000 "
+        f"such as {DEFAULT_MODEL}. If it takes less than 200,000 tokens of context or 32,000 "
         'of output, see "Choose the model" in the README'
     )
     variables["REVIEWER_MODEL"] = f"Model for reviews, {model}"
@@ -806,6 +887,11 @@ def _plan_settings(
         secrets["JIRA_EMAIL"] = "Email address of the worker's Jira account"
         secrets["JIRA_API_TOKEN"] = "API token of the worker's Jira account"
     secrets.update(_HITL_SECRETS.get(options.hitl, {}))
+    if unknown := variable_values(options).keys() - variables.keys():
+        raise InitError(
+            f"--variable is only for {', '.join(variables)}, not for {', '.join(sorted(unknown))}. "
+            "Never pass a secret as an option."
+        )
 
     def settings(purposes: dict[str, str]) -> tuple[Setting, ...]:
         known = repo.existing
@@ -870,6 +956,8 @@ def _add_notes(
             f"Not the same as on origin/{repo.default_branch}: {', '.join(differs)}. The checks "
             "above come from your working tree."
         )
+    if kept := sorted(variable_values(options).keys() & (repo.existing or frozenset())):
+        notes.append(f"Set already, so init does not change it: {', '.join(kept)}")
     opencode = root / ".opencode"
     # `run-agent` falls back to the built-in `opencode.ci.template.json`, but not to these.
     needed = ["agents/reviewer.md", "skills/pr-review/SKILL.md"]
@@ -896,15 +984,19 @@ def _add_notes(
 
 
 def _changed_workflows(repo: Repo) -> set[str]:
-    """Names of the workflow files that differ from the default branch, as far as known."""
+    return {Path(path).name for path in _changed_paths(repo, WORKFLOWS_DIR)}
+
+
+def _changed_paths(repo: Repo, *paths: str) -> set[str]:
+    """Files at `paths` that differ from the default branch, as far as known."""
     changed = ""
     for args in (
         ("diff", "--name-only", "-z", f"origin/{repo.default_branch}"),
         ("ls-files", "--others", "-z"),
     ):
         with contextlib.suppress(InitError):
-            changed += _git(repo.root, *args, "--", WORKFLOWS_DIR, problem="unknown")
-    return {Path(path).name for path in changed.split("\0")}
+            changed += _git(repo.root, *args, "--", *paths, problem="unknown")
+    return set(filter(None, changed.split("\0")))
 
 
 # ---------------------------------------------------------------------------
@@ -1099,29 +1191,8 @@ def write_files(plan: Plan) -> tuple[str, ...]:
 
 
 # ---------------------------------------------------------------------------
-# The command and its output
+# The output
 # ---------------------------------------------------------------------------
-
-
-def run_init(args: argparse.Namespace, out: TextIO) -> int:
-    """Run `rf-ci init`. Return 0 if the plan is complete, 3 if questions are open, 1 on errors."""
-    values = {field.name: getattr(args, field.name) for field in fields(Options)}
-    options = Options(**{k: tuple(v) if isinstance(v, list) else v for k, v in values.items()})
-    try:
-        if args.config or args.github_output:
-            raise InitError("init does not use --config and --github-output")
-        plan = make_plan(options, inspect_repo(options, Path.cwd()), find_release(options.pin))
-        written = () if args.dry_run or plan.questions else write_files(plan)
-    except (InitError, OSError, ValueError) as exc:
-        if not args.json:
-            raise
-        out.write(json.dumps({"schema": 1, "status": "error", "error": str(exc)}, indent=2) + "\n")
-        return 1
-    if args.json:
-        out.write(json.dumps(to_json(plan, written), indent=2) + "\n")
-    else:
-        out.write(to_text(plan, written, dry_run=args.dry_run))
-    return QUESTIONS_OPEN if plan.questions else 0
 
 
 def _option(field: str) -> str:
@@ -1129,12 +1200,15 @@ def _option(field: str) -> str:
 
 
 def next_command(plan: Plan) -> str:
-    """The command that answers the open questions, with `<...>` where a value is missing."""
+    """The command that has all answers, with `<...>` where a value is missing."""
     words = ["rf-ci", "init"]
     for field in fields(plan.options):
         value = getattr(plan.options, field.name)
         for item in value if isinstance(value, tuple) else (value,):
-            if item and (item != field.default or field.name == "mode"):
+            is_basic = field.name == "mode" or (
+                field.name == "tracker" and plan.options.mode == "full"
+            )
+            if item and (item != field.default or is_basic):
                 words += [_option(field.name), item]
     for question in plan.questions:
         values: tuple[str, ...] = (f"<{question.field.replace('_', ' ')}>",)
@@ -1148,7 +1222,9 @@ def next_command(plan: Plan) -> str:
     return shlex.join(words)
 
 
-def to_json(plan: Plan, written: tuple[str, ...] = ()) -> dict[str, Any]:
+def to_json(
+    plan: Plan, written: tuple[str, ...] = (), *, installed: frozenset[str] = frozenset()
+) -> dict[str, Any]:
     """The plan for programs. `tests/test_init.py` documents the format."""
     is_open = bool(plan.questions)
     return {
@@ -1163,6 +1239,7 @@ def to_json(plan: Plan, written: tuple[str, ...] = ()) -> dict[str, Any]:
             for question in plan.questions
         ],
         "next_command": next_command(plan),
+        "applied": [],  # What `init_apply` has changed on GitHub.
         "written": list(written),
         "repository": plan.repo.full_name,
         "directory": str(plan.repo.root),
@@ -1185,12 +1262,15 @@ def to_json(plan: Plan, written: tuple[str, ...] = ()) -> dict[str, Any]:
         "secrets": [asdict(secret) for secret in plan.secrets],
         "repository_settings": [asdict(setting) for setting in plan.repo_settings],
         "after_merge": f"To start the loop, {_after_merge(plan.options)}",
+        "left": [asdict(step) for step in steps_left(plan, installed)],
         "notes": list(plan.notes),
     }
 
 
-def to_text(plan: Plan, written: tuple[str, ...] = (), *, dry_run: bool = True) -> str:
-    """The plan for people."""
+def to_text(
+    plan: Plan, written: tuple[str, ...] = (), *, dry_run: bool = True, suffix: str = " --dry-run"
+) -> str:
+    """The plan for people. `suffix` completes the command that answers the questions."""
     options, repo, release = plan.options, plan.repo, plan.release
     lines = [
         f"Set-up of recursion-foundry-ci v{release.version} for {repo.full_name}",
@@ -1219,7 +1299,7 @@ def to_text(plan: Plan, written: tuple[str, ...] = (), *, dry_run: bool = True) 
     lines += ["", "Files"]
     for file in plan.files:
         state = "written" if file.path in written else file.action
-        lines.append(f"  {state}: {file.path}")
+        lines.append(f"  {state}: {describe_file(file.path)}")
     lines.append(f"  The workflows run commit {release.commit} (v{release.version}).")
     if plan.ci_workflows:
         lines.append(f"  {CI_GATE} starts after: {', '.join(plan.ci_workflows)}")
@@ -1228,9 +1308,9 @@ def to_text(plan: Plan, written: tuple[str, ...] = (), *, dry_run: bool = True) 
         lines += ["", f"Content of {DEFAULT_CONFIG_FILENAME}"]
         lines += [f"  {line}".rstrip() for line in config.splitlines()]
 
-    lines += ["", *_steps(plan)]
-    # Nothing shows reliably how this was started.
-    uvx = " (after `uvx --from ...`, if you used it)"
+    lines += ["", "What is left to do", *step_lines(steps_left(plan))]
+    if names := _set_already(plan):
+        lines.append(f"  There already: {names}")
     if plan.notes:
         lines += ["", "Notes", *(f"  - {note}" for note in plan.notes)]
     if plan.questions:
@@ -1240,56 +1320,120 @@ def to_text(plan: Plan, written: tuple[str, ...] = (), *, dry_run: bool = True) 
             if question.candidates and question.field != "check":
                 lines.append(f"     Possible: {', '.join(question.candidates)}")
             lines.append(f"     Answer with {question.option}")
-        lines += ["", f"Nothing was written. Answer the questions, for example with{uvx}:"]
-        lines.append(f"  {next_command(plan)} --dry-run")
+        lines += ["", f"Nothing was written. Answer the questions, for example with{UVX_HINT}:"]
+        lines.append(f"  {next_command(plan)}{suffix}")
     elif written:
-        lines += [
-            "",
-            "The files are written. Do the steps above, and merge the files before the last one.",
-        ]
+        lines += ["", "The files are written. Now do the steps above."]
     elif all(file.action == "unchanged" for file in plan.files):
         lines += ["", "All files are there already. Nothing was written."]
     elif dry_run:
-        lines += ["", f"Nothing was written. To write the files, run{uvx}:"]
+        lines += ["", f"Nothing was written. To write the files, run{UVX_HINT}:"]
         lines.append(f"  {next_command(plan)}")
     # The names of jobs and files may come from someone else.
     return "".join(f"{_escape(line)}\n" for line in lines)
 
 
-def _steps(plan: Plan) -> list[str]:
-    """What init does not do."""
+def describe_file(path: str) -> str:
+    name = path.removeprefix(f"{WORKFLOWS_DIR}/")
+    return f"{path} ({WORKFLOWS[name]})" if name in WORKFLOWS else path
+
+
+def steps_left(plan: Plan, installed: frozenset[str] = frozenset()) -> tuple[Step, ...]:
+    """What is left to do, in this order. `installed` has the roles of the installed Apps."""
     repo = plan.repo
-    target = shlex.quote(repo.full_name)
-    lines = ["Steps on GitHub, which init does not do for you"]
+    target = f"--repo {shlex.quote(repo.full_name)}"
+    apps_url = repo.apps_url or "https://github.com/settings/apps"
+    steps = []
+    app_pages = {}
     for app in plan.apps:
-        wanted = ", ".join(f"{name}: {level}" for name, level in app.permissions.items())
-        known = app.login or "not known yet"
-        lines += [
-            f"  - {app.role.title()} App ({known}), installed on {repo.full_name}, with the",
-            f"    permissions {wanted}",
-        ]
-    lines.append("  - Labels")
-    lines += [
-        f"    gh label create {shlex.quote(label.name)} --repo {target} --force "
-        f"--color {label.color} --description {shlex.quote(label.description)}"
-        for label in plan.labels
-        if label.where == "github"
-    ]
+        permissions = ", ".join(f"{name}: {level}" for name, level in app.permissions.items())
+        title = f"{app.role.title()} App"
+        if app.login is None:
+            text = f"Create the {title} and install it on {repo.full_name}. Its permissions: "
+            steps.append(Step("app", app.role, text + permissions, url=apps_url))
+            continue
+        slug = app.login.removesuffix("[bot]")
+        app_pages[app.role] = f"{apps_url}/{slug}"
+        if app.role not in installed:
+            text = (
+                f"Install the {title} {slug} on {repo.full_name}, if it is not listed at "
+                f"https://github.com/{repo.full_name}/settings/installations. "
+                f"Its permissions: {permissions}"
+            )
+            url = f"https://github.com/apps/{slug}/installations/new"
+            steps.append(Step("app", app.role, text, url=url))
+
+    for label in plan.labels:
+        if label.where == "github" and not label.exists:
+            command = (
+                f"gh label create {shlex.quote(label.name)} {target} --color {label.color} "
+                f"--description {shlex.quote(label.description)}"
+            )
+            steps.append(Step("label", label.name, label.description, command))
     if elsewhere := [label.name for label in plan.labels if label.where != "github"]:
-        lines.append(f"    In {TRACKERS[plan.options.tracker]}: {', '.join(elsewhere)}")
-    for kind, settings in (("variable", plan.variables), ("secret", plan.secrets)):
-        unless = ", unless they read a file" if kind == "secret" else ""
-        lines.append(f"  - {kind.title()}s. The commands ask for the value{unless}")
-        for setting in settings:
-            if setting.is_set:
-                lines.append(f"    {setting.name} is set already")
-                continue
-            # The prompt of `gh` takes only one line.
-            role, is_key, _ = setting.name.partition("_APP_PRIVATE_KEY")
-            source = f" < path/to/{role.lower()}.private-key.pem" if is_key else ""
-            lines.append(f"    gh {kind} set {setting.name} --repo {target}{source}")
-            lines.append(f"      {setting.purpose}")
-    for setting in plan.repo_settings:
-        lines += [f"  - {setting.text}", f"    {setting.url}"]
-    lines.append(f"  - After the files are merged: {_after_merge(plan.options)}")
+        text = f"In {TRACKERS[plan.options.tracker]}, create the labels {', '.join(elsewhere)}"
+        steps.append(Step("label", "", text))
+
+    values = variable_values(plan.options)
+    for setting in plan.variables:
+        if not setting.is_set:
+            value = values.get(setting.name)
+            body = f" --body {shlex.quote(value)}" if value else ""
+            command = f"gh variable set {setting.name} {target}{body}"
+            steps.append(Step("variable", setting.name, setting.purpose, command))
+    for setting in plan.secrets:
+        if setting.is_set:
+            continue
+        # The prompt of `gh` takes only one line.
+        role, is_key, _ = setting.name.partition("_APP_PRIVATE_KEY")
+        source = f" < path/to/{role.lower()}.private-key.pem" if is_key else ""
+        text = setting.purpose
+        if is_key and (page := app_pages.get(role.lower())):
+            text += f". If you do not have it, generate a new one at {page}"
+        command = f"gh secret set {setting.name} {target}{source}"
+        steps.append(Step("secret", setting.name, text, command))
+
+    models = {value for name, value in values.items() if name.endswith("_MODEL")}
+    if models - {DEFAULT_MODEL} and not (repo.root / ".opencode").exists():
+        text = (
+            f"The built-in configuration knows only {DEFAULT_MODEL}. For another model, add an "
+            '.opencode folder as described under "Choose the model".'
+        )
+        steps.append(Step("model", "", text, url=f"{UPSTREAM_URL}#quickstart"))
+    for item in plan.repo_settings:
+        steps.append(Step("repository-setting", item.id, item.text, url=item.url))
+
+    changed = _changed_paths(repo, *(file.path for file in plan.files))
+    if paths := [f.path for f in plan.files if f.action == "create" or f.path in changed]:
+        text = f"Commit and push the files, open a pull request, and merge it into {repo.default_branch}"
+        command = (
+            f"git switch -c set-up-rf-ci && git add {shlex.join(paths)} && "
+            "git commit -m 'Set up recursion-foundry-ci' && git push -u origin set-up-rf-ci"
+        )
+        steps.append(Step("files", "", text, command))
+    text = f"After the files are merged: {_after_merge(plan.options)}"
+    return (*steps, Step("start", "", text))
+
+
+def _set_already(plan: Plan) -> str:
+    names = [item.name for item in (*plan.variables, *plan.secrets) if item.is_set]
+    names += [label.name for label in plan.labels if label.exists]
+    return ", ".join(names)
+
+
+def step_lines(steps: tuple[Step, ...]) -> list[str]:
+    headings = {
+        "label": "Labels",
+        "variable": "Variables. A command without a value asks for it",
+        "secret": "Secrets. The commands ask for the value, unless they read a file",
+    }
+    lines: list[str] = []
+    for step in steps:
+        if step.kind not in headings or not step.command:
+            lines.append(f"  - {step.text}")
+        elif (heading := f"  - {headings[step.kind]}") not in lines:
+            lines.append(heading)
+        lines += [f"    {line}" for line in (step.command, step.url) if line]
+        if step.kind in ("variable", "secret"):
+            lines.append(f"      {step.text}")
     return lines

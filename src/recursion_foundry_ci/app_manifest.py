@@ -118,15 +118,21 @@ def app_permissions(mode: str, *, poller: bool = False) -> dict[str, dict[str, s
     return apps
 
 
+def default_app_name(full_name: str, role: str) -> str:
+    """The name that `create_app` proposes. If the user keeps it, it is also the App's slug,
+    in lower case."""
+    # Names are unique across GitHub, so include the repository.
+    prefix = re.sub(r"[^A-Za-z0-9]+", "-", full_name)
+    prefix = prefix[: MAX_NAME_LENGTH - len(role) - 1].strip("-")
+    return f"{prefix}-{role}"
+
+
 def build_manifest(
     repo: TargetRepo, role: str, permissions: Mapping[str, str], redirect_url: str
 ) -> dict[str, Any]:
     homepage = f"https://github.com/{repo.full_name}"
-    # Names are unique across GitHub, so include the repository.
-    prefix = re.sub(r"[^A-Za-z0-9]+", "-", repo.full_name)
-    prefix = prefix[: MAX_NAME_LENGTH - len(role) - 1].strip("-")
     return {
-        "name": f"{prefix}-{role}",
+        "name": default_app_name(repo.full_name, role),
         "url": homepage,
         # GitHub requires a public URL here, even for an inactive webhook.
         "hook_attributes": {"url": homepage, "active": False},
@@ -230,7 +236,7 @@ def create_app(
                 "If your browser runs on another computer, first run this there: "
                 f"ssh -L {port}:127.0.0.1:{port} <this host>"
             )
-        say("Waiting for GitHub. Press Ctrl-C to stop.")
+        say(f"Waiting for GitHub, for up to {timeout_s / 60:.0f} minutes. Press Ctrl-C to stop.")
         # In a thread, because some browsers block until they are closed.
         threading.Thread(target=open_browser, args=(server.url,), daemon=True).start()
         deadline = time.monotonic() + timeout_s

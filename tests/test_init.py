@@ -64,6 +64,7 @@ class FakeGitHub:
         self.disabled: list[str] = []
         self.variables: list[str] = []
         self.secrets: list[str] = []
+        self.labels: list[str] = []
         self.error = ""
 
     def __call__(self, args: list[str], stdin: str) -> subprocess.CompletedProcess[str]:
@@ -75,6 +76,11 @@ class FakeGitHub:
         elif args[:2] == ["api", "repos/acme/widgets/actions/workflows"]:
             assert "--paginate" in args
             out = "".join(f"{WORKFLOWS}/{name}\n" for name in self.disabled)
+        elif args[:2] == ["api", "repos/acme/widgets/labels?per_page=100"]:
+            assert "--paginate" in args
+            out = "".join(f"{name}\n" for name in self.labels)
+        elif args[0] == "api" and args[1].startswith(("apps/", "repos/acme/widgets/actions/var")):
+            return subprocess.CompletedProcess(args, 1, "", "gh: Not Found (HTTP 404)")
         elif args[:2] in (["variable", "list"], ["secret", "list"]):
             names = self.variables if args[0] == "variable" else self.secrets
             out = json.dumps([{"name": name} for name in names])
@@ -396,6 +402,7 @@ def test_json_format(repo: Path) -> None:
         "status",
         "questions",
         "next_command",
+        "applied",
         "written",
         "repository",
         "directory",
@@ -413,6 +420,7 @@ def test_json_format(repo: Path) -> None:
         "secrets",
         "repository_settings",
         "after_merge",
+        "left",
         "notes",
     ]
     assert plan["directory"] == str(repo.resolve())
@@ -424,8 +432,10 @@ def test_json_format(repo: Path) -> None:
         ],
         "unresolved": [],
     }
-    assert set(plan["apps"][0]) == {"role", "login", "permissions", "has_settings"}
-    assert set(plan["labels"][0]) == {"name", "where", "color", "description"}
+    app = {"role", "login", "permissions", "has_settings", "can_create"}
+    assert set(plan["apps"][0]) == app
+    assert set(plan["labels"][0]) == {"name", "where", "color", "description", "exists"}
+    assert set(plan["left"][0]) == {"kind", "name", "text", "command", "url"}
     assert set(plan["variables"][0]) == {"name", "purpose", "is_set"}
     assert set(plan["secrets"][0]) == {"name", "purpose", "is_set"}
     assert set(plan["repository_settings"][0]) == {"id", "text", "url"}
@@ -484,7 +494,11 @@ def test_every_option_is_a_field_and_every_question_an_option(repo: Path) -> Non
         patch.setattr("sys.stdout", out)
         assert run_cli(["init", "--help"]) == 0
     options = set(re.findall(r"^  (--[a-z-]+)", out.getvalue(), re.M))
-    assert options == {init._option(f.name) for f in fields(Options)} | {"--json", "--dry-run"}
+    assert options == {init._option(f.name) for f in fields(Options)} | {
+        "--json",
+        "--dry-run",
+        "--apply",
+    }
 
 
 def _with_jobs(*jobs: str) -> str:
@@ -859,7 +873,7 @@ def test_what_github_knows(repo: Path, github: FakeGitHub) -> None:
     assert "organizations/acme/settings/apps" in plan["questions"][0]["text"]
     # A command for them would replace a value that works.
     out = _run("--dry-run")[1]
-    assert "REVIEWER_APP_PRIVATE_KEY is set already" in out
+    assert "There already: REVIEWER_APP_CLIENT_ID, REVIEWER_APP_PRIVATE_KEY\n" in out
     assert "gh secret set LLM_API_KEY" in out and "set REVIEWER_APP" not in out
 
     assert plan["notes"][0].startswith("PRs from forks are never reviewed")
@@ -892,7 +906,7 @@ def test_fork(repo: Path, github: FakeGitHub) -> None:
 
 def test_each_app_has_its_own_key_file(repo: Path) -> None:
     out = _run("--dry-run", *SET_UPS["standalone-review"])[1]
-    assert "Variables. The commands ask for the value\n" in out
+    assert "Variables. A command without a value asks for it\n" in out
     assert "Secrets. The commands ask for the value, unless they read a file\n" in out
     files = dict(re.findall(r"gh secret set (\w+)_APP_PRIVATE_KEY .* < (\S+)", out))
     assert files == {

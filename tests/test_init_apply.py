@@ -1,0 +1,928 @@
+"""Tests for the command `rf-ci init` (REC-104): its questions, and what it changes on GitHub.
+
+`World` stands in for GitHub: for `gh`, for the browser, and for the API that hands out the
+key of a new App. Only the loopback server between them is real. `Terminal` stands in for
+the user.
+"""
+
+from __future__ import annotations
+
+import functools
+import io
+import json
+import os
+import re
+import select
+import shlex
+import subprocess
+import sys
+import termios
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from recursion_foundry_ci import app_manifest, init, init_apply
+from recursion_foundry_ci.cli import run_cli
+from recursion_foundry_ci.config import load_config
+from recursion_foundry_ci.init import InitError
+from tests.test_app_manifest import _callback_url, _Form, _get
+from tests.test_init import CI, CONFIG, JIRA, MATRIX, REVIEWER, WORKFLOWS, _git, _tree
+
+SECRET = "c2VjcmV0"  # Part of every value that must not show up anywhere.
+APPS = {"reviewer": "acme-widgets-reviewer", "worker": "acme-widgets-worker"}
+URL = "https://llm.example.com/v1"
+VARIABLES = ["--variable", f"LLM_BASE_URL={URL}", "--variable", "REVIEWER_MODEL=litellm/x"]
+MEMORY = ".git/rf-ci-init.json"
+
+
+class World:
+    """GitHub, with one repository. Counts the events at which something can go wrong."""
+
+    def __init__(self) -> None:
+        self.owner = {"login": "acme", "type": "Organization"}
+        self.admin = True
+        self.variables: dict[str, str] = {}
+        self.secrets: dict[str, str] = {}
+        self.labels: dict[str, tuple[str, str]] = {"bug": ("ff0000", "mine")}
+        self.apps: dict[str, str] = {}  # Client IDs by slug.
+        self.apps_created = 0
+        self.writes: list[list[str]] = []
+        self.opened: list[str] = []
+        self.keys: dict[str, str] = {}
+        self.new_slug = ""  # What the user renames an App to.
+        self.failures: dict[str, list[str]] = {}
+        self.events: list[str] = []
+        self.interrupt_at = -1
+        self.browser_works = True
+
+    def event(self, name: str) -> None:
+        self.events.append(name)
+        if len(self.events) - 1 == self.interrupt_at:
+            raise KeyboardInterrupt
+
+    def gh(self, args: list[str], stdin: str) -> subprocess.CompletedProcess[str]:
+        def answer(out: str = "") -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(args, 0, out, "")
+
+        def error(text: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(args, 1, "", text)
+
+        if args[0] == "api":
+            assert not {"-X", "--method", "-f", "-F", "--input"} & set(args)
+            path = args[1].removeprefix("repos/acme/widgets")
+            if path == "":
+                repo = {"full_name": "acme/widgets", "default_branch": "main", "private": True}
+                return answer(
+                    json.dumps(repo | {"owner": self.owner, "permissions": {"admin": self.admin}})
+                )
+            if path == "/actions/workflows":
+                return answer()
+            if path.startswith("/labels"):
+                return answer("".join(f"{name}\n" for name in self.labels))
+            if (name := path.removeprefix("/actions/variables/")) in self.variables:
+                return answer(self.variables[name] + "\n")
+            if (slug := path.removeprefix("apps/")) in self.apps:
+                return answer(self.apps[slug] + "\n")
+            return error("gh: Not Found (HTTP 404)")
+        if args[1] == "list":
+            names = self.variables if args[0] == "variable" else self.secrets
+            return answer(json.dumps([{"name": name} for name in names]))
+
+        kind, verb, name = args[:3]
+        assert args[3:5] == ["--repo", "github.com/acme/widgets"]
+        self.event(f"before {kind} {name}")
+        self.writes.append(args)
+        if self.failures.get(name):
+            return error(self.failures[name].pop(0))
+        if (kind, verb) == ("variable", "set"):
+            assert args[5] == "--body" and not stdin
+            self.variables[name] = args[6]
+        elif (kind, verb) == ("secret", "set"):
+            assert len(args) == 5 and SECRET in stdin
+            self.secrets[name] = stdin
+        else:
+            assert (kind, verb) == ("label", "create")
+            assert (args[5], args[7]) == ("--color", "--description") and len(args) == 9
+            if name.lower() in map(str.lower, self.labels):
+                return error(f'label with name "{name}" already exists; use `--force` to update')
+            self.labels[name] = (args[6], args[8])
+        self.event(f"after {kind} {name}")
+        return answer()
+
+    def gh_on_terminal(self, args: list[str]) -> int:
+        """`gh` asks the user itself, so only the command is known here."""
+        kind, verb, name, *rest = args
+        assert (kind, verb, rest) == ("secret", "set", ["--repo", "github.com/acme/widgets"])
+        self.event(f"before secret {name}")
+        self.writes.append(args)
+        if self.failures.get(name):
+            self.failures[name].pop(0)
+            return 1
+        self.secrets[name] = SECRET
+        self.event(f"after secret {name}")
+        return 0
+
+    def open_browser(self, url: str) -> None:
+        """Do what the user does in the browser: create the App, or nothing."""
+        self.opened.append(url)
+        if not url.startswith("http://127.0.0.1") or not self.browser_works:
+            return
+        form = _Form(_get(url)[2])
+        slug = self.new_slug or form.manifest["name"].lower()
+        self.apps_created += 1
+        self.apps[slug] = f"Iv23app{self.apps_created}"
+        self.keys[slug] = f"-----BEGIN KEY-----\n{SECRET}{self.apps_created}\n-----END KEY-----\n"
+        _get(_callback_url(form, code=slug))
+
+    def urlopen(self, request: urllib.request.Request, timeout: float) -> Any:
+        if request.get_method() == "GET":
+            return io.BytesIO(b"{}")
+        slug = request.full_url.split("/")[-2]
+        self.event(f"before key of {slug}")
+        app = {"slug": slug, "client_id": self.apps[slug], "pem": self.keys[slug]}
+        app |= {"owner": self.owner, "client_secret": SECRET, "webhook_secret": SECRET}
+        self.event(f"after key of {slug}")
+        return io.BytesIO(json.dumps(app).encode())
+
+
+class Terminal(io.StringIO):
+    """The user at a terminal. `answers` maps a part of the text to what they type.
+
+    A list has the answers for several times. An exception is raised.
+    """
+
+    def __init__(self, world: World, answers: dict[str, Any]) -> None:
+        super().__init__()
+        self.world = world
+        self.answers = {k: list(v) if isinstance(v, list) else v for k, v in answers.items()}
+        self.seen = 0
+        self.count = 0
+
+    def isatty(self) -> bool:
+        return True
+
+    def readline(self, *args: Any) -> str:
+        new = self.getvalue()[self.seen :]
+        # The last one that fits is the closest to the prompt.
+        fitting = [key for key in self.answers if key in new]
+        assert fitting, f"unexpected prompt:\n{new}"
+        key = max(fitting, key=new.rindex)
+        answer = self.answers[key]
+        self.count += 1
+        assert self.count < 100, f"asked too often:\n{new}"
+        if isinstance(answer, list):
+            assert answer, f"asked too often:\n{new}"
+            answer = answer.pop(0)
+        self.world.event(f"prompt {key}")
+        if isinstance(answer, BaseException):
+            raise answer
+        if answer is None:
+            return ""  # Ctrl-D
+        self.write(f"{answer}\n")
+        self.seen = len(self.getvalue())
+        return f"{answer}\n"
+
+
+CONSENT = "Change acme/widgets now?"
+CLIENT_ID = "REVIEWER_APP_CLIENT_ID: "
+INSTALLED = "Press Enter when it is installed"
+SET_SECRET = "Set it now?"
+TRY_AGAIN = "Try again now?"
+ANSWERS: dict[str, Any] = {
+    "What should the loop do?": "",
+    "a Reviewer App for this repository already?": "",
+    "a Worker App for this repository already?": "",
+    CLIENT_ID: "",
+    "LLM_BASE_URL: ": URL,
+    "REVIEWER_MODEL: ": "",
+    "AGENT_MODEL: ": "",
+    CONSENT: "y",
+    INSTALLED: "",
+    SET_SECRET: "",
+    TRY_AGAIN: "y",
+}
+
+
+@pytest.fixture
+def world(monkeypatch: pytest.MonkeyPatch) -> World:
+    world = World()
+    _connect(world, monkeypatch)
+    for name in ("LINEAR_API_KEY", "JIRA_EMAIL", "JIRA_API_TOKEN", "SSH_CONNECTION"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(app_manifest, "_RETRY_DELAYS_S", (0, 0))
+    monkeypatch.setattr(init, "_look_up_tag", lambda tag: "a" * 40)
+    return world
+
+
+def _connect(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(init, "run_gh", world.gh)
+    monkeypatch.setattr(init_apply, "gh_on_terminal", world.gh_on_terminal)
+    monkeypatch.setattr(init_apply, "open_browser", world.open_browser)
+    create = functools.partial(app_manifest.create_app, urlopen=world.urlopen, timeout_s=10)
+    monkeypatch.setattr(init_apply, "create_app", create)
+
+
+def _make_repo(root: Path) -> Path:
+    (root / WORKFLOWS).mkdir(parents=True)
+    (root / WORKFLOWS / "ci.yml").write_text(CI, encoding="utf-8")
+    _git(root, "init", "-q", "-b", "main")
+    _git(root, "remote", "add", "origin", "https://github.com/acme/widgets.git")
+    return root
+
+
+@pytest.fixture
+def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    root = _make_repo(tmp_path / "widgets")
+    monkeypatch.chdir(root)
+    return root
+
+
+def _check_no_secret(world: World, *texts: str) -> None:
+    files = [
+        path.read_bytes().decode(errors="replace")
+        for path in Path.cwd().rglob("*")
+        if path.is_file()
+    ]
+    for text in (*texts, *files, *(" ".join(args) for args in world.writes), *world.opened):
+        assert SECRET not in text
+
+
+def _talk(world: World, *args: str, answers: dict[str, Any] | None = None, code: int = 0) -> str:
+    """Run in a terminal, and return everything on it."""
+    terminal = Terminal(world, ANSWERS | (answers or {}))
+    err = io.StringIO()
+    got = run_cli(["init", *args], stdin=terminal, stdout=terminal, stderr=err)
+    text = terminal.getvalue() + err.getvalue()
+    assert got == code, text
+    _check_no_secret(world, text)
+    return text
+
+
+def _agent(world: World, *args: str, code: int = 0) -> tuple[dict[str, Any], str]:
+    """Run with `--json`, without a terminal. Return the JSON and the progress."""
+    out, err = io.StringIO(), io.StringIO()
+    got = run_cli(["init", "--json", *args], stdin=io.StringIO(), stdout=out, stderr=err)
+    assert got == code, out.getvalue() + err.getvalue()
+    _check_no_secret(world, out.getvalue(), err.getvalue())
+    return json.loads(out.getvalue()), err.getvalue()
+
+
+def _state(world: World) -> dict[str, Any]:
+    return {
+        "variables": dict(world.variables),
+        "secrets": set(world.secrets),
+        "labels": dict(world.labels),
+        "apps": set(world.apps),
+    }
+
+
+# ---------------------------------------------------------------------------
+# In a terminal
+# ---------------------------------------------------------------------------
+
+STANDALONE = {"What should the loop do?": "2"}
+LINEAR_ANSWERS = {
+    "What should the loop do?": "full",
+    "Where are the issues?": "2",
+    "What is the key of the Linear team?": "REC",
+    "Which Linear account": "u-1",
+    "Which Linear state": "Todo",
+    "Where should the worker ask": "1",
+}
+
+
+@pytest.mark.parametrize(
+    ("answers", "roles", "secrets"),
+    [
+        ({}, ["reviewer"], set()),
+        (STANDALONE, ["reviewer", "worker"], set()),
+        (
+            LINEAR_ANSWERS,
+            ["reviewer", "worker"],
+            {"LINEAR_API_KEY", "SLACK_BOT_TOKEN", "SLACK_CHANNEL_ID"},
+        ),
+    ],
+)
+def test_whole_set_up(
+    world: World, repo: Path, answers: dict[str, Any], roles: list[str], secrets: set[str]
+) -> None:
+    text = _talk(world, answers=answers)
+    names = {role.upper() for role in roles}
+    ids = {f"{role.upper()}_APP_CLIENT_ID": f"Iv23app{n}" for n, role in enumerate(roles, 1)}
+    models = {"REVIEWER_MODEL": "litellm/glm-5.3-flash"}
+    if "worker" in roles:
+        models["AGENT_MODEL"] = "litellm/glm-5.3-flash"
+    assert world.variables == ids | models | {"LLM_BASE_URL": URL}
+    assert set(world.secrets) == {f"{n}_APP_PRIVATE_KEY" for n in names} | secrets | {"LLM_API_KEY"}
+    # Each App has its own key.
+    for number, role in enumerate(roles, 1):
+        assert f"{SECRET}{number}\n" in world.secrets[f"{role.upper()}_APP_PRIVATE_KEY"]
+    config = load_config(repo / CONFIG)
+    assert config.bots.reviewer_login == "acme-widgets-reviewer[bot]"
+    if "worker" in roles:
+        assert config.bots.worker_login == "acme-widgets-worker[bot]"
+    assert "bug" in world.labels and "ai-pr" in world.labels
+    assert not any("--force" in args for args in world.writes)
+    for role in roles:
+        assert f"https://github.com/apps/{APPS[role]}/installations/new" in world.opened
+    # The consent comes after the summary, and the login is shown at once.
+    assert text.index("On GitHub, in acme/widgets, init will") < text.index("Change acme/widgets")
+    assert "Its login is acme-widgets-reviewer[bot]" in text
+    # Only what a person has to do is left.
+    left = text[text.index("What is left to do") :]
+    for done in ("gh label", "gh variable", "gh secret", "Install the"):
+        assert done not in left
+    assert "git switch -c set-up-rf-ci && git add .agentic-ci.toml" in left
+    assert "After the files are merged: add the label" in left
+    assert ("In Linear, create the labels" in left) == (answers is LINEAR_ANSWERS)
+    for name in re.findall(r"Written: \.github/workflows/(\S+)", text):
+        assert f"{name} (" in text  # What W1 to W6 are.
+
+    # A second run in the same place has nothing to do.
+    state, files, count = _state(world), _tree(repo), len(world.writes)
+    text = _talk(world, answers=answers)
+    assert "Change acme/widgets now?" not in text and "App for this repository" not in text
+    assert (_state(world), _tree(repo), len(world.writes)) == (state, files, count)
+    assert world.apps_created == len(roles)
+
+
+def test_mode_and_tracker_can_be_given(world: World, repo: Path) -> None:
+    text = _talk(
+        world, "--mode", "review-only", *REVIEWER, *VARIABLES, answers={CONSENT: None}, code=130
+    )
+    assert "What should the loop do?" not in text and "LLM_BASE_URL: " not in text
+    text = _talk(
+        world, "--mode", "full", *REVIEWER, answers={"Where are the issues?": None}, code=130
+    )
+    assert "2. linear: Linear" in text and "Nothing was changed." in text
+    assert world.writes == []
+
+
+def test_wrong_answers_are_asked_again(world: World, repo: Path) -> None:
+    (repo / WORKFLOWS / "ci.yml").write_text(CI + MATRIX, encoding="utf-8")
+    text = _talk(
+        world,
+        answers={
+            "Number (Enter = review-only)": ["9", "everything", "0", "review-only"],
+            "a Reviewer App for this repository already?": ["acme-reviewer", "acme-reviewer[bot]"],
+            "one at a time:": ["", "1"],
+            "One more": [" unit (1, x) ", ""],
+            CLIENT_ID: ["has space", "Iv23abc"],
+            "LLM_BASE_URL: ": ["llm.example.com", f"https://user:{SECRET[::-1]}@x.example", URL],
+            "REVIEWER_MODEL: ": ["glm", "litellm/other"],
+            CONSENT: ["what", "Y"],
+        },
+    )
+    assert world.variables == {
+        "REVIEWER_APP_CLIENT_ID": "Iv23abc",
+        "LLM_BASE_URL": URL,
+        "REVIEWER_MODEL": "litellm/other",
+    }
+    assert load_config(repo / CONFIG).checks.required == ("Tests", "unit (1, x)")
+    assert text.count("That does not work: LLM_BASE_URL must be a URL") == 2
+    assert world.apps_created == 0
+    # Of an App that init did not create, the key and the installation are left.
+    left = text[text.index("What is left to do") :]
+    assert "gh secret set REVIEWER_APP_PRIVATE_KEY" in left and "Install the Reviewer App" in left
+    assert 'described under "Choose the model"' in left
+
+
+def test_what_can_wait_is_left(world: World, repo: Path) -> None:
+    text = _talk(world, answers={"LLM_BASE_URL: ": "", SET_SECRET: "n", INSTALLED: "later"})
+    left = text[text.index("What is left to do") :]
+    assert "gh variable set LLM_BASE_URL --repo acme/widgets\n" in left
+    assert "gh secret set LLM_API_KEY --repo acme/widgets\n" in left
+    assert "https://github.com/apps/acme-widgets-reviewer/installations/new" in left
+    assert set(world.secrets) == {"REVIEWER_APP_PRIVATE_KEY"}
+    # The next run comes back to all three.
+    text = _talk(world)
+    assert text.count("Press Enter when it is installed") == 1
+    assert world.variables["LLM_BASE_URL"] == URL and "LLM_API_KEY" in world.secrets
+    assert world.apps_created == 1
+
+
+# ---------------------------------------------------------------------------
+# Consent
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("answer", ["", "n", "no", None, KeyboardInterrupt()])
+def test_nothing_happens_without_a_yes(world: World, repo: Path, answer: Any) -> None:
+    before = _tree(repo)
+    code = 1 if isinstance(answer, str) else 130
+    text = _talk(world, code=code, answers={CONSENT: answer})
+    assert (world.writes, world.opened, _tree(repo)) == ([], [], before)
+    assert not (repo / MEMORY).exists()
+    if isinstance(answer, str):
+        # The command in the message has all the answers.
+        command = shlex.split(text.strip().splitlines()[-1])
+        assert "Nothing was changed" in text
+        text = _talk(world, *command[2:])
+        assert "LLM_BASE_URL: " not in text and world.apps_created == 1
+
+
+def test_only_files(world: World, repo: Path) -> None:
+    text = _talk(world, *REVIEWER, answers={CONSENT: "f", CLIENT_ID: ""})
+    assert world.writes == [] and (repo / CONFIG).is_file()
+    assert "The files are written" in text and "gh label create ai-pr" in text
+
+
+def test_only_files_needs_the_logins(world: World, repo: Path) -> None:
+    text = _talk(world, answers={CONSENT: ["f", ""]}, code=1)
+    assert "f = only" not in text and world.writes == [] and not (repo / CONFIG).exists()
+
+
+@pytest.mark.parametrize("args", [[], REVIEWER, VARIABLES])
+@pytest.mark.parametrize("how", ["--dry-run", "--json", "--dry-run --json", "pipe in", "pipe out"])
+def test_only_apply_changes_github_without_a_question(
+    world: World, repo: Path, args: list[str], how: str
+) -> None:
+    """The terminal has no answers, so every prompt fails the test."""
+    terminal = Terminal(world, {})
+    streams: dict[str, Any] = {"stdin": terminal, "stdout": terminal}
+    if how == "pipe in":
+        streams["stdin"] = io.StringIO("y\n" * 20)
+    elif how == "pipe out":
+        streams["stdout"] = io.StringIO()
+    options = how.split() if how.startswith("--") else []
+    code = run_cli(["init", *options, *args], stderr=io.StringIO(), **streams)
+    assert code == (0 if args == REVIEWER else 3)
+    assert (world.writes, world.opened, world.events) == ([], [], [])
+
+
+def test_apply_excludes_dry_run(world: World, repo: Path, capsys: Any) -> None:
+    assert run_cli(["init", "--apply", "--dry-run"]) == 2
+    assert world.writes == []
+
+
+def test_without_admin_rights_only_files(world: World, repo: Path) -> None:
+    world.admin = False
+    text = _talk(world, answers={"What is the login of the Reviewer App?": "r[bot]"})
+    assert "not an admin" in text and "Change acme/widgets now?" not in text
+    assert world.writes == [] and (repo / CONFIG).is_file()
+    (repo / CONFIG).unlink()
+    data, _ = _agent(world, "--apply", *REVIEWER, code=1)
+    assert data["status"] == "error" and "not an admin" in data["error"]
+    assert world.writes == [] and not (repo / CONFIG).exists()
+
+
+# ---------------------------------------------------------------------------
+# As an agent
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("extra", [[], ["--mode", "full", "--tracker", "jira", *JIRA]])
+def test_apply(world: World, repo: Path, extra: list[str]) -> None:
+    args = [*extra, *VARIABLES, *(["--hitl", "webhook"] if extra else [])]
+    plan, _ = _agent(world, "--dry-run", *args, code=3)
+    data, progress = _agent(world, "--apply", *args)
+    assert list(data) == list(plan)  # The same format, see `test_json_format`.
+    # The person gets the address and the time limit before anything waits for them.
+    assert re.search(r"open http://127\.0\.0\.1:\d+/ in your browser", progress)
+    assert "for up to" in progress
+    assert data["status"] == "applied"
+    assert {"kind": "app", "name": APPS["reviewer"]} in data["applied"]
+    assert {"kind": "secret", "name": "REVIEWER_APP_PRIVATE_KEY"} in data["applied"]
+    assert {"kind": "label", "name": "ai-pr"} in data["applied"]
+    assert data["written"][0] == CONFIG and (repo / CONFIG).is_file()
+    left = {(step["kind"], step["name"]): step for step in data["left"]}
+    assert ("secret", "LLM_API_KEY") in left and ("app", "reviewer") in left
+    assert left["app", "reviewer"]["url"].endswith("acme-widgets-reviewer/installations/new")
+    assert left["secret", "LLM_API_KEY"]["command"].startswith("gh secret set LLM_API_KEY")
+    assert not {("variable", "LLM_BASE_URL"), ("label", "ai-pr")} & left.keys()
+    assert (("variable", "AGENT_MODEL") in left) == bool(extra)
+    assert [step["kind"] for step in data["left"]][-2:] == ["files", "start"]
+    assert data["next_command"].endswith(" --apply")
+
+    count = len(world.writes)
+    again, _ = _agent(world, *shlex.split(data["next_command"])[2:])
+    assert (again["applied"], again["written"], len(world.writes)) == ([], [], count)
+    assert again["left"] == data["left"]
+
+
+def test_apply_with_open_questions(world: World, repo: Path) -> None:
+    (repo / WORKFLOWS / "ci.yml").write_text(CI + MATRIX, encoding="utf-8")
+    before = _tree(repo)
+    data, _ = _agent(world, "--apply", code=3)
+    # Not the login of the App: init would create it.
+    assert [question["option"] for question in data["questions"]] == ["--check"]
+    assert "--reviewer-login" not in data["next_command"]
+    assert data["next_command"].endswith(" --apply")
+    assert (data["status"], data["applied"], world.writes) == ("questions", [], [])
+    assert _tree(repo) == before
+    out = io.StringIO()
+    assert run_cli(["init", "--apply"], stdin=io.StringIO(), stdout=out) == 3
+    assert out.getvalue().endswith(" --apply\n") and world.writes == []
+
+
+def test_apply_never_asks(world: World, repo: Path) -> None:
+    terminal = Terminal(world, {})
+    assert run_cli(["init", "--apply", *VARIABLES], stdin=terminal, stdout=terminal) == 0
+    assert "gh secret set LLM_API_KEY" in terminal.getvalue()
+    assert world.apps_created == 1 and "LLM_API_KEY" not in world.secrets
+
+
+def test_nobody_creates_the_app(world: World, repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    world.browser_works = False
+    create = functools.partial(app_manifest.create_app, urlopen=world.urlopen, timeout_s=0.2)
+    monkeypatch.setattr(init_apply, "create_app", create)
+    data, progress = _agent(world, "--apply", *VARIABLES, code=1)
+    assert "No answer from GitHub" in data["error"] and "No answer from GitHub" in progress
+    assert {"kind": "label", "name": "ai-pr"} in data["applied"]
+    assert "app reviewer" in progress[progress.index("Not done") :]
+    assert not (repo / CONFIG).exists()
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "LLM_API_KEY=" + SECRET,
+        SECRET,
+        "LLM_BASE_URL=" + SECRET,
+        f"LLM_BASE_URL=https://x.example/?key={SECRET}",
+        f"LLM_BASE_URL=https://user:{SECRET}@x.example",
+        "REVIEWER_MODEL=" + SECRET,
+        f"REVIEWER_APP_CLIENT_ID=-----BEGIN KEY-----\n{SECRET}",
+        "AGENT_MODEL=litellm/x",  # Not in this mode.
+    ],
+)
+def test_variables_take_no_secret(world: World, repo: Path, value: str) -> None:
+    data, _ = _agent(world, "--apply", "--variable", value, code=1)
+    assert data["status"] == "error" and world.writes == []
+
+
+# ---------------------------------------------------------------------------
+# What exists is not changed
+# ---------------------------------------------------------------------------
+
+
+def test_existing_things_are_untouched(world: World, repo: Path) -> None:
+    world.labels |= {"AI-PR": ("123456", "ours"), "needs-human": ("654321", "ours too")}
+    world.variables = {"LLM_BASE_URL": "https://old.example"}
+    world.secrets = {"LLM_API_KEY": "old"}
+    before = _state(world)
+    data, _ = _agent(world, "--apply", *VARIABLES)
+    assert before["labels"].items() <= world.labels.items() and "ai-pr" not in world.labels
+    assert world.variables["LLM_BASE_URL"] == "https://old.example"
+    assert world.secrets["LLM_API_KEY"] == "old"
+    touched = {args[2] for args in world.writes}
+    assert not touched & {"ai-pr", "needs-human", "LLM_BASE_URL", "LLM_API_KEY"}
+    assert any("does not change it: LLM_BASE_URL" in note for note in data["notes"])
+
+
+def test_set_after_the_plan_was_made(world: World, repo: Path, monkeypatch: Any) -> None:
+    summary = init_apply._summary
+
+    def someone_is_faster(*args: Any) -> str:
+        world.labels["Ai-Pr"] = ("123456", "theirs")
+        world.variables["LLM_BASE_URL"] = "https://theirs.example"
+        world.secrets["LLM_API_KEY"] = "theirs"
+        return summary(*args)
+
+    monkeypatch.setattr(init_apply, "_summary", someone_is_faster)
+    text = _talk(world)
+    for name in ("ai-pr", "LLM_BASE_URL", "LLM_API_KEY"):
+        assert f"Done: label {name}\n" not in text and f" set {name} " not in text
+    assert "gh label create" not in text
+    assert world.labels["Ai-Pr"] == ("123456", "theirs") and "ai-pr" not in world.labels
+    assert world.variables["LLM_BASE_URL"] == "https://theirs.example"
+    assert world.secrets["LLM_API_KEY"] == "theirs"
+
+
+def test_no_app_if_the_config_exists(world: World, repo: Path) -> None:
+    """init could not write the login of a new App, so the App would be of no use."""
+    (repo / CONFIG).write_text("mine\n", encoding="utf-8")
+    data, _ = _agent(world, "--apply", *VARIABLES, code=3)
+    assert [question["option"] for question in data["questions"]] == ["--reviewer-login"]
+    assert "--apply" not in data["questions"][0]["text"]
+    assert world.writes == [] and (repo / CONFIG).read_text() == "mine\n"
+
+
+@pytest.mark.parametrize("name", ["REVIEWER_APP_CLIENT_ID", "REVIEWER_APP_PRIVATE_KEY"])
+def test_no_second_app_for_existing_settings(world: World, repo: Path, name: str) -> None:
+    kind = world.variables if name.endswith("ID") else world.secrets
+    kind[name] = "old"
+    data, _ = _agent(world, "--apply", *VARIABLES, code=3)
+    assert [question["option"] for question in data["questions"]] == ["--reviewer-login"]
+    assert world.writes == []
+
+
+# ---------------------------------------------------------------------------
+# Interrupted, or partly failed
+# ---------------------------------------------------------------------------
+
+
+def _events_after_consent(world: World) -> list[int]:
+    start = world.events.index(f"prompt {CONSENT}") + 1
+    # One label stands for all of them.
+    return [
+        point
+        for point, name in enumerate(world.events)
+        if point >= start and ("label" not in name or "ai-pr" in name)
+    ]
+
+
+def test_ctrl_c_at_every_point(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before and after each change, and at each prompt. The second run completes the set-up."""
+    monkeypatch.chdir(_make_repo(tmp_path / "whole"))
+    _talk(world, answers=STANDALONE)
+    points, expected = _events_after_consent(world), _state(world)
+    files = _tree(Path.cwd())
+    assert len(points) > 20
+    for point in points:
+        name = world.events[point]
+        second = World()
+        second.interrupt_at = point
+        _connect(second, monkeypatch)
+        monkeypatch.chdir(_make_repo(tmp_path / str(point)))
+        # Ctrl-C while the key of a new App is stored leads to a question instead.
+        is_key = re.fullmatch(r"(before|after) \w+ \w+_APP_\w+", name)
+        text = _talk(
+            second, code=0 if is_key else 130 if "key of" not in name else 1, answers=STANDALONE
+        )
+        assert second.events[point] == name
+        if is_key:
+            assert "interrupted" in text and "Try again now?" in text, name
+        else:
+            assert "Stopped: " in text and "To go on, run" in text, name
+            stopped = text[text.index("Stopped: ") :]
+            for change in second.writes:
+                # Everything that was started is either done or named as unsure.
+                assert f"{change[0]} {change[2]}" in stopped.split("Not done:")[0], name
+        if "key of" in name:
+            # The App exists, but its key never arrived. Only the user can delete it.
+            assert "delete it there" in text
+            second.apps.popitem()
+            second.apps_created -= 1
+        command = ["init"] if is_key else shlex.split(text.strip().splitlines()[-1])[1:]
+        # Both the command in the message and the plain one go on.
+        args = command[1:] if point % 2 else []
+        _talk(second, *args, answers=STANDALONE)
+        state = _state(second)
+        if "key of" in name:  # The App that replaces the lost one has another client ID.
+            assert state["variables"].keys() == expected["variables"].keys()
+            state["variables"] = expected["variables"]
+        assert state == expected, name
+        assert second.apps_created == 2, name
+        assert _tree(Path.cwd()) == files, name
+
+
+def test_ctrl_c_while_waiting_for_the_app(
+    world: World, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def interrupted(*args: Any, **kwargs: Any) -> None:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(init_apply, "create_app", interrupted)
+        text = _talk(world, code=130)
+    # Perhaps the user had just created it, so the message says where to look.
+    page = "https://github.com/organizations/acme/settings/apps"
+    assert f"If {page} lists a new Reviewer App, delete it there first" in text
+    assert "app reviewer" not in text[text.index("Stopped: ") :]
+    _talk(world)
+    assert world.apps_created == 1
+
+
+@pytest.mark.parametrize("answer", [KeyboardInterrupt(), None])
+def test_ctrl_c_during_the_questions(world: World, repo: Path, answer: Any) -> None:
+    answers = {"REVIEWER_MODEL: ": answer, CLIENT_ID: "Iv23abc"}
+    text = _talk(world, *REVIEWER, answers=answers, code=130)
+    assert "Nothing was changed." in text and world.writes == []
+    command = shlex.split(text.strip().splitlines()[-1])
+    assert command[2:] == ["--mode", "review-only", *REVIEWER] + [
+        *("--variable", "REVIEWER_APP_CLIENT_ID=Iv23abc"),
+        *("--variable", f"LLM_BASE_URL={URL}"),
+    ]
+
+
+def test_key_that_is_not_stored(world: World, repo: Path) -> None:
+    """The dangerous gap: the App exists, and its key is lost."""
+    world.failures["REVIEWER_APP_PRIVATE_KEY"] = ["HTTP 403"] * 3
+    text = _talk(world, answers={TRY_AGAIN: "n"}, code=1)
+    assert "app acme-widgets-reviewer" in text and "Not done: secret REVIEWER_APP_PRIV" in text
+    assert "generate a new one" in text
+    # The next run knows the App, stores its client ID, and says how to get a key.
+    text = _talk(world)
+    assert world.apps_created == 1
+    assert world.variables["REVIEWER_APP_CLIENT_ID"] == "Iv23app1"
+    left = text[text.index("What is left to do") :]
+    page = "https://github.com/organizations/acme/settings/apps/acme-widgets-reviewer"
+    assert f"generate a new one at {page}\n" in left
+    assert load_config(repo / CONFIG).bots.reviewer_login == "acme-widgets-reviewer[bot]"
+
+
+def test_key_that_is_stored_later(world: World, repo: Path) -> None:
+    world.failures["REVIEWER_APP_PRIVATE_KEY"] = ["HTTP 403"] * 5
+    _talk(world, answers={TRY_AGAIN: ["y"]})
+    assert world.apps_created == 1 and SECRET in world.secrets["REVIEWER_APP_PRIVATE_KEY"]
+
+
+def test_agent_with_a_key_that_is_not_stored(world: World, repo: Path) -> None:
+    world.failures["REVIEWER_APP_PRIVATE_KEY"] = ["HTTP 403"] * 3
+    data, _ = _agent(world, "--apply", *VARIABLES, code=1)
+    assert "HTTP 403" in data["error"]
+    assert {"kind": "app", "name": APPS["reviewer"]} in data["applied"]
+    assert "--reviewer-login 'acme-widgets-reviewer[bot]'" in data["next_command"]
+    assert "secret REVIEWER" not in str(data["applied"])
+    assert ("secret", "REVIEWER_APP_PRIVATE_KEY") in {(s["kind"], s["name"]) for s in data["left"]}
+    _agent(world, "--apply", *VARIABLES)
+    assert world.apps_created == 1
+
+
+def test_deleted_app_is_created_again(world: World, repo: Path) -> None:
+    world.failures["REVIEWER_APP_PRIVATE_KEY"] = ["HTTP 403"] * 3
+    _agent(world, "--apply", *VARIABLES, code=1)
+    world.apps.clear()
+    _agent(world, "--apply", *VARIABLES)
+    assert world.apps_created == 2 and world.variables["REVIEWER_APP_CLIENT_ID"] == "Iv23app2"
+
+
+def test_renamed_app_is_remembered(world: World, repo: Path) -> None:
+    world.new_slug = "my-reviewer"
+    world.failures["LLM_API_KEY"] = ["x"]
+    _talk(world, answers={SET_SECRET: ["", KeyboardInterrupt()]}, code=130)
+    assert not (repo / CONFIG).exists()
+    data, _ = _agent(world, "--apply")
+    assert data["apps"][0]["login"] == "my-reviewer[bot]"
+    assert load_config(repo / CONFIG).bots.reviewer_login == "my-reviewer[bot]"
+    assert world.apps_created == 1
+
+
+def test_another_clone_finds_the_app(
+    world: World, repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _agent(world, "--apply", *VARIABLES)
+    monkeypatch.chdir(_make_repo(tmp_path / "other"))
+    data, _ = _agent(world, "--apply", *VARIABLES)
+    assert data["apps"][0]["login"] == "acme-widgets-reviewer[bot]"
+    assert world.apps_created == 1
+
+    # But not if the App with the usual name is another one.
+    monkeypatch.chdir(_make_repo(tmp_path / "third"))
+    world.apps["acme-widgets-reviewer"] = "Iv23other"
+    data, _ = _agent(world, "--apply", code=3)
+    assert [question["option"] for question in data["questions"]] == ["--reviewer-login"]
+    # Nor does the first clone trust its memory after the App was replaced.
+    monkeypatch.chdir(repo)
+    world.variables["REVIEWER_APP_CLIENT_ID"] = "Iv23replaced"
+    assert _agent(world, code=3)[0]["apps"][0]["login"] is None
+
+
+def test_memory_has_no_secret_and_is_not_committed(world: World, repo: Path) -> None:
+    _agent(world, "--apply", *VARIABLES)
+    assert json.loads((repo / MEMORY).read_text()) == {
+        "acme/widgets": {
+            "reviewer": {"login": "acme-widgets-reviewer[bot]", "client_id": "Iv23app1"}
+        }
+    }
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "one")
+    _git(repo, "worktree", "add", "-q", str(repo.parent / "tree"))
+    assert init_apply._memory_file(init.Repo(repo.parent / "tree", "a/b", "main")).samefile(
+        repo / MEMORY
+    )
+
+
+@pytest.mark.parametrize("content", ["{", "[]", '{"acme/widgets": {"reviewer": {"login": 1}}}'])
+def test_damaged_memory(world: World, repo: Path, content: str) -> None:
+    (repo / MEMORY).write_text(content)
+    data, _ = _agent(world, "--apply", *VARIABLES, code=1)
+    assert "is damaged" in data["error"] and world.writes == []
+
+
+def test_memory_that_cannot_be_written(world: World, repo: Path) -> None:
+    """Found out before there is an App."""
+    (repo / ".git" / "rf-ci-init.tmp").mkdir()
+    data, _ = _agent(world, "--apply", *VARIABLES, code=1)
+    assert data["status"] == "error" and world.apps_created == 0 and world.opened == []
+
+
+@pytest.mark.parametrize("name", ["LLM_BASE_URL", "ai-pr"])
+def test_a_change_that_fails(world: World, repo: Path, name: str) -> None:
+    world.failures[name] = [f"HTTP 403 {name}"]
+    data, progress = _agent(world, "--apply", *VARIABLES, code=1)
+    assert f"HTTP 403 {name}" in data["error"] and world.apps_created == 0
+    assert name in progress[progress.index("Not done: ") :]
+    assert name not in {entry["name"] for entry in data["applied"]}
+    _agent(world, "--apply", *VARIABLES)
+    assert name in {**world.labels, **world.variables}
+
+
+def test_files_that_cannot_be_written(
+    world: World, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def full(plan: init.Plan) -> None:
+        raise InitError("Could not write the files: disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(init, "write_files", full)
+        data, progress = _agent(world, "--apply", *VARIABLES, code=1)
+    assert "disk full" in data["error"] and data["written"] == []
+    assert f"file {CONFIG}" in progress[progress.index("Not done: ") :]
+    assert _agent(world, "--apply")[0]["written"][0] == CONFIG
+    assert world.apps_created == 1
+
+
+# ---------------------------------------------------------------------------
+# A real terminal
+# ---------------------------------------------------------------------------
+
+FAKE_GH = f"""#!{sys.executable}
+import getpass, json, os, sys
+args = sys.argv[1:]
+with open(os.environ["FAKE_LOG"], "a") as log:
+    log.write(json.dumps(args) + "\\n")
+if args[0] == "api":
+    repo = {{"full_name": "acme/widgets", "default_branch": "main", "private": True,
+            "owner": {{"login": "acme", "type": "User"}}, "permissions": {{"admin": True}}}}
+    print(json.dumps(repo) if args[1] == "repos/acme/widgets" else "")
+elif args[1] == "list":
+    print("[]")
+elif args[0] == "secret":
+    assert sys.stdin.isatty() and sys.stdout.isatty() and "GH_PROMPT_DISABLED" not in os.environ
+    value = getpass.getpass("Paste your secret: ")
+    with open(os.environ["FAKE_LOG"], "a") as log:
+        log.write(json.dumps(["got", len(value)]) + "\\n")
+"""
+DRIVER = """
+import fcntl, termios
+fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+from recursion_foundry_ci import cli, init
+init._look_up_tag = lambda tag: "a" * 40
+cli.main()
+"""
+
+
+def _on_pty(repo: Path, env: dict[str, str], *talk: tuple[str, str]) -> tuple[int, str]:
+    """Type each answer when its prompt shows up. Return the exit code and the screen."""
+    master, slave = os.openpty()
+    process = subprocess.Popen(
+        [sys.executable, "-c", DRIVER, "init", "--mode", "review-only", *REVIEWER],
+        **{"stdin": slave, "stdout": slave, "stderr": slave},
+        cwd=repo,
+        env=env,
+        start_new_session=True,
+    )
+    os.close(slave)
+    screen = b""
+    seen = 0
+    steps = list(talk)
+    deadline = time.monotonic() + 60
+    try:
+        while time.monotonic() < deadline:
+            if select.select([master], [], [], 0.1)[0]:
+                try:
+                    data = os.read(master, 65536)
+                except OSError:  # Linux: the other side is closed.
+                    break
+                if not data:
+                    break
+                screen += data
+            if steps and (at := screen.find(steps[0][0].encode(), seen)) >= 0:
+                if steps[0][0] == "Paste your secret: ":
+                    # `getpass` drops what was typed before it hides the input.
+                    while termios.tcgetattr(master)[3] & termios.ECHO:
+                        time.sleep(0.01)
+                seen = at + len(steps[0][0])
+                os.write(master, steps.pop(0)[1].encode())
+        return process.wait(10), screen.decode()
+    finally:
+        process.kill()
+        process.wait()
+        os.close(master)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="needs a Linux terminal")
+def test_real_terminal(repo: Path, tmp_path: Path) -> None:
+    folder = tmp_path / "bin"
+    folder.mkdir()
+    (folder / "gh").write_text(FAKE_GH)
+    (folder / "gh").chmod(0o755)
+    log = tmp_path / "log"
+    env = {**os.environ, "PATH": f"{folder}:{os.environ['PATH']}", "FAKE_LOG": str(log)}
+    env |= {"GH_PROMPT_DISABLED": "1", "PYTHONPATH": str(Path(init.__file__).parent.parent)}
+    code, screen = _on_pty(repo, env, ("Value (Enter = later):", "\x03"))
+    assert code == 130 and "Nothing was changed." in screen and "Traceback" not in screen
+
+    code, screen = _on_pty(
+        repo,
+        env,
+        ("Value (Enter = later):", "Iv23abc\n"),
+        ("Value (Enter = later):", f"{URL}\n"),
+        ("Value (Enter = litellm/glm-5.3-flash):", "\n"),
+        ("Enter = no)", "y\n"),
+        ("Set it now?", "\n"),
+        ("Paste your secret: ", f"{SECRET}\n"),
+        ("What is left to do", ""),
+    )
+    assert code == 0, screen
+    calls = [json.loads(line) for line in log.read_text().splitlines()]
+    assert ["got", len(SECRET)] in calls
+    assert ["secret", "set", "LLM_API_KEY", "--repo", "github.com/acme/widgets"] in calls
+    assert SECRET not in screen and SECRET not in log.read_text()
+    assert (repo / CONFIG).is_file()

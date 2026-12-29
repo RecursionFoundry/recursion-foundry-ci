@@ -435,19 +435,29 @@ per file — which run the workflows **from this upstream repository** via
 .agentic-ci.toml             # your trusted control-plane config (default branch)
 ```
 
-From v0.4.0 on, `rf-ci init` can write these files and `.agentic-ci.toml` for you. It
-is a preview: it reads your CI workflows, asks about what it cannot know, and lists the
-labels, variables, secrets and Apps, which you still have to set up yourself. It
-changes nothing on GitHub and never replaces a file. Start with the plan, in your own
+From a clone of this repository, `rf-ci init` can do this and steps 3 to 6 for you. You
+need admin access to your repository and the `gh` CLI, signed in. Run it in your own
 repository:
 
 ```bash
-uvx --from recursion-foundry-ci@latest rf-ci init --mode standalone-review --dry-run
+uvx --from ../recursion-foundry-ci rf-ci init
 ```
 
-The other modes are `review-only` and `full`. The plan ends with the options that
-answer its questions. Without `--dry-run`, the same command writes the files, pinned to
-the release of `rf-ci` that you run.
+It reads your CI workflows and asks what it cannot know. Then it shows what it will do, and
+changes nothing on GitHub before you agree. It creates the Apps with you in the browser,
+stores their keys, creates missing labels and variables, lets `gh` ask you for the secrets,
+and writes the files. At the end it lists what is left, such as merging the files. It
+replaces nothing that exists. If it is interrupted, run it again: it goes on where it
+stopped.
+
+For an agent, or a look at the plan first:
+
+- `--dry-run` only shows the plan, and `--json` prints it for programs. The plan has the
+  options that answer its questions. Without a terminal, or with `--json`, init writes only
+  the files, and nothing on GitHub changes.
+- `--apply` also changes GitHub, without asking. For each App, it prints an address on this
+  computer and waits up to 30 minutes until a person has created the App there. It leaves the
+  installation of the Apps and the secrets as steps for a person.
 
 To do it by hand, copy the set you chose: `standalone-review/` (W2–W6, for PRs from any agent or
 person) or `full/` (also W1 and the poller for Linear or Jira). If you started
