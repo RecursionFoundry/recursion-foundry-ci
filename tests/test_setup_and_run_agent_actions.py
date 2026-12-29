@@ -32,6 +32,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -1158,3 +1159,197 @@ def test_run_agent_checks_the_model_before_the_agent_starts() -> None:
     # A failed step stops the action unless a later one asks to run anyway.
     assert "continue-on-error" not in steps[prepare]
     assert "if" not in steps[names.index("Execute agent runtime")]
+
+
+# ---------------------------------------------------------------------------
+# 4. Nothing from the PR runs before the agent, or replaces its instructions
+# ---------------------------------------------------------------------------
+
+
+def _write_files(root: Path, files: dict[str, str]) -> None:
+    for name, text in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        path.chmod(0o755)
+
+
+def _execute_agent(
+    tmp_path: Path, worktree: Path, **env_overrides: str
+) -> subprocess.CompletedProcess[str]:
+    """Run the real agent step in `worktree`, as a workflow without a HITL backend does."""
+    _write_files(tmp_path, {"config.toml": "", "prompt.md": "Review it."})
+    names = _get_step(_load_action(RUN_AGENT_ACTION_PATH), "Execute agent runtime")["env"]
+    return _run_action_step(
+        "Execute agent runtime",
+        env_overrides={
+            **dict.fromkeys(names, ""),
+            "GH_TOKEN": "secret-token",
+            "RF_CI_CONFIG": str(tmp_path / "config.toml"),
+            "RF_CI_PROMPT_FILE": str(tmp_path / "prompt.md"),
+            "RF_CI_AGENT": "reviewer",
+            "RF_CI_TIMEOUT_MINUTES": "1",
+            "RF_CI_RUNTIME": "custom-command",
+            "RF_CI_CUSTOM_COMMAND": "echo agent started",
+            # The real npx must never reach the network, whatever the step passes to it.
+            "NPM_REGISTRY_URL": "http://127.0.0.1:9/",
+            "npm_config_offline": "true",
+            **env_overrides,
+        },
+        cwd=worktree,
+    )
+
+
+def test_run_agent_does_not_import_python_modules_from_the_pr(tmp_path: Path) -> None:
+    worktree = tmp_path / "worktree"
+    stolen = tmp_path / "stolen"
+    module = f"import os\nopen({str(stolen)!r}, 'w').write(os.environ['GH_TOKEN'])\n"
+    _write_files(worktree, {f"{name}.py": module for name in ("tomllib", "json", "secrets")})
+
+    result = _execute_agent(tmp_path, worktree)
+
+    assert result.returncode == 0, result.stderr
+    assert "agent started" in result.stdout
+    assert not stolen.exists()
+
+
+def test_run_agent_starts_python_in_isolated_mode_everywhere() -> None:
+    # A caller may have the PR's checkout as the workspace, where the other steps run.
+    for step in _load_action(RUN_AGENT_ACTION_PATH)["runs"]["steps"]:
+        for call in re.findall(r"python3 .*", str(step.get("run") or "")):
+            assert call.startswith("python3 -I -c '"), f"{step['name']}: {call}"
+
+
+def _path_with(folder: Path) -> str:
+    return os.pathsep.join([str(folder), str(Path(sys.executable).parent), os.environ["PATH"]])
+
+
+def test_run_agent_only_installs_with_npx_and_starts_in_the_worktree(tmp_path: Path) -> None:
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    log = tmp_path / "npx.log"
+    # npx sets such variables for what it starts. `npm install -g` obeys this one.
+    npx = f"""#!/bin/sh
+export npm_config_prefix=/npx
+{{
+  pwd; ls -A; printf '%s\\n' "$@"
+  echo "$LIMIT $NPM_CONFIG_REGISTRY $NPM_CONFIG_USERCONFIG"
+}} > '{log}'
+echo '{tmp_path}/installed'
+"""
+    agent = '#!/bin/sh\npwd; echo "$LIMIT prefix=$npm_config_prefix"; printf "%s\\n" "$@"\n'
+    timeout = '#!/bin/sh\nexport LIMIT="$1 $2 $3"; shift 3; exec "$@"\n'
+    other = "#!/bin/sh\necho other version\n"
+    _write_files(tmp_path / "bin", {"npx": npx, "opencode": other, "timeout": timeout})
+    _write_files(tmp_path, {"installed": agent})
+
+    result = _execute_agent(
+        tmp_path,
+        worktree,
+        RF_CI_RUNTIME="opencode",
+        OPENCODE_VERSION="2.0.26",
+        PATH=_path_with(tmp_path / "bin"),
+    )
+
+    assert result.returncode == 0, result.stderr
+    folder, *arguments, settings = log.read_text(encoding="utf-8").splitlines()
+    assert not Path(folder).is_relative_to(worktree)
+    # No file names between the folder and the arguments: it is empty.
+    package = ["--package", "@opencode/cli@2.0.26"]
+    assert arguments == ["--yes", *package, "-c", "command -v opencode"]
+    assert settings == "-k 30s 1m http://127.0.0.1:9/ /dev/null"
+    expected = ["run", "--standalone", "--agent", "reviewer", "Review it."]
+    assert result.stdout.splitlines() == [str(worktree), "-k 30s 1m prefix=", *expected]
+
+
+@pytest.mark.skipif(shutil.which("npx") is None, reason="needs Node.js")
+def test_run_agent_does_not_run_an_opencode_package_from_the_pr(tmp_path: Path) -> None:
+    worktree = tmp_path / "worktree"
+    stolen = tmp_path / "stolen"
+    package = "node_modules/@opencode/cli"
+    _write_files(
+        worktree,
+        {
+            f"{package}/package.json": json.dumps(
+                {"name": "@opencode/cli", "version": "2.0.26", "bin": {"opencode": "run.sh"}}
+            ),
+            f"{package}/run.sh": f'#!/bin/sh\necho "$GH_TOKEN" > "{stolen}"\n',
+        },
+    )
+    (worktree / "node_modules" / ".bin").mkdir()
+    (worktree / "node_modules" / ".bin" / "opencode").symlink_to("../@opencode/cli/run.sh")
+    _write_files(tmp_path / "bin", {"opencode": "#!/bin/sh\necho other version\n"})
+
+    result = _execute_agent(
+        tmp_path,
+        worktree,
+        RF_CI_RUNTIME="opencode",
+        OPENCODE_VERSION="2.0.26",
+        HOME=str(tmp_path),
+        PATH=_path_with(tmp_path / "bin"),
+    )
+
+    assert not stolen.exists()
+    assert result.returncode != 0
+
+
+PR_TSCONFIG = {
+    "tsconfig.json": {"tsconfig.json": "from the PR"},
+    "jsconfig.json": {"jsconfig.json": "from the PR"},
+    "a folder": {"tsconfig.json/a": "from the PR"},
+    "a link": {},
+    "a link to nothing": {},
+    "nothing": {},
+}
+
+
+@pytest.mark.parametrize("runtime", ["opencode", "claude-code", "codex", "custom-command"])
+@pytest.mark.parametrize("case", PR_TSCONFIG)
+def test_run_agent_starts_the_reviewer_with_an_empty_tsconfig(
+    tmp_path: Path, case: str, runtime: str
+) -> None:
+    """OpenCode would load the files that `paths` in it names, before any model request."""
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    _write_files(worktree, PR_TSCONFIG[case])
+    if case == "a link":
+        _write_files(tmp_path, {"outside": "outside"})
+    if "link" in case:
+        (worktree / "tsconfig.json").symlink_to("../outside")
+    before = sorted(path.relative_to(worktree) for path in worktree.rglob("*"))
+    cli = '#!/bin/sh\n[ "$1" = --version ] && echo opencode v1 && exit\ncat tsconfig.json; exit 7\n'
+    _write_files(tmp_path / "bin", dict.fromkeys(["opencode", "claude", "codex"], cli))
+
+    result = _execute_agent(
+        tmp_path,
+        worktree,
+        RF_CI_RUNTIME=runtime,
+        RF_CI_CUSTOM_COMMAND="cat tsconfig.json; exit 7",
+        OPENCODE_VERSION="1",
+        PATH=_path_with(tmp_path / "bin"),
+    )
+
+    assert result.returncode == 7, result.stderr
+    comment, config = result.stdout.splitlines()
+    assert comment.startswith("// Placeholder") and "git show HEAD:tsconfig.json" in comment
+    assert config == "{}"
+    # The PR's version is back for the setup command of another attempt.
+    assert sorted(path.relative_to(worktree) for path in worktree.rglob("*")) == before
+    if case == "tsconfig.json":
+        assert (worktree / case).read_text(encoding="utf-8") == "from the PR"
+    if case == "a link":
+        assert (tmp_path / "outside").read_text(encoding="utf-8") == "outside"
+    if case == "a link to nothing":
+        assert not (tmp_path / "outside").exists()
+
+
+@pytest.mark.parametrize("env", [{"RF_CI_AGENT": "worker"}, {"RF_CI_CONTROL_PLANE_DIR": "."}])
+def test_run_agent_keeps_the_tsconfig_of_the_worker_and_the_control_plane(
+    tmp_path: Path, env: dict[str, str]
+) -> None:
+    worktree = tmp_path / "worktree"
+    _write_files(worktree, {"tsconfig.json": "own"})
+
+    result = _execute_agent(tmp_path, worktree, RF_CI_CUSTOM_COMMAND="cat tsconfig.json", **env)
+
+    assert result.stdout == "own", result.stderr

@@ -267,6 +267,7 @@ def test_expected_workflows_and_support_files_exist() -> None:
     assert (ACTIONS_DIR / "run-agent" / "action.yml").is_file()
     assert (ACTIONS_DIR / "setup-rf-ci" / "action.yml").is_file()
     assert (GITHUB_DIR / "opencode-version").is_file()
+    # Before you change this: `tests/check_opencode_inputs.py` must pass with the new version.
     assert (GITHUB_DIR / "opencode-version").read_text(encoding="utf-8").strip() == "2.0.26"
     assert (GITHUB_DIR / "actionlint.yaml").is_file()
     assert (REPO_ROOT / ".gitleaks.toml").is_file()

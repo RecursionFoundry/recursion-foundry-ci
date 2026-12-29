@@ -241,8 +241,8 @@ runs:
 
         # Resolve commit author defaults from .agentic-ci.toml when not overridden.
         CFG_JSON="$(rf-ci --config "$CFG_PATH" validate-config)"
-        DEFAULT_AUTHOR_NAME="$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["config"]["bots"]["commit_author_name"])' <<< "$CFG_JSON")"
-        DEFAULT_AUTHOR_EMAIL="$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["config"]["bots"]["commit_author_email"])' <<< "$CFG_JSON")"
+        DEFAULT_AUTHOR_NAME="$(python3 -I -c 'import json,sys; d=json.load(sys.stdin); print(d["config"]["bots"]["commit_author_name"])' <<< "$CFG_JSON")"
+        DEFAULT_AUTHOR_EMAIL="$(python3 -I -c 'import json,sys; d=json.load(sys.stdin); print(d["config"]["bots"]["commit_author_email"])' <<< "$CFG_JSON")"
 
         AUTHOR_NAME="${INPUT_COMMIT_NAME:-$DEFAULT_AUTHOR_NAME}"
         AUTHOR_EMAIL="${INPUT_COMMIT_EMAIL:-$DEFAULT_AUTHOR_EMAIL}"
@@ -440,7 +440,7 @@ runs:
         # provider here. Left to itself, OpenCode takes any provider it knows,
         # such as its own hosted one or one with a key on the runner, and sends
         # the code there.
-        COMPACT_CFG="$(python3 -c '
+        COMPACT_CFG="$(python3 -I -c '
         import json, os, sys
         config = json.load(sys.stdin)
 
@@ -486,7 +486,7 @@ runs:
             config["providers"][provider].setdefault("models", {}).setdefault(model, {})
         print(json.dumps(config, separators=(",", ":")))
         ' <<< "$RENDERED_CFG")"
-        DELIM="RF_CI_OC_CFG_$(python3 -c 'import secrets; print(secrets.token_hex(8))')"
+        DELIM="RF_CI_OC_CFG_$(python3 -I -c 'import secrets; print(secrets.token_hex(8))')"
         {
           printf 'OPENCODE_CONFIG_CONTENT<<%s\n' "$DELIM"
           printf '%s\n' "$COMPACT_CFG"
@@ -551,6 +551,9 @@ runs:
         unset GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH GITHUB_STEP_SUMMARY GITHUB_STATE \
           || true
 
+        # This step runs in the PR's checkout. Without -I, Python would import a module
+        # such as `tomllib.py` from there, and run it with the tokens above.
+
         # Resolve the effective HITL backend (step override > .agentic-ci.toml)
         # and strip every HITL credential the agent does not need: a repo that
         # only uses Slack for watchdog notifications must not hand chat:write +
@@ -558,7 +561,7 @@ runs:
         # webhook URLs). The standalone hitl-notify steps keep their own env.
         EFFECTIVE_BACKEND="${RF_CI_HITL_BACKEND}"
         if [ -z "$EFFECTIVE_BACKEND" ] && [ -n "$RF_CI_CONFIG" ]; then
-          EFFECTIVE_BACKEND="$(python3 -c 'import sys, tomllib; cfg = tomllib.load(open(sys.argv[1], "rb")); print(cfg.get("hitl", {}).get("backend", "github_comment"))' "$RF_CI_CONFIG")"
+          EFFECTIVE_BACKEND="$(python3 -I -c 'import sys, tomllib; cfg = tomllib.load(open(sys.argv[1], "rb")); print(cfg.get("hitl", {}).get("backend", "github_comment"))' "$RF_CI_CONFIG")"
         fi
         case "$EFFECTIVE_BACKEND" in
           slack)
@@ -580,6 +583,20 @@ runs:
 
         PROMPT_CONTENT="$(cat "$RF_CI_PROMPT_FILE")"
 
+        # OpenCode is a Bun program, and Bun applies the tsconfig.json of the current
+        # folder to OpenCode's own imports: `paths` in it can make OpenCode run a file
+        # from the PR. So a reviewer starts with an empty one. Deleting it is not enough,
+        # because Bun then takes jsconfig.json, or a tsconfig.json from a parent folder.
+        if [ "$RF_CI_AGENT" = "reviewer" ] && ! [ . -ef "$RF_CI_CONTROL_PLANE_DIR" ]; then
+          PR_TSCONFIG="$(mktemp -d)"
+          if [ -e tsconfig.json ] || [ -L tsconfig.json ]; then
+            mv tsconfig.json "$PR_TSCONFIG/"
+          fi
+          # Another attempt in this job may need it for the setup command.
+          trap 'rm -rf tsconfig.json; mv "$PR_TSCONFIG"/* . 2>/dev/null || true' EXIT
+          printf '%s\n' '// Placeholder for this review, not from the PR. If the PR has this file: git show HEAD:tsconfig.json' '{}' > tsconfig.json
+        fi
+
         case "$RF_CI_RUNTIME" in
           opencode)
             ARGS=(run --standalone --agent "$RF_CI_AGENT")
@@ -587,21 +604,19 @@ runs:
               ARGS+=(--model "$RF_CI_MODEL")
             fi
             ARGS+=("$PROMPT_CONTENT")
-            if command -v opencode >/dev/null 2>&1 \
-              && [ "$(opencode --version 2>/dev/null || true)" = "opencode v${OPENCODE_VERSION}" ]; then
-              timeout -k 30s "${RF_CI_TIMEOUT_MINUTES}m" opencode "${ARGS[@]}"
-            else
-              # npx fallback: harden npm config resolution. Only USERCONFIG is
-              # redirected (setting GLOBALCONFIG to the same file makes npm
-              # abort with "double-loading config"). The project-level channel
-              # is closed by deleting the worktree .npmrc in the sanitize step,
-              # and env-var registry values outrank any project config that
-              # might reappear above the worktree.
-              timeout -k 30s "${RF_CI_TIMEOUT_MINUTES}m" env \
+            OPENCODE=opencode
+            if [ "$(opencode --version 2>/dev/null || true)" != "opencode v${OPENCODE_VERSION}" ]; then
+              # npx only installs it and prints its path, in an empty folder: in the
+              # worktree, npx prefers a package in the PR's node_modules to the registry.
+              # Started by npx, OpenCode would also pass npx's settings on to the agent.
+              # Only USERCONFIG is redirected (setting GLOBALCONFIG to the same file
+              # makes npm abort with "double-loading config").
+              OPENCODE="$(cd "$(mktemp -d)" && timeout -k 30s "${RF_CI_TIMEOUT_MINUTES}m" env \
                 NPM_CONFIG_USERCONFIG=/dev/null \
                 NPM_CONFIG_REGISTRY="${NPM_REGISTRY_URL}" \
-                npx --yes "@opencode/cli@${OPENCODE_VERSION}" "${ARGS[@]}"
+                npx --yes --package "@opencode/cli@${OPENCODE_VERSION}" -c 'command -v opencode')"
             fi
+            timeout -k 30s "${RF_CI_TIMEOUT_MINUTES}m" "$OPENCODE" "${ARGS[@]}"
             ;;
 
           claude-code)
