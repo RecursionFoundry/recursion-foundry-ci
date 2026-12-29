@@ -190,7 +190,7 @@ Then run `gh variable set RF_CI_REVIEW_UNLABELED_PRS --body true`.
 - **Read [PR admission](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/docs/threat-model.md#which-prs-reach-the-agents-pr_admission) first.** The variable lets W4 run a PR's own workflow files with your secrets.
 - **To find an agent's login**, use `gh api repos/{owner}/{repo}/pulls/<PR number> --jq .user.login`. Some agents open PRs under the account of the person who started them.
 - **Copilot:** by default, GitHub runs CI on its PRs only after someone clicks **Approve and run workflows**. Until then, the review waits, and gives up after 30 minutes.
-- PRs from forks, Dependabot and Renovate are not covered. Drafts are, once they are marked ready.
+- PRs from forks, Dependabot and Renovate are not covered. Drafts are, once they are marked ready and, if you use W5, CI has run again.
 
 What happens after that, and how to restart a review: [Review-only install](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/docs/architecture.md#review-only-install-w2-w4-and-w6-with-only-the-reviewer-app).
 

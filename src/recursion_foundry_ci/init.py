@@ -764,8 +764,8 @@ def _after_merge(options: Options) -> str:
     if options.mode == "review-only":
         return text
     text += (
-        " The review starts when CI has run again. To start it at once, also add "
-        f"`{labels.review_requested}`."
+        " The review starts when CI has run again, also after a draft is marked ready. To start "
+        f"it at once, also add `{labels.review_requested}`."
     )
     if options.mode == "full":
         place = (
@@ -774,6 +774,11 @@ def _after_merge(options: Options) -> str:
             else f" in {TRACKERS[options.tracker]} that is not started"
         )
         text = f"add the label `{_ready_label(options)}` to an issue{place}, or {text}"
+    if options.tracker != "github":
+        text += (
+            f" {POLLER} finds the issue, but GitHub can run it hours late. To start an issue at "
+            "once, run issue-to-pr.yml by hand with its ID."
+        )
     return text
 
 
@@ -822,6 +827,7 @@ def _plan_repo_settings(repo: Repo) -> tuple[RepoSetting, ...]:
                 f"{docs}#allow-pull_request_target",
             )
         )
+    plan = "" if repo.private is False else " In a private repository, this needs a paid plan."
     return (
         *settings,
         RepoSetting(
@@ -834,7 +840,7 @@ def _plan_repo_settings(repo: Repo) -> tuple[RepoSetting, ...]:
         RepoSetting(
             "branch-protection",
             f"Recommended: protect {repo.default_branch}, so that a person has to approve each "
-            "merge. The loop itself never merges.",
+            f"merge. The loop itself never merges.{plan}",
             f"https://github.com/{repo.full_name}/settings/rules",
         ),
     )
@@ -868,9 +874,10 @@ def _add_notes(
             'missing files as described under "Choose the model" in the README.'
         )
     if repo.private:
+        poller = "" if options.tracker == "github" else f" and {POLLER} every 15"
         notes.append(
-            "ai-review-watchdog.yml runs every 30 minutes, and in a private repository GitHub "
-            "bills each run as at least one minute. You can change its `cron`."
+            f"ai-review-watchdog.yml runs every 30 minutes{poller}. In a private repository, "
+            "GitHub bills each run as at least one minute. You can change the `cron`."
         )
     if options.mode == "full" and options.hitl in ("slack", "telegram"):
         notes.append(

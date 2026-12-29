@@ -360,6 +360,9 @@ def test_the_last_step_starts_the_loop(name: str, repo: Path) -> None:
     # The poller skips an issue that is in progress.
     has_poller = name in ("full-linear", "full-jira")
     assert ("that is not started" in plan["after_merge"]) == has_poller
+    assert ("run issue-to-pr.yml by hand" in plan["after_merge"]) == has_poller
+    # In review-only, W2 starts by itself when a draft is marked ready.
+    assert ("a draft" in plan["after_merge"]) == (name != "review-only")
     code, out, _ = _run(*SET_UPS[name])
     assert code == 0
     last_step = out[out.index("After the files are merged") :].splitlines()[0]
@@ -852,10 +855,16 @@ def test_what_github_knows(repo: Path, github: FakeGitHub) -> None:
     assert "gh secret set LLM_API_KEY" in out and "set REVIEWER_APP" not in out
 
     assert plan["notes"][0].startswith("PRs from forks are never reviewed")
+    assert "paid plan" not in plan["repository_settings"][-1]["text"]
     github.repo["private"] = True
     assert not any("PRs from forks" in note for note in _plan(*REVIEWER)["notes"])
     ids = [setting["id"] for setting in _plan(*REVIEWER)["repository_settings"]]
     assert ids == ["actions-policy", "branch-protection"]
+    # GitHub Free protects no branches in private repositories.
+    assert "paid plan" in _plan(*REVIEWER)["repository_settings"][-1]["text"]
+    for name, has_poller in (("full-github", False), ("full-jira", True)):
+        (note,) = (n for n in _plan(*SET_UPS[name])["notes"] if "bills" in n)
+        assert ("tracker-intake-poll.yml every 15" in note) == has_poller
 
     github.repo["permissions"] = {"admin": False}
     plan = _plan(*REVIEWER)
@@ -902,6 +911,8 @@ def test_without_github(
     assert (plan["default_branch"], plan["secrets"][0]["is_set"]) == ("main", None)
     (note,) = (note for note in plan["notes"] if "Could not ask GitHub" in note)
     assert "disabled" in note and "public" in note
+    # It may also be private.
+    assert "paid plan" in plan["repository_settings"][-1]["text"]
     # It may be public, so this comes first here too.
     assert plan["notes"][0].startswith("PRs from forks are never reviewed")
     # The text escapes line breaks that names bring along, but not those of `gh`.
