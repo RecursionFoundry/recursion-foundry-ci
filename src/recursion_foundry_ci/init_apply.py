@@ -367,6 +367,8 @@ def _ask_variables(run: _Run, plan: Plan) -> Plan:
     for setting in plan.variables:
         if setting.is_set or setting.name in new:
             continue
+        if setting.name == "AGENT_MODEL" and "REVIEWER_MODEL" in (plan.repo.existing or ()):
+            first_model = _reviewer_model(plan)
         while setting.name not in (values := variable_values(plan.options)):
             is_model = setting.name.endswith("_MODEL")
             default = values.get("REVIEWER_MODEL", first_model) if is_model else ""
@@ -380,6 +382,16 @@ def _ask_variables(run: _Run, plan: Plan) -> Plan:
             variables = (*plan.options.variable, f"{setting.name}={answer}")
             plan = _answer(run, plan, "variable", variables)
     return plan
+
+
+def _reviewer_model(plan: Plan) -> str:
+    """The value on GitHub, or "" if it is unknown or init would not accept it."""
+    with contextlib.suppress(AppManifestError, InitError):
+        path = f"repos/{plan.repo.full_name}/actions/variables/REVIEWER_MODEL"
+        model = init._gh_api(path, "--jq", ".value").strip()
+        init._check_models(Options(variable=(f"AGENT_MODEL={model}",)), plan.repo)
+        return model
+    return ""
 
 
 # ---------------------------------------------------------------------------

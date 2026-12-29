@@ -1070,6 +1070,9 @@ def test_own_opencode_folder(repo: Path) -> None:
         assert (ROOT / ".opencode" / file).is_file()
         (repo / ".opencode" / file).parent.mkdir(parents=True)
         (repo / ".opencode" / file).touch()
+    # Without a template, and not in git, it is the user's own. The loop never sees it.
+    assert lacking("full-github") == set()
+    _git(repo, "add", ".opencode")
     assert lacking("review-only") == set()
     assert lacking("full-github") == {worker}
 
@@ -1097,8 +1100,11 @@ def test_providers_of_the_users_own_template(
         assert f"{init.OPENCODE_TEMPLATE} {expected}" in _error(*REVIEWER)
 
 
-def test_the_built_in_template_has_the_default_provider() -> None:
+def test_the_built_in_opencode_folder() -> None:
     assert init.model_providers(ROOT) == (init.PROVIDER,)
+    files = {path.relative_to(ROOT) for path in (ROOT / ".opencode").rglob("*") if path.is_file()}
+    own = {path.as_posix() for path in files if "node_modules" not in path.parts}
+    assert own == set(init.OPENCODE_FILES)
 
 
 # ---------------------------------------------------------------------------

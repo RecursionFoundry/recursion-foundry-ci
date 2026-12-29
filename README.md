@@ -128,7 +128,7 @@ gh api --paginate "repos/{owner}/{repo}/commits/$(gh pr view <PR number> --json 
 Name only checks that run on every PR. If your CI skips drafts, start it on `ready_for_review` too, because a skipped check counts as green. Then check the file:
 
 ```bash
-uvx --from ../recursion-foundry-ci rf-ci validate-config
+uvx --refresh --from ../recursion-foundry-ci rf-ci validate-config
 ```
 
 Without `uv`: `pip install ../recursion-foundry-ci`, then `rf-ci validate-config`.
@@ -441,7 +441,7 @@ repository and the `gh` CLI, signed in. Run it in your own repository:
 
 ```bash
 # From a clone of this repository's main branch
-uvx --from ../recursion-foundry-ci rf-ci init
+uvx --refresh --from ../recursion-foundry-ci rf-ci init
 
 # From PyPI, if the newest release there is newer than v0.4.0
 uvx --from recursion-foundry-ci@latest rf-ci init

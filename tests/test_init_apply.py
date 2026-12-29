@@ -14,6 +14,7 @@ import os
 import re
 import select
 import shlex
+import shutil
 import subprocess
 import sys
 import termios
@@ -29,7 +30,7 @@ from recursion_foundry_ci.cli import run_cli
 from recursion_foundry_ci.config import load_config
 from recursion_foundry_ci.init import InitError
 from tests.test_app_manifest import _callback_url, _Form, _get
-from tests.test_init import CI, CONFIG, JIRA, MATRIX, REVIEWER, WORKFLOWS, _git, _tree
+from tests.test_init import CI, CONFIG, JIRA, MATRIX, REVIEWER, ROOT, WORKFLOWS, _git, _tree
 
 SECRET = "c2VjcmV0"  # Part of every value that must not show up anywhere.
 APPS = {"reviewer": "acme-widgets-reviewer", "worker": "acme-widgets-worker"}
@@ -894,6 +895,30 @@ def test_provider_of_a_given_model(world: World, repo: Path) -> None:
     assert _agent(world, "--apply", *model)[0]["status"] == "applied"
 
 
+@pytest.mark.parametrize(
+    ("reviewer", "shared", "default"),
+    [
+        ("litellm/mine", [], "litellm/mine"),
+        # A default that init refuses would come again and again.
+        ("mine", [], None),
+        ("openai/mine", [], None),
+        ("litellm/mine#high", [], None),
+        (None, ["REVIEWER_MODEL"], None),  # The value is not known.
+    ],
+)
+def test_worker_gets_the_model_of_the_reviewer(
+    world: World, repo: Path, reviewer: str | None, shared: list[str], default: str | None
+) -> None:
+    """When fixes are added to a review-only set-up, that model is only on GitHub."""
+    world.shared = shared
+    if reviewer:
+        world.variables["REVIEWER_MODEL"] = reviewer
+    text = _talk(world, answers=STANDALONE)
+    assert world.variables.get("AGENT_MODEL") == default
+    hint = f"{default}, if your endpoint has it" if default else "later"
+    assert f"Value (Enter = {hint}):" in text[text.index("AGENT_MODEL: ") :]
+
+
 def test_gh_after_ctrl_c_at_its_prompt(world: World, repo: Path) -> None:
     """It skips this secret. After an error, the question comes again."""
     world.failures = {"LLM_API_KEY": ["2"]}
@@ -944,6 +969,12 @@ def _merge(origin: Path, branch: str) -> None:
     _git(clone, "merge", "-q", "--squash", f"origin/{branch}")
     _git(clone, "commit", "-q", "-m", branch)
     _git(clone, "push", "-q", "origin", "main")
+
+
+def _files_step(world: World) -> Any:
+    """The step about the files, or None."""
+    steps = [step for step in _agent(world, "--apply")[0]["left"] if step["kind"] == "files"]
+    return steps[0] if steps else None
 
 
 def _on_main(origin: Path, path: str = "") -> str:
@@ -1122,16 +1153,95 @@ def test_git_that_does_not_show_new_files(world: World, repo: Path, setting: str
     (repo / "ignored").write_text(".agentic-ci.toml\n")
     data, _ = _agent(world, "--apply", *VARIABLES)
     (step,) = (step for step in data["left"] if step["kind"] == "files")
-    # If they are ignored, `git add` says so.
     assert CONFIG in step["command"]
+    ignored = setting.startswith("core")
+    assert ("git add -f " in step["command"]) == ("needs `-f`" in step["text"]) == ignored
     _git(repo, "add", "-f", WORKFLOWS)
     _git(repo, "commit", "-q", "-m", "x")
     for expected in (ADD, PUSH):
         data, _ = _agent(world, "--apply", *VARIABLES)
         (step,) = (step for step in data["left"] if step["kind"] == "files")
         assert expected in step["text"] + step["command"]
-        _git(repo, "add", "-f", CONFIG)
-        _git(repo, "commit", "-q", "-m", "y", "--allow-empty")
+        if expected == ADD:
+            subprocess.run(step["command"], shell=True, check=True)
+            _git(repo, "commit", "-q", "-m", "y")
+
+
+OPENCODE = set(init.OPENCODE_FILES)
+
+
+@pytest.mark.parametrize(
+    ("commands", "expected"),
+    [
+        ("COPY", OPENCODE),
+        ("COPY; echo .opencode/ > .gitignore", OPENCODE),
+        ("COPY; echo '*.template.json' > .gitignore", OPENCODE),
+        ("COPY; echo node_modules > .opencode/.gitignore", OPENCODE),
+        ("COPY; rm .opencode/agents/worker.md", OPENCODE - {".opencode/agents/worker.md"}),
+        # The team uses OpenCode. Our note says which files the folder lacks.
+        ("git add .opencode; COPY; rm $0", OPENCODE - {init.OPENCODE_TEMPLATE}),
+        # The user's own OpenCode, which has nothing to do with the loop.
+        ("", set()),
+        ("echo .opencode > .gitignore", set()),
+        ("COPY; rm $0", set()),
+        ("COPY; mv .opencode .oc; ln -s .oc .opencode", set()),
+    ],
+)
+def test_own_opencode_folder_gets_committed(
+    world: World, repo: Path, origin: Path, commands: str, expected: set[str]
+) -> None:
+    """Without it on the default branch, `run-agent` takes the built-in one, without the limits."""
+    mine = {".opencode/opencode.json", ".opencode/node_modules/x/index.js"}
+    for path in mine:
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (repo / path).write_text("mine")
+    copy = f"cp -r {shlex.quote(str(ROOT / '.opencode'))} ."
+    commands = commands.replace("COPY", copy)
+    subprocess.run(["bash", "-ec", commands, init.OPENCODE_TEMPLATE], check=True)
+    team = mine if commands.startswith("git add .opencode;") else set()
+    text = _talk(world)
+    assert ("The files in .opencode belong to the set-up: on main," in text) == bool(expected)
+    ignored = "> .gitignore" in commands and bool(expected)
+    assert ("so the command needs `-f`" in text) == ("git add -f " in text) == ignored
+    assert "settings of your own" not in text
+    _ship(text, origin, "one")
+    _merge(origin, "one")
+    _pull(repo, origin)
+    on_main = {path for path in _on_main(origin).split() if path.startswith(".opencode")}
+    assert on_main == expected | team
+    assert _files_step(world) is None
+
+
+@pytest.mark.parametrize("ignored", ["", ".opencode/"])
+def test_own_opencode_folder_that_changes_later(
+    world: World, repo: Path, origin: Path, ignored: str
+) -> None:
+    (repo / ".git" / "info" / "exclude").write_text(ignored)
+    text = _talk(world)
+    assert ".opencode" not in text
+    _ship(text, origin, "one")
+    _merge(origin, "one")
+    _pull(repo, origin)
+    # After the first reviews, the user finds that the model needs limits. Then changes them, and
+    # later goes back to the built-in folder.
+    shutil.copytree(ROOT / ".opencode", repo / ".opencode")
+    for number in (2, 3, 4):
+        text = _talk(world)
+        assert "The files in .opencode belong to the set-up" in text
+        assert "settings of your own" not in text  # init did not write these.
+        _ship(text, origin, f"branch-{number}")
+        if number < 4:  # After that, git has nothing left that init would know.
+            assert PUSH in str(_files_step(world))
+        _merge(origin, f"branch-{number}")
+        _pull(repo, origin)
+        (repo / ".opencode").mkdir(exist_ok=True)
+        (repo / ".opencode" / "mine.md").touch()  # Not our business.
+        assert _files_step(world) is None
+        if number == 2:
+            (repo / init.OPENCODE_TEMPLATE).write_text('{"providers": {"litellm": {}}}')
+        elif number == 3:
+            shutil.rmtree(repo / ".opencode")
+    assert ".opencode" not in _on_main(origin)
 
 
 def test_git_variables_of_a_hook(world: World, repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
