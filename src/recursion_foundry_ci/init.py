@@ -165,6 +165,8 @@ class Repo:
     # Names of its labels in lower case, because GitHub ignores the case.
     labels: frozenset[str] | None = None
     apps_url: str | None = None
+    # A branch with a set-up, if there is none on this one.
+    set_up_branch: str = ""
     notes: tuple[str, ...] = ()
 
 
@@ -280,12 +282,6 @@ def inspect_repo(options: Options, cwd: Path) -> Repo:
             raise InitError(
                 f"This sparse checkout leaves out {path}. Run `git sparse-checkout disable` first."
             )
-    if elsewhere := _set_up_elsewhere(root):
-        raise InitError(
-            f"There is a set-up already, on the branch {elsewhere}, but not on this one. Switch to "
-            "that branch, or if it is merged, update this one. Then start again. Only if that "
-            "set-up was given up, delete its branch instead."
-        )
     full_name = options.repo
     if not full_name:
         hint = "Pass --repo owner/name if the repository is on GitHub."
@@ -298,7 +294,7 @@ def inspect_repo(options: Options, cwd: Path) -> Repo:
     elif not re.fullmatch(r"[\w-]+/[\w.-]+", full_name, re.ASCII):
         raise InitError(f"--repo must have the form owner/name, got {full_name!r}")
 
-    facts: dict[str, Any] = {}
+    facts: dict[str, Any] = {"set_up_branch": _set_up_elsewhere(root)}
     notes = []
     default_branch = ""
     try:
@@ -325,7 +321,7 @@ def inspect_repo(options: Options, cwd: Path) -> Repo:
             path.removeprefix(f"{WORKFLOWS_DIR}/") for path in disabled.splitlines()
         )
     except AppManifestError as exc:
-        missing = "" if facts else "whether the repository is public, "
+        missing = "" if "private" in facts else "whether the repository is public, "
         notes.append(
             f"Could not ask GitHub: {str(exc).rstrip('.')}. So this plan does not know {missing}"
             "whether a workflow is disabled, and which variables, secrets and labels there are. "
@@ -356,14 +352,15 @@ def inspect_repo(options: Options, cwd: Path) -> Repo:
 
 
 def _set_up_elsewhere(root: Path) -> str:
-    """The branch that has a config, if this one never had it. A second set-up would collide."""
+    """The branch that has a config, if this one does not. A second set-up may collide."""
     if (root / DEFAULT_CONFIG_FILENAME).exists():
         return ""
     with contextlib.suppress(InitError):  # Without a commit there is no HEAD.
         tree = ("ls-tree", "--name-only", "HEAD", "--", DEFAULT_CONFIG_FILENAME)
         if not _git(root, *tree, problem="No commit"):
             others = ("--branches", "--remotes", "--not", "HEAD", "--", DEFAULT_CONFIG_FILENAME)
-            return _git(root, "log", "-1", "--format=%S", *others, problem="No commit")
+            args = ("log", "-1", "--no-show-signature", "--format=%S", *others)
+            return _git(root, *args, problem="No commit")
     return ""
 
 
@@ -411,11 +408,14 @@ def _look_up_tag(tag: str) -> str:
 
 
 def _git(cwd: Path, *args: str, problem: str) -> str:
+    # A hook sets these. With them, git takes a subfolder for the root, or another repository.
+    others = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")
+    env = {name: value for name, value in os.environ.items() if name not in others}
     try:
         result = subprocess.run(
             ["git", *args],
             cwd=cwd,
-            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            env={**env, "GIT_TERMINAL_PROMPT": "0"},
             stdin=subprocess.DEVNULL,
             capture_output=True,
             encoding="utf-8",
@@ -1492,9 +1492,16 @@ def steps_left(plan: Plan, installed: frozenset[str] = frozenset()) -> tuple[Ste
     planned = [file.path for file in plan.files] + [".opencode"] * own_model
     # Also those that the user has removed.
     paths = (*planned, *(f"{WORKFLOWS_DIR}/{name}" for name in WORKFLOWS))
-    status = _git(repo.root, "status", "--porcelain", "--", *paths, problem="No git status")
+    args = ("status", "--porcelain", "--untracked-files=normal", "--", *paths)
+    status = _git(repo.root, *args, problem="No git status")
+    # The status does not show files that git ignores.
+    tracked = _git(repo.root, "ls-files", "--", *planned, problem="No files").splitlines()
     main = repo.default_branch
-    if status or not all((repo.root / path).exists() for path in planned):
+    unmerged = "unknown"  # Without a fetch, there may be no origin/main.
+    with contextlib.suppress(InitError):
+        args = ("diff", "--name-only", f"origin/{main}", "--", *paths)
+        unmerged = _git(repo.root, *args, problem="No such branch")
+    if status or not all(any(f"{t}/".startswith(f"{p}/") for t in tracked) for p in planned):
         # Only the user knows on which branch, and whether there is a pull request already.
         text = (
             f"Commit these files on a new branch from {main}, push it, open a pull request, and "
@@ -1505,9 +1512,12 @@ def steps_left(plan: Plan, installed: frozenset[str] = frozenset()) -> tuple[Ste
                 ". If the old ones had settings of your own, put them back before you commit: after "
                 "this command, `git diff --cached` shows what changed"
             )
-        command = f"{_in_root(repo.root)}git add {shlex.join(planned)}"
+        # Those that the user has deleted without `git rm`.
+        gone = _git(repo.root, "ls-files", "--deleted", "--", *paths, problem="No files")
+        listed = dict.fromkeys([*planned, *gone.splitlines()])
+        command = f"{_in_root(repo.root)}git add {shlex.join(listed)}"
         steps.append(Step("files", "", text, command))
-    elif _changed_paths(repo, *paths):
+    elif unmerged:
         text = (
             f"The files are committed, but not on {main}, as far as this clone knows. Unless that "
             f"is done: push them, open a pull request, and merge it into {main}"

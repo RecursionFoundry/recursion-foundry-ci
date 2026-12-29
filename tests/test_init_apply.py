@@ -962,7 +962,7 @@ def test_from_mode_to_mode(
 
 
 CALLER = f"{WORKFLOWS}/pr-approved.yml"
-ADD, PUSH, NOTHING, ELSEWHERE = "git add", "are committed, but not on main", "", "a set-up already"
+ADD, PUSH, NOTHING, ELSEWHERE = "git add", "are committed, but not on main", "", "has a set-up that"
 
 
 @pytest.mark.parametrize(
@@ -981,6 +981,7 @@ ADD, PUSH, NOTHING, ELSEWHERE = "git add", "are committed, but not on main", "",
         ("SHIP; git switch -q --detach HEAD~1", ELSEWHERE),
         ("SHIP; git reset -q HEAD~1", ADD),
         (f"echo > {WORKFLOWS}/issue-to-pr.yml; SHIP; git rm -q {WORKFLOWS}/issue-to-pr.yml", ADD),
+        (f"echo > {WORKFLOWS}/issue-to-pr.yml; SHIP; rm {WORKFLOWS}/issue-to-pr.yml", ADD),
         (f"SHIP; echo '# mine' >> {CONFIG}", ADD),
         (f"SHIP; echo '# mine' >> {CONFIG}; git add .", ADD),
         ("SHIP; MERGE", PUSH),
@@ -1008,8 +1009,25 @@ def test_second_run(world: World, repo: Path, origin: Path, commands: str, expec
 
     if expected == ELSEWHERE:
         before = _tree(repo)
-        assert ELSEWHERE in _agent(world, "--apply", code=1)[0]["error"]
+        error = _agent(world, "--apply", code=1)[0]["error"]
+        assert ELSEWHERE in error and error.endswith("pass --mode.")
+        question = "Make a new set-up on this branch?"
+        text = _talk(world, answers={question: ""}, code=1)
+        assert ELSEWHERE in text and "Nothing was changed" in text
         assert _tree(repo) == before  # An agent does not get the files of another mode.
+        # Each way to go on works.
+        if "merge" not in commands:
+            subprocess.run(error.split("`")[1], shell=True, check=True, capture_output=True)
+            assert _agent(world, "--dry-run")[0]["mode"] == "standalone-review"
+            _git(repo, "checkout", "-q", "-")
+        if "MERGE" in commands or "merge" in commands:
+            mode = ["--mode", "standalone-review"]
+            data, _ = _agent(world, "--dry-run", *mode)
+            assert any(ELSEWHERE in note for note in data["notes"])
+            assert question not in _talk(world, *mode)
+        else:
+            assert "Commit these files" in _talk(world, answers=STANDALONE | {question: "y"})
+        assert (repo / CONFIG).exists() and "issue-to-pr" not in str(_tree(repo))
         return
     data, _ = _agent(world, "--apply")
     found = [step for step in data["left"] if step["kind"] == "files"]
@@ -1028,8 +1046,90 @@ def test_second_run(world: World, repo: Path, origin: Path, commands: str, expec
     files = subprocess.run(
         ["git", "ls-tree", "-r", "--name-only", "HEAD"], capture_output=True, text=True, check=True
     ).stdout.split()
-    assert {file["path"] for file in data["files"]} <= set(files)
+    loop = {CONFIG, *(f"{WORKFLOWS}/{name}" for name in init.WORKFLOWS)}
+    assert {file["path"] for file in data["files"]} == set(files) & loop
     assert not [s for s in _agent(world)[0]["left"] if s["kind"] == "files" and s["command"]]
+
+
+@pytest.mark.parametrize("before", ["git add .", "git add .; git commit -qm x; echo >> $0"])
+def test_smaller_mode_after_deleting_by_hand(world: World, repo: Path, before: str) -> None:
+    """`git rm` refuses these files. If one of them stayed, its part of the loop would run."""
+    _agent(world, "--apply", "--mode", "full")
+    subprocess.run(["bash", "-ec", before, CONFIG], check=True)
+    error = _agent(world, "--mode", "review-only", code=1)[0]["error"]
+    remove = next(line for line in error.splitlines() if "git rm" in line)
+    assert subprocess.run(remove, shell=True, capture_output=True).returncode == 1
+    subprocess.run(remove.replace("git rm", "rm"), shell=True, check=True)
+    for how in ("--dry-run", "--apply"):
+        data, _ = _agent(world, how, "--mode", "review-only")
+        (step,) = (step for step in data["left"] if step["kind"] == "files")
+        names = step["command"].split()
+        assert len(names) == len(set(names))
+    subprocess.run(step["command"], shell=True, check=True)
+    _git(repo, "commit", "-q", "-m", "y")
+    result = subprocess.run(["git", "ls-files"], capture_output=True, text=True, check=True)
+    assert {file["path"] for file in data["files"]} == set(result.stdout.split()) - {
+        f"{WORKFLOWS}/ci.yml"
+    }
+
+
+@pytest.mark.parametrize("setting", ["status.showUntrackedFiles=no", "core.excludesFile=ignored"])
+def test_git_that_does_not_show_new_files(world: World, repo: Path, setting: str) -> None:
+    _git(repo, "config", *setting.split("="))
+    (repo / "ignored").write_text(".agentic-ci.toml\n.opencode\n")
+    (repo / ".opencode").mkdir()
+    (repo / ".opencode" / "opencode.ci.template.json").touch()
+    data, _ = _agent(world, "--apply", *VARIABLES)
+    (step,) = (step for step in data["left"] if step["kind"] == "files")
+    # If they are ignored, `git add` says so.
+    assert step["command"].endswith(" .opencode")
+    _git(repo, "add", "-f", CONFIG, WORKFLOWS)
+    _git(repo, "commit", "-q", "-m", "x")
+    for expected in (ADD, PUSH):
+        data, _ = _agent(world, "--apply", *VARIABLES)
+        (step,) = (step for step in data["left"] if step["kind"] == "files")
+        assert expected in step["text"] + step["command"]
+        _git(repo, "add", "-f", ".opencode")
+        _git(repo, "commit", "-q", "-m", "y", "--allow-empty")
+    if setting.startswith("status"):
+        (repo / ".opencode" / "more").touch()
+        data, _ = _agent(world, "--apply", *VARIABLES)
+        assert "Commit these files" in str(data["left"])
+
+
+def test_git_variables_of_a_hook(world: World, repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (repo / "docs").mkdir()
+    monkeypatch.chdir(repo / "docs")
+    before = os.environ.copy()
+    monkeypatch.setenv("GIT_DIR", str(repo / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(repo / "docs"))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(repo / "none"))
+    data, _ = _agent(world, "--apply", *VARIABLES)
+    assert data["directory"] == str(repo) and (repo / CONFIG).is_file()
+    assert not list((repo / "docs").iterdir()) and data["checks"]["required"] == ["Tests"]
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com"]
+    subprocess.run([*git, "add", ".."], check=True, env=before)
+    subprocess.run([*git, "commit", "-qm", "x"], check=True, env=before)
+    assert PUSH in str(_agent(world, "--apply")[0]["left"])
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a script as gpg")
+def test_branch_with_signed_commits(world: World, repo: Path, origin: Path) -> None:
+    gpg = repo.parent / "gpg"
+    gpg.write_text(
+        '#!/bin/sh\ncase "$*" in\n*--verify*) echo gpg: Good signature >&2;;\n'
+        "*) printf -- '-----BEGIN PGP SIGNATURE-----\\n\\nx\\n-----END PGP SIGNATURE-----\\n'\n"
+        "printf '\\n[GNUPG:] SIG_CREATED \\n' >&2;;\nesac\n"
+    )
+    gpg.chmod(0o755)
+    for name, value in (("gpg.program", str(gpg)), ("log.showSignature", "true")):
+        _git(repo, "config", name, value)
+    _agent(world, "--apply", *VARIABLES)
+    _git(repo, "switch", "-q", "-c", "signed")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-S", "-m", "x")
+    _git(repo, "switch", "-q", "main")
+    assert "The branch signed has" in _agent(world, code=1)[0]["error"]
 
 
 def test_second_run_without_any_commit(world: World, repo: Path) -> None:

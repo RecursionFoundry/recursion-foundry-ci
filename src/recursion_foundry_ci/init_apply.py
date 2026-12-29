@@ -15,6 +15,7 @@ import contextlib
 import json
 import os
 import re
+import shlex
 import subprocess
 import threading
 from collections.abc import Iterable, Mapping
@@ -97,6 +98,20 @@ def _run_init(run: _Run, args: argparse.Namespace) -> tuple[str, int]:
     values = {field.name: getattr(args, field.name) for field in fields(Options)}
     given = {k: tuple(v) if isinstance(v, list) else v for k, v in values.items() if v}
     repo = init.inspect_repo(Options(**given), Path.cwd())
+    if repo.set_up_branch:
+        name = shlex.quote(repo.set_up_branch.removeprefix("origin/"))
+        text = (
+            f"The branch {repo.set_up_branch} has a set-up that this branch does not have. To go "
+            f"on with that one, run `git switch {name}`, or if it is merged, update this branch."
+        )
+        repo = replace(repo, notes=(*repo.notes, text))
+        # Without a mode, a program would get the default one, and not that of the other set-up.
+        if "mode" not in given and not run.may_ask:
+            raise InitError(f"{text} To make a new set-up on this branch, pass --mode.")
+        if "mode" not in given:
+            run.say(text)
+            if run.ask("Make a new set-up on this branch? (y = yes, Enter = stop)").lower() != "y":
+                raise InitError("Nothing was changed.")
     if run.may_ask:
         if repo.existing is None:
             run.say("\n".join(repo.notes))
