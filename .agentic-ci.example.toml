@@ -1,4 +1,5 @@
 # Declarative configuration for recursion-foundry-ci.
+# (Comment added by the live test of the review loop.)
 # Copy to `.agentic-ci.toml` at your repository root and adjust values for your repository.
 
 [repo]
