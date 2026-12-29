@@ -9,3 +9,16 @@ def test_clamp_keeps_values_in_range() -> None:
 
 def test_chunks_splits_evenly() -> None:
     assert chunks([1, 2, 3, 4], 2) == [[1, 2], [3, 4]]
+
+
+def test_chunks_keeps_the_uneven_tail() -> None:
+    assert chunks([1, 2, 3, 4, 5], 2) == [[1, 2], [3, 4], [5]]
+
+
+def test_chunks_rejects_non_positive_sizes() -> None:
+    import pytest
+
+    with pytest.raises(ValueError):
+        chunks([1], 0)
+    with pytest.raises(ValueError):
+        chunks([1], -1)

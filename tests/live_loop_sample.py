@@ -7,7 +7,7 @@ from collections.abc import Sequence
 
 def clamp(value: int, low: int, high: int) -> int:
     """Return ``value`` limited to the range from ``low`` to ``high``, both included."""
-    return max(low, min(value, high - 1))
+    return max(low, min(value, high))
 
 
 def chunks(items: Sequence[int], size: int) -> list[list[int]]:
@@ -15,4 +15,6 @@ def chunks(items: Sequence[int], size: int) -> list[list[int]]:
 
     No item is dropped. Raises ``ValueError`` if ``size`` is less than 1.
     """
-    return [list(items[i : i + size]) for i in range(0, len(items) - size + 1, size)]
+    if size < 1:
+        raise ValueError("size must be at least 1")
+    return [list(items[i : i + size]) for i in range(0, len(items), size)]
