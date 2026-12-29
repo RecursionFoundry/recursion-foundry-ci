@@ -523,7 +523,11 @@ def make_plan(options: Options, repo: Repo, release: Release) -> Plan:
             content = _replace_once(content, "workflows: [CI]", _flow_list(ci_workflows))
         is_open = name == CI_GATE and not ci_workflows
         contents[f"{WORKFLOWS_DIR}/{name}"] = None if is_open else content
-    contents |= _missing_opencode(repo.root, options.mode)
+    for path, text in _needed_opencode(repo.root, options.mode).items():
+        parts = _with_parents(repo.root, repo.root / path)
+        # The loop needs the files themselves, so a link is in the way.
+        if not parts[0].exists() or any(part.is_symlink() for part in parts):
+            contents[path] = text
     files = _compare(repo.root, contents)
     if existing := [file.path for file in files if file.action == "exists"]:
         notes.append(
@@ -653,27 +657,23 @@ def _has_own_opencode(root: Path) -> bool:
     return bool(in_git) or (root / OPENCODE_TEMPLATE).is_file()
 
 
-def _missing_opencode(root: Path, mode: str) -> dict[str, str]:
-    """What the loop needs, but the user's .opencode folder lacks, with the content.
+def _needed_opencode(root: Path, mode: str) -> dict[str, str]:
+    """The files that the loop needs in the user's .opencode folder, with the content of ours.
 
     OpenCode stops if it does not find the agent. `run-agent` falls back only for the template.
     """
     if not (root / ".opencode").is_dir() or not _has_own_opencode(root):
         return {}
     names = list(_REVIEWER_FILES)
-    # A worker of the user's own may do without our skill.
-    if mode != "review-only" and not (root / _WORKER_FILES[0]).exists():
-        names += _WORKER_FILES
+    if mode != "review-only":
+        # A worker of the user's own may do without our skill.
+        has_worker = (root / _WORKER_FILES[0]).exists()
+        names += _WORKER_FILES[:1] if has_worker else _WORKER_FILES
     bundled = resources.files("recursion_foundry_ci") / "opencode"
-    missing = {}
-    for name in names:
-        # git adds nothing behind a symbolic link, so take the path that it leads to.
-        path = (root / name).resolve()
-        if not path.exists():
-            key = path.relative_to(root).as_posix() if path.is_relative_to(root) else name
-            source = bundled / name.removeprefix(".opencode/")
-            missing[key] = source.read_text(encoding="utf-8")
-    return missing
+    return {
+        name: (bundled / name.removeprefix(".opencode/")).read_text(encoding="utf-8")
+        for name in names
+    }
 
 
 def _choose_checks(
@@ -1239,10 +1239,12 @@ def _compare(root: Path, contents: dict[str, str | None]) -> tuple[PlannedFile, 
     for path, content in contents.items():
         target = root / path
         action = "create"
-        if link := next((p for p in _with_parents(root, target) if p.is_symlink()), None):
-            conflicts[path] = f"{link.relative_to(root)} is a symbolic link"
-        elif any(p.exists() and not p.is_dir() for p in _with_parents(root, target)[1:]):
-            conflicts[path] = "its folder is a file"
+        parts = _with_parents(root, target)
+        if link := next((p for p in parts if p.is_symlink()), None):
+            reason = "is a symbolic link, but the loop needs the files themselves"
+            conflicts[link.relative_to(root).as_posix()] = reason
+        elif file := next((p for p in parts[1:] if p.exists() and not p.is_dir()), None):
+            conflicts[file.relative_to(root).as_posix()] = "is a file, not a folder"
         elif target.exists():
             if target.is_file() and content is None and path != DEFAULT_CONFIG_FILENAME:
                 action = "exists"
@@ -1572,6 +1574,14 @@ def steps_left(plan: Plan, installed: frozenset[str] = frozenset()) -> tuple[Ste
             text += (
                 f". The files in .opencode belong to the set-up: on {main}, that folder replaces "
                 "the built-in one. If the agents need others of yours there, add them too"
+            )
+        needed = _needed_opencode(repo.root, plan.options.mode)
+        there = {path: ours for path, ours in needed.items() if (repo.root / path).is_file()}
+        if own := [path for path, ours in there.items() if _read(repo.root / path) != ours]:
+            text += (
+                f". The loop will use your own {', '.join(own)}. Make sure that the agent can do "
+                "what ours does, such as run `gh` in the shell and submit a review. To use ours "
+                "instead, rename yours and start again"
             )
         # Those that the user has deleted without `git rm`.
         gone = _git(repo.root, "ls-files", "--deleted", "--", *paths, problem="No files")

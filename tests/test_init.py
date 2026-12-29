@@ -1079,12 +1079,6 @@ WORKER_FILES = {".opencode/agents/worker.md", ".opencode/skills/batch-fix/SKILL.
             set(),
             {".opencode/agents/worker.md"},
         ),
-        # git adds nothing behind a link, and one that leads out of the repository is not ours.
-        (
-            "mkdir -p .opencode mine; ln -s ../mine .opencode/agents; git add .",
-            {"mine/reviewer.md", ".opencode/skills/pr-review/SKILL.md"},
-            {"mine/worker.md", ".opencode/skills/batch-fix/SKILL.md"},
-        ),
         ("touch .opencode; git add .", set(), set()),
     ],
 )
@@ -1103,19 +1097,41 @@ def test_what_the_opencode_folder_lacks(
         new = {path for path in files if path != CONFIG and WORKFLOWS not in path}
         assert new == expected
         for path in new:
-            source = path.replace("mine/", ".opencode/agents/")
-            content = (ROOT / source).read_text(encoding="utf-8")
+            content = (ROOT / path).read_text(encoding="utf-8")
             assert files[path] == {"path": path, "action": "create", "content": content}
     assert _tree(repo) == before
 
 
-def test_opencode_folder_that_leads_out_of_the_repository(repo: Path) -> None:
-    (repo.parent / "mine").mkdir()
-    (repo / ".opencode").mkdir()
-    (repo / ".opencode" / "agents").symlink_to(repo.parent / "mine")
+@pytest.mark.parametrize(
+    ("commands", "blocks"),
+    [
+        ("mkdir -p .opencode mine; ln -s ../mine .opencode/agents", ".opencode/agents"),
+        ("COPY; mv .opencode/skills mine; ln -s ../mine .opencode/skills", ".opencode/skills"),
+        ("COPY; mv .opencode mine; ln -s mine .opencode", ".opencode"),
+        (
+            "COPY; mv .opencode/agents/reviewer.md mine; ln -s ../../mine .opencode/agents/reviewer.md",
+            ".opencode/agents/reviewer.md",
+        ),
+        ("mkdir -p .opencode ../mine; ln -s ../../mine .opencode/agents", ".opencode/agents"),
+        ("mkdir -p .opencode; touch .opencode/agents", ".opencode/agents"),
+    ],
+)
+def test_opencode_folder_with_a_link(repo: Path, commands: str, blocks: str) -> None:
+    """The loop needs the files themselves, not a link to them."""
+    commands = commands.replace("COPY", f"cp -r {shlex.quote(str(ROOT / '.opencode'))} .")
+    subprocess.run(["bash", "-ec", commands], check=True)
     _git(repo, "add", ".")
-    assert ".opencode/agents is a symbolic link" in _error(*REVIEWER)
-    assert not list((repo.parent / "mine").iterdir())
+    _git(repo, "commit", "-q", "-m", "one")
+    before = _tree(repo.parent)
+    error = _error(*REVIEWER)
+    reason = (
+        "a file, not a folder" if "touch" in commands else "a symbolic link, but the loop needs"
+    )
+    assert f"\n  {blocks}: is {reason}" in error and _tree(repo.parent) == before
+    (command,) = (line for line in error.splitlines() if "git rm" in line)
+    assert command.endswith(f"git rm {blocks}")
+    subprocess.run(command, shell=True, check=True, capture_output=True)
+    assert _run(*REVIEWER)[0] == 0
 
 
 @pytest.mark.parametrize(
@@ -1213,7 +1229,7 @@ def test_symbolic_links_are_not_followed(repo: Path, link: str, dangling: bool) 
         outside.touch()
     (repo / link).symlink_to(outside)
     before = _tree(repo.parent)
-    assert f"{link} is a symbolic link" in _error(*REVIEWER, "--check", "Tests")
+    assert f"{link}: is a symbolic link" in _error(*REVIEWER, "--check", "Tests")
     assert _tree(repo.parent) == before
 
 
@@ -1221,7 +1237,7 @@ def test_folder_that_is_a_file(repo: Path) -> None:
     (repo / WORKFLOWS / "ci.yml").unlink()
     (repo / WORKFLOWS).rmdir()
     (repo / WORKFLOWS).touch()
-    assert "its folder is a file" in _error(*REVIEWER, "--check", "Tests")
+    assert f"{WORKFLOWS}: is a file, not a folder" in _error(*REVIEWER, "--check", "Tests")
 
 
 @pytest.fixture

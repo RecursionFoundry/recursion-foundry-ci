@@ -743,6 +743,8 @@ reusable workflow** form: every workflow now also ships as a
   [security hole](https://github.com/RecursionFoundry/recursion-foundry-ci/security/advisories/GHSA-rp94-63v8-7fhj).
   Its [notes](https://github.com/RecursionFoundry/recursion-foundry-ci/releases/tag/v0.4.1) have a
   command that sets both pins, a check, and what you may notice.
+- **If your repository has an `.opencode/` folder,** its agents and skills stay as they are.
+  Compare them with those of the new release.
 - **Upgrading from v0.4.0 or v0.3.0:** set both pins in every file. The callers need no other
   change. With the `opencode` runtime, v0.4.0 and newer need a model and its provider,
   see [OpenCode runtime notes](#opencode-runtime-notes).

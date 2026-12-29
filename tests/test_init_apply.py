@@ -1199,7 +1199,6 @@ OPENCODE = set(init.OPENCODE_FILES)
         ("", set()),
         ("echo .opencode > .gitignore", set()),
         ("COPY; rm $0", set()),
-        ("COPY; mv .opencode .oc; ln -s .oc .opencode", set()),
     ],
 )
 def test_own_opencode_folder_gets_committed(
@@ -1290,6 +1289,42 @@ def test_team_that_uses_opencode(world: World, repo: Path, origin: Path) -> None
         data, _ = _agent(world, "--apply")
         assert data["written"] == [] and _files_step(world) is None
     assert _on_main(origin, ".opencode/agents/docs.md") == "mine"
+
+
+def test_team_with_agents_of_its_own(world: World, repo: Path, origin: Path) -> None:
+    """The loop runs them, and one without a shell cannot submit a review. Nothing else says so."""
+    agents = {role: repo / ".opencode" / "agents" / f"{role}.md" for role in APPS}
+    agents["reviewer"].parent.mkdir(parents=True)
+    for path in agents.values():
+        path.write_text("---\ntools: {bash: false}\n---\nmine")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "OpenCode")
+    _git(repo, "push", "-q", "origin", "main")
+    warning = (
+        "The loop will use your own .opencode/agents/reviewer.md. Make sure that the agent can"
+    )
+    text = _talk(world)
+    assert warning in text[text.index("What is left to do") :] and text.count(warning) == 1
+    assert "submit a review. To use ours instead, rename yours and start again\n" in text
+    assert warning in _files_step(world)["text"]
+    _ship(text, origin, "one")
+    _merge(origin, "one")
+    _pull(repo, origin)
+    assert _files_step(world) is None  # It does not come again.
+
+    _paste(_agent(world, "--mode", "standalone-review", code=1)[0]["error"], "git rm", origin)
+    data, _ = _agent(world, "--dry-run", "--mode", "standalone-review", code=3)
+    both = "your own .opencode/agents/reviewer.md, .opencode/agents/worker.md. Make"
+    assert both in str(data["left"])
+    for path in agents.values():
+        path.rename(path.with_name(f"our-{path.name}"))
+    text = _talk(world, answers=STANDALONE)
+    assert "will use your own" not in text
+    _ship(text, origin, "two")
+    for role in APPS:
+        name = f".opencode/agents/{role}.md"
+        shown = subprocess.run(["git", "show", f"two:{name}"], capture_output=True, check=True)
+        assert shown.stdout == (ROOT / name).read_bytes()
 
 
 def test_git_variables_of_a_hook(world: World, repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:

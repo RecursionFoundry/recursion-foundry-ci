@@ -361,10 +361,10 @@ def _build_parser() -> argparse.ArgumentParser:
         description=(
             "In a terminal, asks what it needs to know, shows what it will do, and does it if you "
             "agree: creates the GitHub Apps, labels, variables and secrets, and writes "
-            ".agentic-ci.toml and the workflow files. Without a terminal, or with --json or "
-            "--dry-run, it asks nothing and changes nothing on GitHub: it writes the files once "
-            "every question is answered with an option. It never replaces anything, and never "
-            "commits."
+            ".agentic-ci.toml, the workflow files, and agents that an .opencode folder lacks. "
+            "Without a terminal, or with --json or --dry-run, it asks nothing and changes nothing "
+            "on GitHub: it writes the files once every question is answered with an option. It "
+            "never replaces anything, and never commits."
         ),
         epilog=(
             "Exit codes: 0 done, or the plan is complete, 1 error, or you did not agree, 2 wrong "
