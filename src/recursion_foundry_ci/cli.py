@@ -81,6 +81,7 @@ from recursion_foundry_ci.tracker import (
 from recursion_foundry_ci.watchdog import (
     OrphanSweepReport,
     WatchdogAllFetchesFailedError,
+    approval_holds_for_head,
     awaits_fix_for_head,
     run_orphan_sweep,
     run_watchdog_scan,
@@ -1479,8 +1480,11 @@ def run_cli(
                     config,
                     lambda: gh.list_issue_events(repo, args.pr),
                 )
-                already_approved = not is_rerun and approves_commit(
-                    reviews, config.bots.reviewer_login, preflight_head_sha
+                already_approved = not is_rerun and approval_holds_for_head(
+                    reviews,
+                    preflight_head_sha,
+                    config,
+                    lambda: gh.list_issue_events(repo, args.pr),
                 )
 
             payload = {

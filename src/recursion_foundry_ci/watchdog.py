@@ -29,6 +29,7 @@ from recursion_foundry_ci.preflight import (
 from recursion_foundry_ci.recovery import LINEAR_ISSUE_ID_RE
 from recursion_foundry_ci.reviews import (
     ReviewVerdict,
+    approves_commit,
     finished_reviews,
     latest_finished_review_at,
     latest_substantive_verdict,
@@ -444,6 +445,26 @@ def awaits_fix_for_head(
         == latest_finished_review_at(reviews, config.bots.reviewer_login)
         and _rests_after_review(reviews, get_issue_events(), config)
     )
+
+
+def approval_holds_for_head(
+    reviews: Sequence[dict[str, Any]],
+    head_sha: str,
+    config: Config,
+    get_issue_events: Callable[[], Sequence[dict[str, Any]]],
+) -> bool:
+    """True when the bot's last word approves `head_sha`, and needs no repeating.
+
+    False once `approved` was removed after that, for example by W5 because of a commit that
+    has been reset since. Only another approval makes W4 add the label again. Without W4,
+    nobody adds or removes it, so the approval holds.
+    """
+    verdict = latest_substantive_verdict(reviews, config.bots.reviewer_login)
+    approved_at = parse_iso8601_utc(verdict.submitted_at) if verdict else None
+    if approved_at is None or not approves_commit(reviews, config.bots.reviewer_login, head_sha):
+        return False
+    removed = [e for e in get_issue_events() if str(e.get("event") or "").lower() == "unlabeled"]
+    return not _has_active_label_events(removed, (config.labels.approved,), approved_at)
 
 
 def _waits_for_author(

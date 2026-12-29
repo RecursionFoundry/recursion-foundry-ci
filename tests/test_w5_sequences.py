@@ -85,13 +85,15 @@ class Model:
         *fixes: Fix,
         unlisted: tuple[int, ...] = (),
         verdict: str | None = None,
+        w4: bool = False,
     ):
         self.cancel_in_progress = cancel_in_progress
         self.fixes = iter(fixes)
         # Workflows for the `push` event, or that the caller does not list: they do not start W5.
         self.unlisted = unlisted
-        # What W2 says after 8 minutes. W4 is not installed. `None`: W2 does not even start.
+        # What W2 says after 8 minutes. `None`: W2 does not even start.
         self.verdict = verdict
+        self.w4 = w4
         self.reviews: list[dict[str, Any]] = []
         self.now = 0
         self.queue: list[tuple[int, int, Callable[[], None]]] = []
@@ -100,6 +102,8 @@ class Model:
         self.runs: dict[str, dict[int, dict[str, Any]]] = {}
         self.comments: list[dict[str, Any]] = []
         self.labels = ["ai-pr"]
+        self.events: list[dict[str, Any]] = []
+        self.dates: dict[str, str] = {}
         self.draft = False
         self.current: Generator[int, None, None] | None = None
         self.turn = 0
@@ -130,9 +134,11 @@ class Model:
     def push(self, sha: str, ci: dict[int, tuple[Any, ...]], by: str = PERSON) -> None:
         self.log.append(f"{self.now} push {sha}")
         self.commits.append((sha, by))
-        self.runs[sha] = {}
+        self.dates.setdefault(sha, self.timestamp)
+        # After a reset, the commit already has runs. CI starts new ones.
+        old = len(self.runs.setdefault(sha, {}))
         for workflow, times in ci.items():
-            self.start_ci(sha, workflow, *times)
+            self.start_ci(sha, workflow, *times, key=10 * old + workflow)
 
     def start_ci(
         self,
@@ -234,19 +240,49 @@ class Model:
         author = {"login": "github-actions[bot]"}
         self.comments.append({"body": body, "user": author, "created_at": self.timestamp})
 
+    def add_label(self, name: str) -> None:
+        self.labels.append(name)
+        self.events.append({"event": "labeled", "label": {"name": name}})
+        self.events[-1]["created_at"] = self.timestamp
+
+    def remove_label(self, name: str) -> None:
+        self.labels.remove(name)
+        self.events.append({"event": "unlabeled", "label": {"name": name}})
+        self.events[-1]["created_at"] = self.timestamp
+
     def start_w2(self) -> None:
-        self.labels.remove("ai-review-requested")
+        self.remove_label("ai-review-requested")
         if self.draft:
             return
         self.log.append(f"{self.now} reads {self.head}")
-        self.labels.append("ai-review-pending")
+        self.add_label("ai-review-pending")
         self.at(self.now + 8, self.end_w2, self.head)
 
     def end_w2(self, sha: str) -> None:
-        self.labels.remove("ai-review-pending")
         user = {"login": CONFIG.bots.reviewer_login}
         review = {"id": len(self.reviews), "user": user, "state": self.verdict, "commit_id": sha}
         self.reviews.append({**review, "submitted_at": self.timestamp})
+        if self.w4 and self.verdict == "APPROVED":
+            self.at(self.now + 2, self.end_w4, self.reviews[-1])
+        else:
+            self.remove_label("ai-review-pending")
+
+    def end_w4(self, review: dict[str, Any]) -> None:
+        self.remove_label("ai-review-pending")
+        proceeds = self.rf_ci("preflight-pr", "--repo", "org/repo", "--pr", "1")["proceed"]
+        is_green = self.checks(self.head)["all_green"]
+        if proceeds and is_green and review["commit_id"] == self.head:
+            self.add_label("ai-approved")
+            return
+        review["state"] = "DISMISSED"
+        if proceeds and is_green:
+            self.request_review()
+
+    def request_review(self) -> None:
+        self.add_label("ai-review-requested")
+        self.log.append(f"{self.now} review {self.head}")
+        if self.verdict:
+            self.at(self.now + 1, self.start_w2)
 
     def needs_human(self) -> None:
         """A person has to take over only while a check of the current commit is red."""
@@ -256,6 +292,9 @@ class Model:
 
     def client(self) -> FakeGitHubClient:
         client = FakeGitHubClient(comments={1: self.comments}, reviews={1: self.reviews})
+        client.issue_events[1] = self.events
+        for sha, date in self.dates.items():
+            client.commits[sha] = {"commit": {"committer": {"date": date}}}
         repo = {"repo": {"full_name": "org/repo"}}
         client.prs[1] = {
             "number": 1,
@@ -281,10 +320,12 @@ class Model:
             ]
         shas = [sha for sha, _ in self.commits]
         for old, new in itertools.combinations(range(len(shas)), 2):
+            is_reset = shas[new] in shas[: old + 1]
             client.compares[shas[old], shas[new]] = {
                 "commits": [
                     {"sha": sha, "commit": {"committer": {"email": email}}}
                     for sha, email in self.commits[old + 1 : new + 1]
+                    if not is_reset
                 ]
             }
         return client
@@ -356,8 +397,13 @@ class Model:
             checks = self.checks(ref)
             return checks["all_green"] or checks["any_failed"]
 
-        if is_settled() or not self.gate(script, values)["process_ci"]:
+        if is_settled():
             return {}
+        gate = self.gate(script, values)
+        if not gate["process_ci"]:
+            return {}
+        if gate["has_approved"] and gate["approved_stale"]:
+            self.remove_label("ai-approved")
         for _ in range(CONFIG.checks.poll_timeout_seconds // 60):
             yield 1
             if is_settled() or ('--wait --pr "$PR_NUMBER"' in script and ref != self.head):
@@ -375,6 +421,13 @@ class Model:
     ) -> Generator[int, None, dict[str, Any]]:
         yield from ()
         return self.gate(step["run"], values)
+
+    def step_clear_stale_ai_approved_label(
+        self, step: dict[str, Any], values: dict[str, Any]
+    ) -> Generator[int, None, dict[str, Any]]:
+        yield from ()
+        self.remove_label("ai-approved")
+        return {}
 
     def step_ci(
         self, step: dict[str, Any], values: dict[str, Any]
@@ -463,10 +516,7 @@ class Model:
         self, step: dict[str, Any], values: dict[str, Any]
     ) -> Generator[int, None, dict[str, Any]]:
         yield from ()
-        self.labels.append("ai-review-requested")
-        self.log.append(f"{self.now} review {self.head}")
-        if self.verdict:
-            self.at(self.now + 1, self.start_w2)
+        self.request_review()
         return {}
 
     def step_escalate_when_ci_remediation_failed_or_pushed_no_commits(
@@ -481,6 +531,8 @@ class Model:
         # A stopped fix does not count, unless somebody has re-run the green checks since then.
         before = values["steps.preflight.outputs.head_sha"]
         is_free = self.stopped and not self.pushes(before).by_worker
+        # Whoever pushed may have gone back to the old commit already. Then it does count.
+        is_free = is_free and not (self.stopped == "push" and self.head == before)
         if is_free and (self.stopped != "green" or self.checks(self.head)["all_green"]):
             assert decision["interrupted"], self.log
         if decision.get("interrupted"):
@@ -722,7 +774,7 @@ def test_a_draft_with_green_ci_is_marked_ready(caller: str, verdict: str) -> Non
 def test_ci_also_runs_when_a_draft_is_marked_ready(
     caller: str, verdict: str, needs: bool, minutes: int
 ) -> None:
-    """The review can end before that CI run, and W4 is not installed here."""
+    """The review can end before that CI run. Without W4, no label says so."""
     m = drafted(caller, GREEN, verdict=verdict)
     m.at(500, lambda: m.mark_ready(minutes, needs=needs))
     m.play()
@@ -771,6 +823,46 @@ def test_a_reviewed_pr_becomes_a_draft_and_ready_again(
     m.at(m.now + 60, m.mark_ready)
     m.play()
     assert m.did("reads") == ["reads A", "reads B"]
+
+
+@pytest.mark.parametrize("caller", [NEW, OLD])
+# The review of a green B ends after the reset. Without W4, that is then the last word.
+@pytest.mark.parametrize(
+    ("w4", "ci"),
+    [
+        (False, RED),
+        (True, RED),
+        (True, GREEN),
+        (True, {CI: (10, "success"), EXTRA: (30, "success")}),
+    ],
+)
+@pytest.mark.parametrize("time", [105, 115])
+def test_the_author_goes_back_to_the_approved_commit(
+    caller: str, w4: bool, ci: dict[int, tuple[Any, ...]], time: int
+) -> None:
+    m = model(caller, verdict="APPROVED", w4=w4)
+    m.at(0, m.push, "A", GREEN)
+    m.at(100, m.push, "B", ci)
+    m.at(time, m.push, "A", GREEN)
+    for start in (200, 300):
+        m.at(start, m.convert_to_draft)
+        m.at(start + 1, m.mark_ready)
+    m.play()
+    # At 105, B's CI has not ended yet, so A still has the label. Without W4, there is none.
+    lost_label = w4 and time == 115
+    assert m.did("reads A") == ["reads A"] * (2 if lost_label else 1)
+    assert ("ai-approved" in m.labels) is w4
+
+
+@pytest.mark.parametrize("caller", [NEW, OLD])
+def test_the_author_goes_back_to_a_commit_with_requested_changes(caller: str) -> None:
+    """They still have to be made. A second review would only say so again."""
+    m = model(caller, verdict="CHANGES_REQUESTED")
+    m.at(0, m.push, "A", GREEN)
+    m.at(100, m.push, "B", RED)
+    m.at(115, m.push, "A", GREEN)
+    m.play()
+    assert m.did("reads") == ["reads A"]
 
 
 def test_a_draft_that_needs_a_human_is_marked_ready() -> None:
@@ -970,14 +1062,22 @@ def test_random_sequences(caller: str) -> None:
         ]
         unlisted = rng.choice([(), (), (EXTRA,), (CI,)])
         verdict = rng.choice(["APPROVED", "CHANGES_REQUESTED"])
-        m = model(caller, *fixes, unlisted=unlisted, verdict=verdict)
+        m = model(caller, *fixes, unlisted=unlisted, verdict=verdict, w4=rng.random() < 0.5)
         m.at(0, m.push, "A", ci())
         cancelled = False
         for i in range(rng.randint(0, 8)):
             time = rng.randint(1, 300)
-            kind = rng.choice(["push", "rerun", "rerun-old", "cancel", "draft"])
+            kind = rng.choice(["push", "reset", "rerun", "rerun-old", "cancel", "draft"])
             if kind == "push":
                 m.at(time, m.push, f"P{i}", ci())
+            elif kind == "reset":
+                again_ci = ci()
+
+                def reset(m: Model = m, times: Any = again_ci) -> None:
+                    if m.head != "A":
+                        m.push("A", times)
+
+                m.at(time, reset)
             elif kind == "cancel":
                 m.at(time, m.cancel)
                 cancelled = True
@@ -1001,7 +1101,10 @@ def test_random_sequences(caller: str) -> None:
         if not cancelled and "needs-human" not in m.labels:
             if checks["all_green"]:
                 reviewed = f"review {m.head}" in m.did("review")
+                if m.w4 and verdict == "APPROVED":
+                    reviewed = "ai-approved" in m.labels
                 assert reviewed or m.unlisted, (seed, m.log)
             else:
-                # Only a check that ends after the wait, or without starting W5, stays red.
-                assert m.unlisted, (seed, m.log)
+                # Only a check that ends after the wait, or without starting W5, stays red, or
+                # one that was re-run after the approval.
+                assert m.unlisted or "ai-approved" in m.labels, (seed, m.log)

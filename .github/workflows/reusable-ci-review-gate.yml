@@ -390,8 +390,9 @@ jobs:
         if: >-
           steps.gate-state.outputs.process_ci == 'true' &&
           steps.ci.outputs.all_green == 'true' &&
-          steps.gate-state.outputs.awaiting_fix == 'true'
-        run: echo "::notice::The reviewer already requested changes on this commit. Push a fix, or add the ${{ steps.cfg.outputs.label_review_requested }} label to review it again."
+          (steps.gate-state.outputs.awaiting_fix == 'true' ||
+          steps.gate-state.outputs.already_approved == 'true')
+        run: echo "::notice::The reviewer has already approved this commit or requested changes on it. Push a new commit, or add the ${{ steps.cfg.outputs.label_review_requested }} label to review it again."
 
       # Nothing to fix yet. If the checks never finish, W6 flags the PR.
       - name: Explain why unfinished checks get no CI fix

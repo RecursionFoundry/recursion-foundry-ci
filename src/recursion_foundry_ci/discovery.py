@@ -255,8 +255,8 @@ def _job_names(workflow: dict[str, _Node]) -> Iterator[str]:
 
 
 def _starts_for_no_commit(triggers: dict[str, _Node]) -> bool:
-    """Whether it only waits for drafts to be marked ready, as W5 does. That is no CI."""
-    if "pull_request" not in triggers or "push" in triggers:
+    """Whether it runs only after CI and when a draft is marked ready, as W5 does."""
+    if triggers.keys() != {"workflow_run", "pull_request"}:
         return False
     types = _mapping(triggers["pull_request"]).get("types")
     return types is not None and _str_list(types) == ["ready_for_review"]

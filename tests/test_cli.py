@@ -3724,6 +3724,43 @@ def test_ci_of_an_older_commit_starts_no_review_of_an_approved_head(
 
 
 @pytest.mark.parametrize(
+    ("event", "label", "hour", "already_approved"),
+    [
+        ("unlabeled", "ai-approved", 2, False),
+        ("unlabeled", "ai-approved", 0, True),  # before this approval
+        ("labeled", "ai-approved", 2, True),
+        ("unlabeled", "ai-review-pending", 2, True),
+    ],
+)
+def test_an_approval_without_its_label_is_repeated(
+    fake_client: FakeGitHubClient, event: str, label: str, hour: int, already_approved: bool
+) -> None:
+    """REC-138: W4 adds `ai-approved` only after a new approval."""
+    login = load_config(Path(DOGFOOD_CFG)).bots.reviewer_login
+    fake_client.reviews[5] = [
+        {
+            "id": i,
+            "user": {"login": login},
+            "commit_id": sha,
+            "state": state,
+            "submitted_at": f"2026-10-01T0{i}:30:00Z",
+        }
+        # W4 has dismissed the approval of a commit that was gone by then.
+        for i, (sha, state) in enumerate([("sha-new", "APPROVED"), ("sha-gone", "DISMISSED")], 1)
+    ]
+    created_at = f"2026-10-01T0{hour}:00:00Z"
+    fake_client.issue_events[5] = [
+        {"event": event, "label": {"name": label}, "created_at": created_at}
+    ]
+    args = ["--config", DOGFOOD_CFG, "decide-ci-gate", "--repo", "org/repo", "--pr", "5"]
+    args += ["--run-sha", "sha-new", "--workflow-id", "7", "--run-attempt", "1"]
+    args += ["--preflight-proceed", "true", "--preflight-head-sha", "sha-new"]
+    code, out, err = _invoke([*args, "--preflight-labels", "[]"], client=fake_client)
+    assert code == 0, err
+    assert json.loads(out)["already_approved"] is already_approved
+
+
+@pytest.mark.parametrize(
     ("run_sha", "approved", "clears"),
     [
         # The commit's date is later than its approval, because a clock is wrong.

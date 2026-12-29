@@ -3748,9 +3748,11 @@ def test_admitted_pr_is_reviewed_and_approved_in_every_mode(
     w5 = _steps_that_run("reusable-ci-review-gate.yml", {**values, **green})
     request, explain = REQUEST_REVIEW, "Explain why this commit gets no second review"
     assert request in w5 and explain not in w5
+    for verdict in ("already_approved", "awaiting_fix"):
+        reviewed = {**values, **green, f"steps.gate-state.outputs.{verdict}": "true"}
+        w5 = _steps_that_run("reusable-ci-review-gate.yml", reviewed)
+        assert request not in w5 and explain in w5
     green["steps.gate-state.outputs.awaiting_fix"] = "true"
-    w5 = _steps_that_run("reusable-ci-review-gate.yml", {**values, **green})
-    assert request not in w5 and explain in w5
     green["steps.ci.outputs.all_green"] = "false"
     assert explain not in _steps_that_run("reusable-ci-review-gate.yml", {**values, **green})
     green["steps.ci.outputs.all_green"] = "true"

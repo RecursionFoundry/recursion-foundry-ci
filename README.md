@@ -125,7 +125,7 @@ required = ["Tests", "Lint"] # your own CI checks
 gh api --paginate "repos/{owner}/{repo}/commits/$(gh pr view <PR number> --json headRefOid --jq .headRefOid)/check-runs" --jq '.check_runs[].name' | sort -u
 ```
 
-Name only checks that run on every PR. Then check the file:
+Name only checks that run on every PR. If your CI skips drafts, start it on `ready_for_review` too, because a skipped check counts as green. Then check the file:
 
 ```bash
 uvx --from ../recursion-foundry-ci rf-ci validate-config

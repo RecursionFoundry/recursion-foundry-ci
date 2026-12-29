@@ -161,7 +161,13 @@ def test_triggers_that_cover_every_pr(tmp_path: Path, on: str) -> None:
         ("on:\n  pull_request:\n    branches-ignore: [main]", "`branches-ignore` filter"),
         ("on:\n  pull_request:\n    types: [labeled]", "`types` filter"),
         ("on:\n  pull_request:\n    types: [ready_for_review, opened]", "`types` filter"),
-        ("on:\n  push:\n  pull_request:\n    types: [ready_for_review]", "`types` filter"),
+        (
+            "on:\n  push:\n  workflow_run:\n  pull_request:\n    types: [ready_for_review]",
+            "`types` filter",
+        ),
+        ("on:\n  workflow_run:\n  pull_request:\n    types: [labeled]", "`types` filter"),
+        # Expensive tests that do not run for drafts. Only W5 also has `workflow_run`.
+        ("on:\n  pull_request:\n    types: [ready_for_review]", "`types` filter"),
         ("on:\n  pull_request:\n    types: [opened]", "`types` filter"),
         ("on:\n  pull_request:\n    types: [synchronize]", "`types` filter"),
         ("on: push", "runs on `push`"),
