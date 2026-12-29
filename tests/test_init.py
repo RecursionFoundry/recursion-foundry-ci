@@ -1086,10 +1086,8 @@ def test_other_content_is_never_replaced(repo: Path, path: str) -> None:
     assert f"{path}: exists, with other content" in _error(*REVIEWER)
     assert _tree(repo) == before
     if path == CONFIG:
-        # With open questions there is nothing to compare it with yet.
-        plan = _plan(code=3)
-        assert plan["files"][0]["action"] == "exists"
-        assert any(CONFIG in note and "init stops" in note for note in plan["notes"])
+        # Also before there is an answer to every question.
+        assert f"{path}: exists, with other content" in _error()
 
 
 def test_missing_files_are_added(repo: Path) -> None:

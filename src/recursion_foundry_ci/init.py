@@ -486,8 +486,10 @@ def make_plan(options: Options, repo: Repo, release: Release) -> Plan:
 
     config = _render_config(answers, repo, release)
     _check_config(config, is_complete=not questions)
+    # Its answers have been read from it. So if one is missing, it is not from this set-up.
+    is_open = any(question.field != "ci_workflow" for question in questions)
+    contents: dict[str, str | None] = {DEFAULT_CONFIG_FILENAME: None if is_open else config}
     # W5 is the only caller that depends on an answer.
-    contents: dict[str, str | None] = {DEFAULT_CONFIG_FILENAME: None if questions else config}
     for name, template in _templates(options.mode).items():
         if name == POLLER and not poller:
             continue
@@ -500,7 +502,7 @@ def make_plan(options: Options, repo: Repo, release: Release) -> Plan:
     if existing := [file.path for file in files if file.action == "exists"]:
         notes.append(
             f"There already: {', '.join(existing)}. It is never overwritten: if it is not "
-            "exactly what init would write, init stops. To let init write it, commit and delete it."
+            "exactly what init would write, init stops."
         )
 
     _add_notes(options, repo, release, ci, notes)
@@ -672,12 +674,10 @@ def _plan_app(
     login = getattr(options, f"{role}_login") or None
     names = set(setting_names(role))
     has_settings = None if repo.existing is None else names <= repo.existing
-    # If the config exists, init could not add the login of a new App to it.
     can_create = (
         login is None
         and repo.existing is not None
         and not names & (repo.existing | variable_values(options).keys())
-        and not (repo.root / DEFAULT_CONFIG_FILENAME).exists()
     )
     if login is None:
         place = repo.apps_url or "https://github.com/settings/apps"
@@ -690,9 +690,10 @@ def _plan_app(
                 "a person confirms that in the browser."
             )
         else:
+            listed = ", ".join(f"{name}: {level}" for name, level in permissions.items())
             text += (
-                f"If it does not exist, create it at {place} with the permissions that this plan "
-                f"lists (how to: {UPSTREAM_URL}#quickstart)."
+                f"If it does not exist, create it at {place} with the permissions {listed} "
+                f"(how to: {UPSTREAM_URL}#quickstart)."
             )
         text += " The login is the App's name in its URL plus [bot]."
         questions.append(Question(f"{role}_login", text))
@@ -989,6 +990,16 @@ def _changed_workflows(repo: Repo) -> set[str]:
     return {Path(path).name for path in _changed_paths(repo, WORKFLOWS_DIR)}
 
 
+def _free_branch(repo: Repo) -> str:
+    """A name for a new branch. The one of an earlier set-up may still be there."""
+    taken = _git(repo.root, "branch", "--all", "--format=%(refname:short)", problem="No branches")
+    number, name = 1, "set-up-rf-ci"
+    while {name, f"origin/{name}"} & set(taken.split()):
+        number += 1
+        name = f"set-up-rf-ci-{number}"
+    return name
+
+
 def _changed_paths(repo: Repo, *paths: str) -> set[str]:
     """Files at `paths` that differ from the default branch, as far as known."""
     changed = ""
@@ -1078,6 +1089,42 @@ backend = {_quote(answers.hitl)}
     return text + _render_tracker(answers)
 
 
+def recall_answers(options: Options, repo: Repo, release: Release) -> Options:
+    """Add the answers in the config, if it is what init wrote for this mode and tracker."""
+    answers = answers_in_config(repo.root)
+    if options.mode == "review-only":
+        answers.pop("worker_login", None)
+    known = replace(options, **{k: v for k, v in answers.items() if not getattr(options, k)})
+    path = repo.root / DEFAULT_CONFIG_FILENAME
+    same = answers and _read(path) == _render_config(known, repo, release)
+    return known if same else options
+
+
+def answers_in_config(root: Path) -> dict[str, Any]:
+    """Read the config that `_render_config` writes, by field of `Options`."""
+    try:
+        data = tomllib.loads(_read(root / DEFAULT_CONFIG_FILENAME))
+        parse_config(data)  # So all types are right from here on.
+    except (OSError, ValueError):
+        return {}
+    bots = data.get("bots", {})
+    tracker = data.get("tracker", {}).get("backend", Options.tracker)
+    details = data.get(tracker, {})
+    answers = {
+        "tracker": tracker,
+        "reviewer_login": bots.get("reviewer_login"),
+        "worker_login": bots.get("worker_login"),
+        "check": tuple(data.get("checks", {}).get("required", ())),
+        "hitl": data.get("hitl", {}).get("backend"),
+        "linear_team": details.get("team_key"),
+        "jira_url": details.get("base_url"),
+        "jira_project": details.get("project_key"),
+        "worker_account": details.get("worker_author_name") or details.get("worker_author_id"),
+        "state_ready": details.get("state_ready"),
+    }
+    return {field: value for field, value in answers.items() if value}
+
+
 def _render_tracker(answers: Options) -> str:
     if answers.tracker == "github":
         return ""
@@ -1120,7 +1167,7 @@ def _compare(root: Path, contents: dict[str, str | None]) -> tuple[PlannedFile, 
         elif any(p.exists() and not p.is_dir() for p in _with_parents(root, target)[1:]):
             conflicts[path] = "its folder is a file"
         elif target.exists():
-            if target.is_file() and content is None:
+            if target.is_file() and content is None and path != DEFAULT_CONFIG_FILENAME:
                 action = "exists"
             elif target.is_file() and _read(target) == content:
                 action = "unchanged"
@@ -1140,13 +1187,23 @@ def _compare(root: Path, contents: dict[str, str | None]) -> tuple[PlannedFile, 
         elif name in names or _LOOP_CALL_RE.search(text):
             conflicts[path] = "runs a part of the loop that this set-up does not have"
     if conflicts:
+        for file in files:
+            if file.action == "exists":
+                conflicts[file.path] = "may have other content"
         listed = "".join(f"\n  {_escape(path)}: {reason}" for path, reason in conflicts.items())
         raise InitError(
             f"These files are in the way, and init never replaces a file:{listed}\n"
-            "To replace them, commit them, delete them and start again. Then `git diff` shows "
-            "what changed."
+            "To let init write them anew, remove them, and start again:\n"
+            f"  {_in_root(root)}git rm {_escape(shlex.join(conflicts))}\n"
+            "Git keeps the old ones, so it refuses a file that is not committed as it is. Save what "
+            "you need of that one, delete it yourself, and start again."
         )
     return tuple(files)
+
+
+def _in_root(root: Path) -> str:
+    """The start of a command with paths of the repository. It may be run in a subfolder."""
+    return f"cd {shlex.quote(str(root))} && "
 
 
 def _with_parents(root: Path, target: Path) -> list[Path]:
@@ -1270,7 +1327,12 @@ def to_json(
 
 
 def to_text(
-    plan: Plan, written: tuple[str, ...] = (), *, dry_run: bool = True, suffix: str = " --dry-run"
+    plan: Plan,
+    written: tuple[str, ...] = (),
+    *,
+    installed: frozenset[str] = frozenset(),
+    dry_run: bool = True,
+    suffix: str = " --dry-run",
 ) -> str:
     """The plan for people. `suffix` completes the command that answers the questions."""
     options, repo, release = plan.options, plan.repo, plan.release
@@ -1310,7 +1372,7 @@ def to_text(
         lines += ["", f"Content of {DEFAULT_CONFIG_FILENAME}"]
         lines += [f"  {line}".rstrip() for line in config.splitlines()]
 
-    lines += ["", "What is left to do", *step_lines(steps_left(plan))]
+    lines += ["", "What is left to do", *step_lines(steps_left(plan, installed))]
     if names := _set_already(plan):
         lines.append(f"  There already: {names}")
     if plan.notes:
@@ -1360,7 +1422,8 @@ def steps_left(plan: Plan, installed: frozenset[str] = frozenset()) -> tuple[Ste
             text = (
                 f"Install the {title} {slug} on {repo.full_name}, if it is not listed at "
                 f"https://github.com/{repo.full_name}/settings/installations. It needs these "
-                f"permissions: {permissions}. To change them: {app_pages[app.role]}/permissions"
+                f"permissions: {permissions}. To change them: {app_pages[app.role]}/permissions. "
+                'Then accept the change where it is listed, under "Configure"'
             )
             url = f"https://github.com/apps/{slug}/installations/new"
             steps.append(Step("app", app.role, text, url=url))
@@ -1413,12 +1476,25 @@ def steps_left(plan: Plan, installed: frozenset[str] = frozenset()) -> tuple[Ste
         paths.append(".opencode")
     if paths:
         text = f"Commit and push the files, open a pull request, and merge it into {repo.default_branch}"
-        start = shlex.quote(f"origin/{repo.default_branch}")
-        # With the paths, `git commit` leaves out what else is staged.
+        gone: list[str] = []  # Files of the loop that the user has deleted, as init says.
+        with contextlib.suppress(InitError):
+            old = _git(repo.root, "show", f"HEAD:{DEFAULT_CONFIG_FILENAME}", problem="None")
+            if old != (plan.files[0].content or old).rstrip("\n"):
+                text += (
+                    f". Before that, put your own settings back into {DEFAULT_CONFIG_FILENAME}, if "
+                    f"it had any: `git show HEAD:{DEFAULT_CONFIG_FILENAME}` shows the old one"
+                )
+            loop = [f"{WORKFLOWS_DIR}/{name}" for name in WORKFLOWS]
+            args = ("diff", "--name-only", "HEAD", "--", *loop)
+            deleted = _git(repo.root, *args, problem="None").splitlines()
+            gone = [p for p in deleted if p not in paths and not (repo.root / p).exists()]
+        base, branch = shlex.quote(repo.default_branch), _free_branch(repo)
+        # What can fail comes before the new branch, so that a second try works. With the paths,
+        # `git commit` leaves out what else is staged.
         command = (
-            f"git switch -c set-up-rf-ci {start} && git add {shlex.join(paths)} && "
-            f"git commit -m 'Set up recursion-foundry-ci' -- {shlex.join(paths)} && "
-            "git push -u origin set-up-rf-ci"
+            f"{_in_root(repo.root)}git add {shlex.join(paths)} && git fetch origin {base} && "
+            f"git switch -c {branch} origin/{base} && git commit -m 'Set up recursion-foundry-ci' "
+            f"-- {shlex.join([*paths, *gone])} && git push -u origin {branch}"
         )
         steps.append(Step("files", "", text, command))
     text = f"After the files are merged: {_after_merge(plan.options)}"

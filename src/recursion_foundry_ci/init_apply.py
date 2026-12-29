@@ -103,8 +103,12 @@ def _run_init(run: _Run, args: argparse.Namespace) -> tuple[str, int]:
             if run.ask("Go on? (f = only write the files, Enter = stop)").lower() != "f":
                 raise InitError("Nothing was changed. Once this is solved, start again.")
         given = _ask_mode(run, given, repo)
+    given = {"mode": _present_mode(repo)} | given
+    if given["mode"] == "full":
+        given = {"tracker": _present_tracker(repo)} | given
     options = Options(**given)
     release = init.find_release(options.pin)
+    options = init.recall_answers(options, repo, release)
     plan = make_plan(_recall_apps(options, repo), repo, release)
 
     can_apply = repo.existing is not None
@@ -140,7 +144,7 @@ def _run_init(run: _Run, args: argparse.Namespace) -> tuple[str, int]:
     written = () if args.dry_run or plan.questions else init.write_files(plan)
     run.plan, run.written = plan, written
     if not args.json:
-        run.say(init.to_text(plan, written, dry_run=args.dry_run))
+        run.say(init.to_text(plan, written, installed=_installed(plan), dry_run=args.dry_run))
     return ("questions", QUESTIONS_OPEN) if plan.questions else ("ready", 0)
 
 
@@ -238,7 +242,7 @@ def _ask_mode(run: _Run, given: dict[str, Any], repo: Repo) -> dict[str, Any]:
         if field in given or (field == "tracker" and given["mode"] != "full"):
             continue
         run.say(f"\n{text}")
-        default = _present_mode(repo) if field == "mode" else Options.tracker
+        default = _present_mode(repo) if field == "mode" else _present_tracker(repo)
         names = tuple(choices)
         for number, name in enumerate(names, 1):
             run.say(f"  {number}. {name}: {choices[name]}")
@@ -258,6 +262,10 @@ def _present_mode(repo: Repo) -> str:
         if init._templates(mode).keys() - {init.POLLER} <= present:
             return mode
     return Options.mode
+
+
+def _present_tracker(repo: Repo) -> str:
+    return init.answers_in_config(repo.root).get("tracker", Options.tracker)
 
 
 def _pick(answer: str, candidates: tuple[str, ...]) -> str:

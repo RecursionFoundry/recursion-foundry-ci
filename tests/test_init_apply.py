@@ -344,7 +344,7 @@ def test_whole_set_up(
     left = text[text.index("What is left to do") :]
     for done in ("gh label", "gh variable", "gh secret", "Install the"):
         assert done not in left
-    assert "git switch -c set-up-rf-ci origin/main && git add .agentic-ci.toml" in left
+    assert f"cd {repo} && git add .agentic-ci.toml" in left
     assert ".opencode" not in left
     assert "After the files are merged: add the label" in left
     assert ("In Linear, create the labels" in left) == (answers is LINEAR_ANSWERS)
@@ -353,8 +353,10 @@ def test_whole_set_up(
 
     # A second run in the same place has nothing to do.
     state, files, count = _state(world), _tree(repo), len(world.writes)
-    text = _talk(world, answers=answers)
+    # It proposes the same mode and tracker, and has the other answers from the config.
+    text = _talk(world, answers={"What should the loop do?": "", "Where are the issues?": ""})
     assert "Change acme/widgets now?" not in text and "App for this repository" not in text
+    assert "Install the" not in text and "Answer:" not in text
     assert (_state(world), _tree(repo), len(world.writes)) == (state, files, count)
     assert world.apps_created == len(roles)
 
@@ -507,7 +509,7 @@ def test_apply(world: World, repo: Path, extra: list[str]) -> None:
     left = {(step["kind"], step["name"]): step for step in data["left"]}
     assert ("secret", "LLM_API_KEY") in left and ("app", "reviewer") in left
     assert left["app", "reviewer"]["url"].endswith("acme-widgets-reviewer/installations/new")
-    assert left["app", "reviewer"]["text"].endswith("/apps/acme-widgets-reviewer/permissions")
+    assert "/apps/acme-widgets-reviewer/permissions. Then acc" in left["app", "reviewer"]["text"]
     assert left["secret", "LLM_API_KEY"]["command"].startswith("gh secret set LLM_API_KEY")
     assert not {("variable", "LLM_BASE_URL"), ("label", "ai-pr")} & left.keys()
     assert (("variable", "AGENT_MODEL") in left) == bool(extra)
@@ -611,19 +613,25 @@ def test_set_after_the_plan_was_made(world: World, repo: Path, monkeypatch: Any)
     assert world.secrets["LLM_API_KEY"] == "theirs"
 
 
-def test_no_app_if_the_config_exists(world: World, repo: Path) -> None:
+@pytest.mark.parametrize("text", ["mine\n", "[bots]\nreviewer_login = 'mine[bot]'\n", "bots = 1"])
+def test_config_of_the_user_stops_before_all_questions(world: World, repo: Path, text: str) -> None:
     """init could not write the login of a new App, so the App would be of no use."""
-    (repo / CONFIG).write_text("mine\n", encoding="utf-8")
-    data, _ = _agent(world, "--apply", *VARIABLES, code=3)
-    assert [question["option"] for question in data["questions"]] == ["--reviewer-login"]
-    assert "--apply" not in data["questions"][0]["text"]
-    assert world.writes == [] and (repo / CONFIG).read_text() == "mine\n"
+    (repo / CONFIG).write_text(text, encoding="utf-8")
+    data, _ = _agent(world, "--apply", *VARIABLES, code=1)
+    assert f"{CONFIG}: exists" in data["error"]
+    # The terminal has no answer to any other question.
+    terminal = Terminal(world, {"What should the loop do?": "2"})
+    err = io.StringIO()
+    assert run_cli(["init"], stdin=terminal, stdout=terminal, stderr=err) == 1
+    assert f"git rm {CONFIG}\n" in err.getvalue()
+    assert world.writes == [] and (repo / CONFIG).read_text() == text
 
 
 def test_no_app_if_its_client_id_is_given(world: World, repo: Path) -> None:
     data, _ = _agent(world, "--apply", "--variable", "REVIEWER_APP_CLIENT_ID=Iv23mine", code=3)
     assert [question["option"] for question in data["questions"]] == ["--reviewer-login"]
     assert "REVIEWER_APP_CLIENT_ID=Iv23mine" in data["next_command"] and world.writes == []
+    assert "with the permissions contents: read, " in data["questions"][0]["text"]
 
 
 def test_what_the_organization_shares_is_there(world: World, repo: Path) -> None:
@@ -865,8 +873,9 @@ def test_gh_that_does_not_ask(world: World, repo: Path) -> None:
     assert "gh secret set LLM_API_KEY" in text[text.index("What is left to do") :]
 
 
-def test_commit_command(world: World, repo: Path, tmp_path: Path) -> None:
-    """It commits what the set-up needs, and nothing else that the user is working on."""
+@pytest.fixture
+def origin(repo: Path, tmp_path: Path) -> Path:
+    """A real remote, with the first commit of `repo`."""
     _git(tmp_path, "init", "-q", "--bare", "-b", "main", "origin.git")
     _git(repo, "config", "remote.origin.pushurl", "../origin.git")
     for name in ("name", "email"):
@@ -874,6 +883,142 @@ def test_commit_command(world: World, repo: Path, tmp_path: Path) -> None:
     _git(repo, "add", ".")
     _git(repo, "commit", "-q", "-m", "one")
     _git(repo, "push", "-q", "origin", "main")
+    return tmp_path / "origin.git"
+
+
+def _paste(text: str, start: str, origin: Path, *, code: int = 0) -> None:
+    """Run the command that init printed, in the current folder."""
+    (command,) = {line.strip() for line in text.splitlines() if start in line}
+    _git(Path.cwd(), "remote", "set-url", "origin", str(origin))
+    assert subprocess.run(command, shell=True, capture_output=True).returncode == code
+    _git(Path.cwd(), "remote", "set-url", "origin", "https://github.com/acme/widgets.git")
+
+
+def _merge(origin: Path, branch: str) -> None:
+    """What "Squash and merge" does on GitHub. The user's clone does not know about it yet."""
+    clone = origin.with_name(f"merge-{branch}")
+    _git(origin.parent, "clone", "-q", str(origin), str(clone))
+    _git(clone, "merge", "-q", "--squash", f"origin/{branch}")
+    _git(clone, "commit", "-q", "-m", branch)
+    _git(clone, "push", "-q", "origin", "main")
+
+
+def _on_main(origin: Path, path: str = "") -> str:
+    """A file on the default branch of the remote, or the names of the files there."""
+    args = ["show", f"main:{path}"] if path else ["ls-tree", "-r", "--name-only", "main"]
+    result = subprocess.run(["git", *args], cwd=origin, check=True, capture_output=True, text=True)
+    return result.stdout
+
+
+def test_from_mode_to_mode(
+    world: World, repo: Path, origin: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The user follows every text literally, and works in a subfolder."""
+    (repo / "docs").mkdir()
+    monkeypatch.chdir(repo / "docs")
+    rounds: list[tuple[str, dict[str, Any]]] = [
+        ("review-only", {}),
+        ("standalone-review", STANDALONE),
+        ("full", LINEAR_ANSWERS),
+        ("review-only", {"What should the loop do?": "1"}),
+    ]
+    for number, (mode, answers) in enumerate(rounds, 1):
+        if number > 1:
+            # It stops before any question but those about the mode, and lists all files.
+            first = ("What should the loop do?", "Where are the issues?")
+            terminal = Terminal(world, {k: v for k, v in answers.items() if k in first})
+            err = io.StringIO()
+            assert run_cli(["init"], stdin=terminal, stdout=terminal, stderr=err) == 1
+            assert f"{CONFIG}: exists, with other content" in err.getvalue()
+            _paste(err.getvalue(), "git rm", origin)
+        text = _talk(world, answers=answers)
+        # Settings that the user has added must not get lost.
+        assert (f"git show HEAD:{CONFIG}" in text) == (number > 1)
+        _paste(text, "git push", origin)
+        if number == 1:  # Only the remote still has the branch.
+            _git(repo, "switch", "-q", "--detach")
+            _git(repo, "branch", "-D", "set-up-rf-ci")
+        _merge(origin, "set-up-rf-ci" + (f"-{number}" if number > 1 else ""))
+        files = {f"{WORKFLOWS}/{name}" for name in init._templates(mode)}
+        assert set(_on_main(origin).split()) == {CONFIG, f"{WORKFLOWS}/ci.yml"} | files
+        assert _on_main(origin, CONFIG) == (repo / CONFIG).read_text()
+    assert world.apps_created == 2
+
+
+JIRA_ANSWERS = {
+    "What should the loop do?": "3",
+    "Where are the issues?": "3",
+    "What is the address of the Jira site": "https://acme.atlassian.net",
+    "What is the key of the Jira project?": "PROJ",
+    "Which Jira account": "712020:abc",
+    "Which Jira state": "To Do",
+    "noop\nNumber:": "4",
+}
+
+
+@pytest.mark.parametrize("answers", [{}, STANDALONE, LINEAR_ANSWERS, JIRA_ANSWERS])
+def test_agent_finds_the_set_up_that_is_there(
+    world: World, repo: Path, answers: dict[str, Any]
+) -> None:
+    """Without `--mode`, it must not get a command that removes a set-up that works."""
+    mode = _agent(world, "--dry-run", code=3)[0]["mode"]
+    assert mode == "review-only"
+    _talk(world, answers=answers)
+    data, _ = _agent(world, "--dry-run")
+    assert {file["action"] for file in data["files"]} == {"unchanged"}
+    expected = {LINEAR_ANSWERS["Where are the issues?"]: "linear", "3": "jira"}
+    assert data["tracker"] == expected.get(answers.get("Where are the issues?", ""), "github")
+    assert not [step for step in data["left"] if step["kind"] == "app"]
+
+
+def test_smaller_mode_is_in_the_way_too(world: World, repo: Path) -> None:
+    _talk(world, answers=STANDALONE)
+    error = _agent(world, "--mode", "review-only", code=1)[0]["error"]
+    assert f"{CONFIG}: exists, with other content" in error
+    assert "ci-review-gate.yml: runs a part of the loop that this set-up does not have" in error
+
+
+def test_ci_workflow_that_only_the_user_knows(world: World, repo: Path) -> None:
+    (repo / WORKFLOWS / "ci.yml").unlink()
+    names = ["--check", "External", "--ci-workflow", "Elsewhere"]
+    _agent(world, "--apply", "--mode", "standalone-review", *names)
+    # The config does not have it, but the config is still the one of this set-up.
+    data, _ = _agent(world, code=3)
+    assert [question["option"] for question in data["questions"]] == ["--ci-workflow"]
+    assert data["files"][0]["action"] == "unchanged"
+    # The list is complete, also with a file that cannot be compared yet.
+    error = _agent(world, "--mode", "full", "--tracker", "linear", code=1)[0]["error"]
+    assert "ci-review-gate.yml: may have other content" in error
+
+
+def test_commit_command_names_each_file_once(world: World, repo: Path, origin: Path) -> None:
+    _agent(world, "--apply", *VARIABLES)
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "two")
+    caller = f"{WORKFLOWS}/pr-approved.yml"
+    _git(repo, "rm", "-q", caller)
+    (step,) = (s for s in _agent(world, "--dry-run")[0]["left"] if s["kind"] == "files")
+    assert step["command"].partition(" -- ")[2].split().count(caller) == 1
+    # The config is as it was.
+    assert "git show" not in step["text"]
+
+
+def test_command_to_remove_keeps_what_is_not_committed(
+    world: World, repo: Path, origin: Path
+) -> None:
+    _agent(world, "--apply", *VARIABLES)
+    before = _tree(repo)
+    error = _agent(world, "--mode", "standalone-review", code=1)[0]["error"]
+    _paste(error, "git rm", origin, code=128)
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "two")
+    (repo / CONFIG).write_text(before[CONFIG].decode() + "# mine\n")
+    _paste(error, "git rm", origin, code=1)
+    assert _tree(repo).keys() == before.keys() and "# mine" in (repo / CONFIG).read_text()
+
+
+def test_commit_command(world: World, repo: Path, origin: Path) -> None:
+    """It commits what the set-up needs, and nothing else that the user is working on."""
     _git(repo, "switch", "-q", "-c", "feature")
     _git(repo, "commit", "-q", "--allow-empty", "-m", "unfinished")
     (repo / "staged").touch()
@@ -886,7 +1031,7 @@ def test_commit_command(world: World, repo: Path, tmp_path: Path) -> None:
     commands = [line.strip() for line in (text + again).splitlines() if "git switch" in line]
     assert len(commands) == 2 and commands[0] == commands[1]
     assert "add an .opencode folder" in text and "add an .opencode folder" not in again
-    subprocess.run(commands[0], shell=True, cwd=repo, check=True, capture_output=True)
+    _paste(text, "git push", origin)
 
     def git(*args: str) -> list[str]:
         result = subprocess.run(
@@ -929,6 +1074,7 @@ def test_another_clone_finds_the_app(
     assert [question["option"] for question in data["questions"]] == ["--reviewer-login"]
     # Nor does the first clone trust its memory after the App was replaced.
     monkeypatch.chdir(repo)
+    (repo / CONFIG).unlink()
     world.variables["REVIEWER_APP_CLIENT_ID"] = "Iv23replaced"
     assert _agent(world, code=3)[0]["apps"][0]["login"] is None
 

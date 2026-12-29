@@ -448,7 +448,8 @@ changes nothing on GitHub before you agree. It creates the Apps with you in the 
 stores their keys, creates missing labels and variables, lets `gh` ask you for the secrets,
 and writes the files. At the end it lists what is left, such as merging the files. It
 replaces nothing that exists. If it is interrupted, run it again: it goes on where it
-stopped.
+stopped. To change the mode later, also run it again: it first gives you the command that
+removes the old files.
 
 For an agent, or a look at the plan first:
 

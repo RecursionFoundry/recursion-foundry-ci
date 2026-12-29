@@ -386,13 +386,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "--mode",
         choices=list(MODES),
         default="",
-        help="What the loop does (default: review-only).",
+        help="What the loop does (default: as the files that are there, or else review-only).",
     )
     p_init.add_argument(
         "--tracker",
         choices=list(TRACKERS),
         default="",
-        help="Where the issues are, for --mode full (default: github).",
+        help="Where the issues are, for --mode full (default: as the config, or else github).",
     )
     p_init.add_argument(
         "--check",
