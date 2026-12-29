@@ -274,6 +274,7 @@ class GitHub:
 
     def __call__(self, request: urllib.request.Request, timeout: float) -> Any:
         if request.get_method() == "GET":  # The check before the App is created.
+            assert request.full_url == "https://api.github.com/rate_limit"
             return io.BytesIO(b"{}")
         self.requests.append(request)
         answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
@@ -573,7 +574,7 @@ def test_conversion_errors(
     ("error", "problem"),
     [
         (urllib.error.URLError("CERTIFICATE_VERIFY_FAILED"), "CERTIFICATE_VERIFY_FAILED"),
-        (urllib.error.HTTPError("", 403, "rate limit exceeded", None, None), "403"),
+        (urllib.error.HTTPError("", 503, "Service Unavailable", None, None), "503"),
         (TimeoutError(), "TimeoutError"),
     ],
 )

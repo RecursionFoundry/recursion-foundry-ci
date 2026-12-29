@@ -317,8 +317,9 @@ def _store(run_gh: RunGh, args: list[str], stdin: str) -> str:
 
 def _check_api(urlopen: Callable[..., Any]) -> None:
     """Fail before the App exists if this Python cannot reach the API. `gh` may still reach it."""
+    # Works when the hourly limit per IP address is used up. The conversion has its own limit.
     request = urllib.request.Request(
-        "https://api.github.com/", headers={"User-Agent": DEFAULT_USER_AGENT}
+        "https://api.github.com/rate_limit", headers={"User-Agent": DEFAULT_USER_AGENT}
     )
     try:
         with urlopen(request, timeout=DEFAULT_TIMEOUT_S):
