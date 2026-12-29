@@ -3671,3 +3671,40 @@ def test_ci_of_an_older_commit_starts_no_review_of_an_approved_head(
         gate = json.loads(out)
         # If a check of the head has failed, W5 still fixes it.
         assert gate["process_ci"] is True and gate["already_approved"] is already_approved
+
+
+@pytest.mark.parametrize(
+    ("run_sha", "approved", "clears"),
+    [
+        # The commit's date is later than its approval, because a clock is wrong.
+        ("sha-old", "sha-new", False),
+        ("sha-new", "sha-new", True),
+        ("sha-old", "sha-old", True),
+    ],
+)
+def test_ci_of_an_older_commit_leaves_the_approval_of_the_head_alone(
+    fake_client: FakeGitHubClient, run_sha: str, approved: str, clears: bool
+) -> None:
+    """REC-136: W5 would clear `ai-approved` and, with this approval, request no new review."""
+    config = load_config(Path(DOGFOOD_CFG))
+    fake_client.prs[5] = {"head": {"sha": "sha-new"}}
+    fake_client.commits["sha-new"] = {"commit": {"committer": {"date": "2026-10-01T10:15:00Z"}}}
+    fake_client.reviews[5] = [
+        {
+            "id": 1,
+            "user": {"login": config.bots.reviewer_login},
+            "commit_id": approved,
+            "state": "APPROVED",
+            "submitted_at": "2026-10-01T10:10:00Z",
+        }
+    ]
+    label = config.labels.approved
+    args = ["--config", DOGFOOD_CFG, "decide-ci-gate", "--repo", "org/repo", "--pr", "5"]
+    args += ["--run-sha", run_sha, "--workflow-id", "7", "--preflight-proceed", "false"]
+    args += ["--preflight-reason", f"blocked_label:{label}", "--preflight-head-sha", "sha-new"]
+    code, out, err = _invoke([*args, "--preflight-labels", json.dumps([label])], client=fake_client)
+    assert code == 0, err
+    gate = json.loads(out)
+    assert gate["process_ci"] is gate["approved_stale"] is clears
+    # Whoever clears the label also lets a new review start.
+    assert not (clears and gate["already_approved"])

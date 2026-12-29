@@ -7,6 +7,7 @@ have. Times are minutes.
 
 from __future__ import annotations
 
+import contextlib
 import heapq
 import io
 import itertools
@@ -70,10 +71,11 @@ class Fix:
     """One worker run: how long it works, what it pushes, and how long it stays after that."""
 
     work: int = 30
-    ci: dict[int, tuple[int, str]] | None = field(default_factory=lambda: dict(GREEN))
+    ci: dict[int, tuple[Any, ...]] | None = field(default_factory=lambda: dict(GREEN))
     linger: int = 5
     fails: bool = False
     when_stopped: str = "failure"  # some agents end with 0
+    after: int = 2  # what the steps after the agent take
 
 
 class Model:
@@ -99,6 +101,10 @@ class Model:
         self.comments: list[dict[str, Any]] = []
         self.labels = ["ai-pr"]
         self.current: Generator[int, None, None] | None = None
+        self.turn = 0
+        self.cancelled = False
+        self.stopped = ""
+        self.after = 0
         self.pending: str | None = None
         self.log: list[str] = []
         self.runner_minutes = 0
@@ -120,20 +126,29 @@ class Model:
         assert self.current is None and self.pending is None
         return self
 
-    def push(self, sha: str, ci: dict[int, tuple[int, str]], by: str = PERSON) -> None:
+    def push(self, sha: str, ci: dict[int, tuple[Any, ...]], by: str = PERSON) -> None:
         self.log.append(f"{self.now} push {sha}")
         self.commits.append((sha, by))
         self.runs[sha] = {}
-        for workflow, (minutes, conclusion) in ci.items():
-            self.start_ci(sha, workflow, minutes, conclusion)
+        for workflow, times in ci.items():
+            self.start_ci(sha, workflow, *times)
 
-    def start_ci(self, sha: str, workflow: int, minutes: int, conclusion: str) -> None:
-        """Also a re-run: it replaces the earlier attempt."""
+    def start_ci(
+        self, sha: str, workflow: int, minutes: int, conclusion: str, rest: int = 0
+    ) -> None:
+        """Also a re-run: it replaces the earlier attempt.
+
+        After the required check, other jobs of the workflow go on for `rest` minutes.
+        """
         suite = 1000 * len(self.commits) + workflow
         run = {"id": suite, "workflow_id": workflow, "check_suite_id": suite, "head_sha": sha}
         run |= {"event": "push" if workflow in self.unlisted else "pull_request"}
-        self.runs[sha][workflow] = {**run, "status": "in_progress", "conclusion": None}
-        self.at(self.now + minutes, self.end_ci, sha, workflow, conclusion)
+        self.runs[sha][workflow] = {**run, "status": "in_progress", "check": None}
+        self.at(self.now + minutes, self.end_check, sha, workflow, conclusion)
+        self.at(self.now + minutes + rest, self.end_ci, sha, workflow, conclusion)
+
+    def end_check(self, sha: str, workflow: int, conclusion: str) -> None:
+        self.runs[sha][workflow]["check"] = conclusion
 
     def end_ci(self, sha: str, workflow: int, conclusion: str) -> None:
         self.runs[sha][workflow] |= {"status": "completed", "conclusion": conclusion}
@@ -152,20 +167,22 @@ class Model:
 
     def begin(self, run: str) -> None:
         sha, workflow = run.split()
+        self.cancelled = False
         self.current = self.job(sha, workflow)
-        self.resume(self.current)
+        self.resume(self.turn)
 
-    def resume(self, job: Generator[int, None, None], cancel: bool = False) -> None:
-        if job is not self.current:
+    def resume(self, turn: int, cancel: bool = False) -> None:
+        if turn != self.turn or self.current is None:
             return  # cancelled or lost in the meantime
+        self.turn += 1
+        job = self.current
         try:
             minutes = job.throw(Cancelled()) if cancel else next(job)
         except StopIteration:
             self.release()
         else:
-            assert not cancel, "a cancelled job must end"
             self.runner_minutes += minutes
-            self.at(self.now + minutes, self.resume, job)
+            self.at(self.now + minutes, self.resume, self.turn)
 
     def release(self) -> None:
         self.current = None
@@ -174,12 +191,14 @@ class Model:
             self.begin(run)
 
     def cancel(self) -> None:
-        if self.current:
-            self.resume(self.current, cancel=True)
+        if self.current and not self.cancelled:
+            self.cancelled = True
+            self.resume(self.turn, cancel=True)
 
     def lose_runner(self) -> None:
         assert self.current
         self.current.close()
+        self.turn += 1
         self.release()
 
     @property
@@ -204,7 +223,7 @@ class Model:
     def needs_human(self) -> None:
         """A person has to take over only while a check of the current commit is red."""
         runs = self.runs[self.head].values()
-        assert "failure" in {run["conclusion"] for run in runs}, self.log
+        assert "failure" in {run["check"] for run in runs}, self.log
         self.labels.append("needs-human")
 
     def client(self) -> FakeGitHubClient:
@@ -221,7 +240,13 @@ class Model:
         for sha, runs in self.runs.items():
             client.workflow_runs_by_sha[sha] = list(runs.values())
             client.check_runs[sha] = [
-                {**run, "name": CHECK[workflow], "check_suite": {"id": run["check_suite_id"]}}
+                {
+                    "id": run["id"],
+                    "name": CHECK[workflow],
+                    "status": "completed" if run["check"] else "in_progress",
+                    "conclusion": run["check"],
+                    "check_suite": {"id": run["check_suite_id"]},
+                }
                 for workflow, run in runs.items()
             ]
         shas = [sha for sha, _ in self.commits]
@@ -249,7 +274,7 @@ class Model:
             "steps.pr.outputs.run_sha": run_sha,
             "steps.pr.outputs.workflow_id": workflow,
         }
-        failed = cancelled = False
+        failed = False
         try:
             yield 1
         except Cancelled:
@@ -257,9 +282,9 @@ class Model:
         for step in STEPS:
             name = step.get("id") or step["name"]
             expression = str(step.get("if") or "")
-            runs = not expression or _eval_if(expression, values, cancelled=cancelled)
+            runs = not expression or _eval_if(expression, values, cancelled=self.cancelled)
             if not re.search(r"\b(always|cancelled|failure)\(", expression):
-                runs = runs and not failed and not cancelled
+                runs = runs and not failed and not self.cancelled
             outcome = "skipped"
             if runs:
                 handler = getattr(self, "step_" + re.sub(r"\W+", "_", name.lower()), None)
@@ -270,8 +295,7 @@ class Model:
                         text = str(value).lower() if isinstance(value, bool) else value
                         values[f"steps.{name}.outputs.{key}"] = text
                 except Cancelled:
-                    cancelled, outcome = True, "cancelled"
-                    values["job.status"] = "cancelled"
+                    outcome = "cancelled"
             values[f"steps.{name}.outcome"] = outcome
             failed = failed or (outcome == "failure" and not step.get("continue-on-error"))
 
@@ -355,12 +379,18 @@ class Model:
         base = self.head
         on_push, on_green = (f"stop-on-{x}" in step["with"] for x in ("push-to-pr", "green-checks"))
 
+        self.stopped, self.after = "", fix.after
+
         def work(minutes: int) -> Generator[int, None, bool]:
             for _ in range(minutes):
-                yield 1
-                if (on_push and self.pushes(before).superseded) or (
-                    on_green and self.head == before and self.checks(before)["all_green"]
-                ):
+                try:
+                    yield 1
+                except Cancelled:
+                    self.stopped = "cancelled"
+                    raise
+                is_green = on_green and self.head == before and self.checks(before)["all_green"]
+                if is_green or (on_push and self.pushes(before).superseded):
+                    self.stopped = "green" if is_green else "push"
                     self.log.append(f"{self.now} stopped")
                     return False
             return True
@@ -377,6 +407,17 @@ class Model:
 
     def pushes(self, before: str) -> Any:
         return read_pushes(self.client(), "org/repo", before, self.head, CONFIG)
+
+    def step_reinstall_rf_ci_from_freshly_verified_checkout(
+        self, step: dict[str, Any], values: dict[str, Any]
+    ) -> Generator[int, None, dict[str, Any]]:
+        """Stands for all steps between the agent and the scan."""
+        assert "always()" in step["if"]
+        for _ in range(self.after):
+            # GitHub lets a step with `always()` go on after a cancellation.
+            with contextlib.suppress(Cancelled):
+                yield 1
+        return {}
 
     def step_safety_net(
         self, step: dict[str, Any], values: dict[str, Any]
@@ -402,8 +443,13 @@ class Model:
         args = ["--before-sha", values["steps.preflight.outputs.head_sha"]]
         args += ["--worker-outcome", values["steps.worker.outcome"]]
         if "--job-status" in step["run"]:
-            args += ["--job-status", values.get("job.status", "success")]
+            args += ["--job-status", "cancelled" if self.cancelled else "success"]
         decision = self.rf_ci("decide-ci-post-run", "--repo", "org/repo", "--pr", "1", *args)
+        # A stopped fix does not count, unless somebody has re-run the green checks since then.
+        before = values["steps.preflight.outputs.head_sha"]
+        is_free = self.stopped and not self.pushes(before).by_worker
+        if is_free and (self.stopped != "green" or self.checks(self.head)["all_green"]):
+            assert decision["interrupted"], self.log
         if decision.get("interrupted"):
             self.comment(MARKER_TEST_FIX_INTERRUPTED)
             self.log.append(f"{self.now} not counted")
@@ -460,7 +506,7 @@ def test_a_second_workflow_for_the_same_commit() -> None:
         "11 fix A",
         "41 push fix2",
         "46 fix ended",
-        "46 scan fix2",
+        "48 scan fix2",
         # The run for A's second workflow waited, and leaves the new commit to its own CI.
         "52 scan fix2",
         "52 review fix2",
@@ -540,6 +586,24 @@ def test_a_re_run_turns_the_checks_green_during_a_fix(caller: str, when_stopped:
 
 
 @pytest.mark.parametrize("caller", [NEW, OLD])
+@pytest.mark.parametrize("canceller", ["the end of CI", "a person"])
+@pytest.mark.parametrize("when_stopped", ["failure", "success"])
+def test_a_run_is_cancelled_after_green_checks_have_stopped_its_fix(
+    caller: str, canceller: str, when_stopped: str
+) -> None:
+    m = model(caller, Fix(work=90, when_stopped=when_stopped, after=3))
+    m.at(0, m.push, "A", RED)
+    # The required check is green at 20, but another job of the workflow takes longer.
+    by_ci = canceller == "the end of CI"
+    m.at(15, m.start_ci, "A", CI, 5, "success", 2 if by_ci else 10)
+    if not by_ci:
+        m.at(22, m.cancel)
+    m.play()
+    assert m.did("stopped") and m.did("not counted") and m.budget_used == 0
+    assert m.did("review") == ["review A"] and "needs-human" not in m.labels
+
+
+@pytest.mark.parametrize("caller", [NEW, OLD])
 @pytest.mark.parametrize("fails", [False, True])
 @pytest.mark.parametrize("conclusion", ["success", "failure"])
 def test_a_fix_ends_without_a_push_while_ci_runs_again(
@@ -556,7 +620,7 @@ def test_a_fix_ends_without_a_push_while_ci_runs_again(
 
 @pytest.mark.parametrize("caller", [NEW, OLD])
 @pytest.mark.parametrize("ci", [GREEN, RED])
-def test_a_worker_that_fails_after_its_push(caller: str, ci: dict[int, tuple[int, str]]) -> None:
+def test_a_worker_that_fails_after_its_push(caller: str, ci: dict[int, tuple[Any, ...]]) -> None:
     m = model(caller, Fix(ci=ci, linger=0, fails=True))
     m.at(0, m.push, "A", RED)
     m.play()
@@ -742,19 +806,31 @@ def test_random_sequences(caller: str) -> None:
 
     `Model.needs_human` checks that `needs-human` comes only while a check is red: either the
     budget is used up, or the worker failed or pushed nothing. Later events can still turn the
-    checks green, so what counts is that moment and not the end.
+    checks green, so what counts is that moment and not the end. The step after a fix checks
+    that a stopped one does not count.
     """
     for seed in range(RANDOM_SEQUENCES):
         rng = random.Random(seed)
 
-        def ci(rng: random.Random = rng) -> dict[int, tuple[int, str]]:
+        def ci(rng: random.Random = rng) -> dict[int, tuple[Any, ...]]:
             return {
-                workflow: (rng.randint(1, 30), rng.choice(["success", "success", "failure"]))
+                workflow: (
+                    rng.randint(1, 30),
+                    rng.choice(["success", "success", "failure"]),
+                    rng.choice([0, 0, 1, 2, 5]),
+                )
                 for workflow in (CI, EXTRA)
             }
 
         fixes = [
-            Fix(rng.randint(1, 90), rng.choice([ci(), ci(), None]), rng.randint(0, 30), fails)
+            Fix(
+                work=rng.randint(1, 90),
+                ci=rng.choice([ci(), ci(), None]),
+                linger=rng.randint(0, 30),
+                fails=fails,
+                when_stopped=rng.choice(["failure", "success"]),
+                after=rng.randint(0, 5),
+            )
             for fails in rng.choices([False, False, True], k=9)
         ]
         unlisted = rng.choice([(), (), (EXTRA,), (CI,)])
@@ -773,7 +849,7 @@ def test_random_sequences(caller: str) -> None:
             else:
                 index = -1 if kind == "rerun" else 1
                 minutes, conclusion = rng.randint(1, 30), rng.choice(["success", "failure"])
-                again = (rng.choice([CI, EXTRA]), minutes, conclusion)
+                again = (rng.choice([CI, EXTRA]), minutes, conclusion, rng.randint(0, 5))
 
                 def rerun(m: Model = m, i: int = index, args: Any = again) -> None:
                     sha = m.commits[i][0]

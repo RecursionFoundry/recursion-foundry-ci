@@ -564,9 +564,10 @@ def decide_ci_remediation_post_run(
     has_needs_human = config.labels.needs_human in set(live_labels)
 
     if pushes.superseded or job_cancelled:
-        # A worker that had ended by itself before the cancellation has used its attempt.
+        # A worker that had ended by itself before the cancellation has used its attempt,
+        # unless the checks are green: then `wait-for-push` has stopped it.
         interrupted = not pushes.by_worker and (
-            pushes.superseded or outcome in ("cancelled", "skipped")
+            pushes.superseded or outcome in ("cancelled", "skipped") or evaluate_head().all_green
         )
         return CiRemediationDecision(
             action="interrupted" if interrupted else "none",

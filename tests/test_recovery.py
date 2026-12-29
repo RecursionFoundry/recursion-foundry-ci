@@ -688,9 +688,7 @@ BOTH = Pushes(by_worker=True, superseded=True)
         ("cancelled", NO_PUSHES, True, "interrupted", "job_cancelled"),
         ("skipped", NO_PUSHES, True, "interrupted", "job_cancelled"),
         ("cancelled", Pushes(by_worker=True), True, "none", "job_cancelled"),
-        # The worker had ended by itself before that.
-        ("success", NO_PUSHES, True, "none", "job_cancelled"),
-        ("failure", NO_PUSHES, True, "none", "job_cancelled"),
+        ("failure", Pushes(by_worker=True), True, "none", "job_cancelled"),
         # As before.
         ("skipped", NO_PUSHES, False, "escalate", "worker_outcome:skipped"),
         ("failure", Pushes(by_worker=True), False, "escalate", "worker_outcome:failure"),
@@ -723,6 +721,25 @@ def test_w5_post_run_tells_an_interrupted_fix_from_a_failed_one(
     assert (decision.marker == MARKER_TEST_FIX_INTERRUPTED) is (action == "interrupted")
 
 
+@pytest.mark.parametrize("outcome", ["success", "failure"])
+def test_a_cancellation_after_the_worker_has_ended(sample_config: Config, outcome: str) -> None:
+    """The attempt counts if the worker ended by itself, but not if green checks stopped it."""
+    actions = [
+        decide_ci_remediation_post_run(
+            worker_outcome=outcome,
+            before_sha="sha1",
+            after_sha="sha1",
+            live_labels=["ai-pr"],
+            comments=[],
+            config=sample_config,
+            evaluate_head=lambda checks=checks: checks,
+            job_cancelled=True,
+        ).action
+        for checks in (GREEN, RED, UNFINISHED)
+    ]
+    assert actions == ["interrupted", "none", "none"]
+
+
 @pytest.mark.parametrize("outcome", ["success", "failure", "cancelled", "skipped", ""])
 @pytest.mark.parametrize("by_worker", [False, True])
 @pytest.mark.parametrize("superseded", [False, True])
@@ -738,7 +755,7 @@ def test_a_cancelled_w5_run_never_escalates(
         live_labels=["ai-pr"],
         comments=[comment] * attempts,
         config=sample_config,
-        evaluate_head=pytest.fail,
+        evaluate_head=lambda: RED,
         pushes=Pushes(by_worker=by_worker, superseded=superseded),
         job_cancelled=True,
     )

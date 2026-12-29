@@ -62,6 +62,7 @@ from recursion_foundry_ci.recovery import (
     decide_pr_body,
 )
 from recursion_foundry_ci.reviews import (
+    approves_commit,
     count_changes_requested,
     extract_commit_timestamp,
     finished_reviews,
@@ -1430,6 +1431,12 @@ def run_cli(
                 approved_stale = is_approved_label_stale(
                     reviews, config.bots.reviewer_login, head_committed_at, live_head_sha
                 )
+                # The commit's date can be later than its approval if a clock is wrong. CI
+                # of an older commit is no reason to doubt an approval of exactly the head.
+                if is_outdated and approves_commit(
+                    reviews, config.bots.reviewer_login, live_head_sha
+                ):
+                    approved_stale = False
 
             preflight_proceed = args.preflight_proceed.strip().lower() == "true"
             process_ci = not stale_run and (
@@ -1455,12 +1462,8 @@ def run_cli(
                     config,
                     lambda: gh.list_issue_events(repo, args.pr),
                 )
-                verdict = latest_substantive_verdict(reviews, config.bots.reviewer_login)
-                already_approved = (
-                    is_outdated
-                    and verdict is not None
-                    and verdict.state == "APPROVED"
-                    and validate_approval_freshness(preflight_head_sha, verdict.commit_id)
+                already_approved = is_outdated and approves_commit(
+                    reviews, config.bots.reviewer_login, preflight_head_sha
                 )
 
             payload = {
