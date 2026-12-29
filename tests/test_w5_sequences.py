@@ -72,14 +72,25 @@ class Fix:
     work: int = 30
     ci: dict[int, tuple[int, str]] | None = field(default_factory=lambda: dict(GREEN))
     linger: int = 5
+    fails: bool = False
+    when_stopped: str = "failure"  # some agents end with 0
 
 
 class Model:
-    def __init__(self, cancel_in_progress: bool, *fixes: Fix, unlisted: tuple[int, ...] = ()):
+    def __init__(
+        self,
+        cancel_in_progress: bool,
+        *fixes: Fix,
+        unlisted: tuple[int, ...] = (),
+        verdict: str | None = None,
+    ):
         self.cancel_in_progress = cancel_in_progress
         self.fixes = iter(fixes)
         # Workflows for the `push` event, or that the caller does not list: they do not start W5.
         self.unlisted = unlisted
+        # What W2 says after 8 minutes. W4 is not installed. `None`: W2 does not even start.
+        self.verdict = verdict
+        self.reviews: list[dict[str, Any]] = []
         self.now = 0
         self.queue: list[tuple[int, int, Callable[[], None]]] = []
         self.order = itertools.count()
@@ -171,13 +182,33 @@ class Model:
         self.current.close()
         self.release()
 
+    @property
+    def timestamp(self) -> str:
+        return f"2026-12-{1 + self.now // 1440:02}T{self.now // 60 % 24:02}:{self.now % 60:02}:00Z"
+
     def comment(self, body: str) -> None:
-        at = f"2026-12-{1 + self.now // 1440:02}T{self.now // 60 % 24:02}:{self.now % 60:02}:00Z"
         author = {"login": "github-actions[bot]"}
-        self.comments.append({"body": body, "user": author, "created_at": at})
+        self.comments.append({"body": body, "user": author, "created_at": self.timestamp})
+
+    def start_w2(self) -> None:
+        self.labels.remove("ai-review-requested")
+        self.labels.append("ai-review-pending")
+        self.at(self.now + 8, self.end_w2, self.head)
+
+    def end_w2(self, sha: str) -> None:
+        self.labels.remove("ai-review-pending")
+        user = {"login": CONFIG.bots.reviewer_login}
+        review = {"id": len(self.reviews), "user": user, "state": self.verdict, "commit_id": sha}
+        self.reviews.append({**review, "submitted_at": self.timestamp})
+
+    def needs_human(self) -> None:
+        """A person has to take over only while a check of the current commit is red."""
+        runs = self.runs[self.head].values()
+        assert "failure" in {run["conclusion"] for run in runs}, self.log
+        self.labels.append("needs-human")
 
     def client(self) -> FakeGitHubClient:
-        client = FakeGitHubClient(comments={1: self.comments})
+        client = FakeGitHubClient(comments={1: self.comments}, reviews={1: self.reviews})
         repo = {"repo": {"full_name": "org/repo"}}
         client.prs[1] = {
             "number": 1,
@@ -304,7 +335,7 @@ class Model:
         self, step: dict[str, Any], values: dict[str, Any]
     ) -> Generator[int, None, dict[str, Any]]:
         yield from ()
-        self.labels.append("needs-human")
+        self.needs_human()
         self.log.append(f"{self.now} budget used up")
         return {}
 
@@ -322,24 +353,27 @@ class Model:
         before = values["steps.preflight.outputs.head_sha"]
         self.log.append(f"{self.now} fix {before}")
         base = self.head
+        on_push, on_green = (f"stop-on-{x}" in step["with"] for x in ("push-to-pr", "green-checks"))
 
         def work(minutes: int) -> Generator[int, None, bool]:
             for _ in range(minutes):
                 yield 1
-                if "stop-on-push-to-pr" in step["with"] and self.pushes(before).superseded:
+                if (on_push and self.pushes(before).superseded) or (
+                    on_green and self.head == before and self.checks(before)["all_green"]
+                ):
                     self.log.append(f"{self.now} stopped")
                     return False
             return True
 
         if not (yield from work(fix.work)):
-            return {"outcome": "failure"}
+            return {"outcome": fix.when_stopped}
         # GitHub rejects the push if somebody else was faster.
         if fix.ci is not None and base == self.head:
             self.push(f"fix{len(self.commits)}", fix.ci, by=WORKER)
         if not (yield from work(fix.linger)):
-            return {"outcome": "failure"}
+            return {"outcome": fix.when_stopped}
         self.log.append(f"{self.now} fix ended")
-        return {}
+        return {"outcome": "failure"} if fix.fails else {}
 
     def pushes(self, before: str) -> Any:
         return read_pushes(self.client(), "org/repo", before, self.head, CONFIG)
@@ -357,6 +391,8 @@ class Model:
         yield from ()
         self.labels.append("ai-review-requested")
         self.log.append(f"{self.now} review {self.head}")
+        if self.verdict:
+            self.at(self.now + 1, self.start_w2)
         return {}
 
     def step_escalate_when_ci_remediation_failed_or_pushed_no_commits(
@@ -373,7 +409,7 @@ class Model:
             self.log.append(f"{self.now} not counted")
         if decision["escalate"]:
             self.comment(MARKER_TEST_FIX_ESCALATED)
-            self.labels.append("needs-human")
+            self.needs_human()
             self.log.append(f"{self.now} needs-human")
         return {}
 
@@ -484,6 +520,79 @@ def test_a_late_event_while_a_check_of_the_new_commit_is_running(caller: str, la
     m.at(5, m.push, "A", {CI: (5, "success"), EXTRA: (30, "success")})
     m.play()
     assert m.did("review") == ["review A"]
+
+
+@pytest.mark.parametrize("caller", [NEW, OLD])
+@pytest.mark.parametrize("when_stopped", ["failure", "success"])
+def test_a_re_run_turns_the_checks_green_during_a_fix(caller: str, when_stopped: str) -> None:
+    m = model(caller, Fix(work=90, when_stopped=when_stopped))
+    m.at(0, m.push, "A", RED)
+    m.at(15, m.start_ci, "A", CI, 5, "success")
+    m.play()
+    # The review starts right away, there is no needless commit, and the fix does not count.
+    assert m.did("review") == ["review A"] and m.now <= 25
+    assert len(m.commits) == 2 and m.budget_used == 0 and "needs-human" not in m.labels
+    # Red once more: W5 fixes it.
+    m.labels.remove("ai-review-requested")
+    m.at(m.now + 5, m.start_ci, "A", CI, 5, "failure")
+    m.play()
+    assert m.starts == 2 and m.budget_used == 1 and m.did("review")[1:] == [f"review {m.head}"]
+
+
+@pytest.mark.parametrize("caller", [NEW, OLD])
+@pytest.mark.parametrize("fails", [False, True])
+@pytest.mark.parametrize("conclusion", ["success", "failure"])
+def test_a_fix_ends_without_a_push_while_ci_runs_again(
+    caller: str, fails: bool, conclusion: str
+) -> None:
+    m = model(caller, Fix(work=20, ci=None, fails=fails))
+    m.at(0, m.push, "A", RED)
+    m.at(25, m.start_ci, "A", CI, 20, conclusion)
+    m.play()
+    # The result of the re-run decides: a review, or another fix.
+    assert "needs-human" not in m.labels and m.did("review") == [f"review {m.head}"]
+    assert m.starts == m.budget_used == (1 if conclusion == "success" else 2)
+
+
+@pytest.mark.parametrize("caller", [NEW, OLD])
+@pytest.mark.parametrize("ci", [GREEN, RED])
+def test_a_worker_that_fails_after_its_push(caller: str, ci: dict[int, tuple[int, str]]) -> None:
+    m = model(caller, Fix(ci=ci, linger=0, fails=True))
+    m.at(0, m.push, "A", RED)
+    m.play()
+    # CI decides about the new commit.
+    assert "needs-human" not in m.labels and m.did("review") == [f"review {m.head}"]
+    assert m.starts == m.budget_used == (1 if ci == GREEN else 2)
+
+
+@pytest.mark.parametrize("caller", [NEW, OLD])
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_fix_that_changes_nothing_needs_a_human(caller: str, fails: bool) -> None:
+    m = model(caller, Fix(ci=None, fails=fails), unlisted=(EXTRA,))
+    m.at(0, m.push, "A", RED)
+    m.play()
+    assert "needs-human" in m.labels and m.starts == 1
+
+
+@pytest.mark.parametrize("caller", [NEW, OLD])
+def test_green_checks_of_a_workflow_that_starts_no_w5_end_a_fix_too(caller: str) -> None:
+    m = model(caller, Fix(work=90), unlisted=(CI,))
+    m.at(0, m.push, "A", {CI: (9, "failure"), EXTRA: (10, "success")})
+    m.at(15, m.start_ci, "A", CI, 5, "success")
+    m.play()
+    # The comment about the stopped fix says how to get the review. W6 flags the PR if none comes.
+    assert m.did("stopped") and m.did("not counted")
+    assert "needs-human" not in m.labels and not m.did("review")
+
+
+@pytest.mark.parametrize("caller", [NEW, OLD])
+@pytest.mark.parametrize("verdict", ["APPROVED", "CHANGES_REQUESTED"])
+def test_a_late_event_for_an_older_commit_after_the_review(caller: str, verdict: str) -> None:
+    m = model(caller, verdict=verdict)
+    m.at(0, m.push, "A", {CI: (40, "success"), EXTRA: (1, "success")})
+    m.at(5, m.push, "B", {CI: (6, "success"), EXTRA: (6, "success")})
+    m.play()
+    assert m.did("review") == ["review B"]
 
 
 def test_no_run_waits_for_a_commit_whose_ci_starts_w5_anyway() -> None:
@@ -629,7 +738,12 @@ def test_no_sequence_starts_more_than_twice_the_budget(caller: str, disturbance:
 
 @pytest.mark.parametrize("caller", [NEW, OLD])
 def test_random_sequences(caller: str) -> None:
-    """The paid runs are bounded, and a PR that nobody has to look at gets its review."""
+    """The paid runs are bounded, and a PR that nobody has to look at gets its review.
+
+    `Model.needs_human` checks that `needs-human` comes only while a check is red: either the
+    budget is used up, or the worker failed or pushed nothing. Later events can still turn the
+    checks green, so what counts is that moment and not the end.
+    """
     for seed in range(RANDOM_SEQUENCES):
         rng = random.Random(seed)
 
@@ -639,8 +753,13 @@ def test_random_sequences(caller: str) -> None:
                 for workflow in (CI, EXTRA)
             }
 
-        fixes = [Fix(rng.randint(1, 90), ci(), rng.randint(0, 30)) for _ in range(9)]
-        m = model(caller, *fixes, unlisted=rng.choice([(), (), (EXTRA,)]))
+        fixes = [
+            Fix(rng.randint(1, 90), rng.choice([ci(), ci(), None]), rng.randint(0, 30), fails)
+            for fails in rng.choices([False, False, True], k=9)
+        ]
+        unlisted = rng.choice([(), (), (EXTRA,), (CI,)])
+        verdict = rng.choice(["APPROVED", "CHANGES_REQUESTED"])
+        m = model(caller, *fixes, unlisted=unlisted, verdict=verdict)
         m.at(0, m.push, "A", ci())
         cancelled = False
         for i in range(rng.randint(0, 8)):
@@ -654,10 +773,11 @@ def test_random_sequences(caller: str) -> None:
             else:
                 index = -1 if kind == "rerun" else 1
                 minutes, conclusion = rng.randint(1, 30), rng.choice(["success", "failure"])
+                again = (rng.choice([CI, EXTRA]), minutes, conclusion)
 
-                def rerun(m: Model = m, i: int = index, args: Any = (CI, minutes, conclusion)):
+                def rerun(m: Model = m, i: int = index, args: Any = again) -> None:
                     sha = m.commits[i][0]
-                    if m.runs[sha][CI]["status"] == "completed":
+                    if m.runs[sha][args[0]]["status"] == "completed":
                         m.start_ci(sha, *args)
 
                 m.at(time, rerun)
@@ -666,7 +786,8 @@ def test_random_sequences(caller: str) -> None:
         checks = m.checks(m.head)
         if not cancelled and "needs-human" not in m.labels:
             if checks["all_green"]:
-                assert m.did("review"), (seed, m.log)
+                reviewed = f"review {m.head}" in m.did("review")
+                assert reviewed or m.unlisted, (seed, m.log)
             else:
                 # Only a check that ends after the wait, or without starting W5, stays red.
                 assert m.unlisted, (seed, m.log)

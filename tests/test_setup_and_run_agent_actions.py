@@ -1174,6 +1174,7 @@ def _run_agent_step(
     pr: str = "7",
     runtime: str = "custom-command",
     proc: str = "/proc",
+    or_green: str = "",
 ) -> tuple[int, str, float]:
     """Run the real step with `agent` as the command. `rf_ci` is what the stub does."""
     step = _get_step(_load_action(RUN_AGENT_ACTION_PATH), "Execute agent runtime")
@@ -1191,6 +1192,7 @@ def _run_agent_step(
         "RF_CI_HITL_BACKEND": "noop",
         "RF_CI_STOP_ON_PUSH_TO_PR": pr,
         "RF_CI_HEAD_SHA": "sha-1",
+        "RF_CI_STOP_ON_GREEN_CHECKS": or_green,
     }
     started = time.monotonic()
     # Reading the output to its end also shows that no process is left behind.
@@ -1214,6 +1216,14 @@ def test_run_agent_stops_the_agent_after_a_push(tmp_path: Path, delay: str) -> N
     assert not (tmp_path / "finished").exists()
     calls = (tmp_path / "calls").read_text(encoding="utf-8")
     assert calls == "wait-for-push --pr 7 --head-sha sha-1\n"
+
+
+def test_run_agent_stops_the_agent_after_green_checks_if_asked_to(tmp_path: Path) -> None:
+    code, out, seconds = _run_agent_step(tmp_path, "", "sleep 40", or_green="true")
+    assert code != 0 and seconds < 20
+    assert "PR #7 or its required checks turned green, so the agent is stopped." in out
+    calls = (tmp_path / "calls").read_text(encoding="utf-8")
+    assert calls == "wait-for-push --pr 7 --head-sha sha-1 --or-green\n"
 
 
 def test_run_agent_stops_an_agent_that_has_not_started_yet(tmp_path: Path) -> None:
@@ -1267,4 +1277,5 @@ def test_run_agent_watches_only_if_asked_to(tmp_path: Path) -> None:
     assert _run_agent_step(tmp_path, "", "sleep 0.5; echo done", pr="")[:2] == (0, "done\n")
     assert not (tmp_path / "calls").exists()
     inputs = _load_action(RUN_AGENT_ACTION_PATH)["inputs"]
-    assert inputs["stop-on-push-to-pr"]["default"] == inputs["head-sha"]["default"] == ""
+    names = ("stop-on-push-to-pr", "head-sha", "stop-on-green-checks")
+    assert [inputs[name]["default"] for name in names] == ["", "", ""]

@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from recursion_foundry_ci.checks import evaluate_checks
+from recursion_foundry_ci.checks import CheckEvaluation, evaluate_checks
 from recursion_foundry_ci.config import Config
 from recursion_foundry_ci.markers import (
     MARKER_DEFERRED_WORKFLOWS,
@@ -29,6 +29,10 @@ from recursion_foundry_ci.recovery import (
 )
 
 ORCH = "github-actions[bot]"
+GREEN, RED, UNFINISHED = (
+    CheckEvaluation(all_complete=green or red, all_green=green, any_failed=red, checks=())
+    for green, red in ((True, False), (False, True), (False, False))
+)
 
 
 def test_recovery_markers_ignore_spoofed_authors() -> None:
@@ -398,6 +402,7 @@ def test_w5_ci_remediation_budget_and_unchanged_sha_escalation(sample_config: Co
         live_labels=["ai-pr"],
         comments=[],
         config=sample_config,
+        evaluate_head=lambda: RED,
     )
     assert post_unchanged.action == "escalate"
     assert post_unchanged.reason == "unchanged_head_sha"
@@ -410,6 +415,7 @@ def test_w5_ci_remediation_budget_and_unchanged_sha_escalation(sample_config: Co
         live_labels=["ai-pr"],
         comments=[],
         config=sample_config,
+        evaluate_head=pytest.fail,
     )
     assert post_progress.action == "none"
 
@@ -707,6 +713,8 @@ def test_w5_post_run_tells_an_interrupted_fix_from_a_failed_one(
         live_labels=["ai-pr"],
         comments=[],
         config=sample_config,
+        # Asked only if a failed check would mean `needs-human`.
+        evaluate_head=(lambda: RED) if action == "escalate" else pytest.fail,
         pushes=pushes,
         job_cancelled=job_cancelled,
     )
@@ -730,7 +738,45 @@ def test_a_cancelled_w5_run_never_escalates(
         live_labels=["ai-pr"],
         comments=[comment] * attempts,
         config=sample_config,
+        evaluate_head=pytest.fail,
         pushes=Pushes(by_worker=by_worker, superseded=superseded),
         job_cancelled=True,
     )
     assert decision.action in ("interrupted", "none")
+
+
+@pytest.mark.parametrize(
+    ("outcome", "by_worker", "checks", "action", "reason"),
+    [
+        # Somebody re-ran CI, which `wait-for-push` may have noticed.
+        ("failure", False, GREEN, "interrupted", "checks_green"),
+        ("success", False, GREEN, "interrupted", "checks_green"),
+        # A re-run is still going, or has not created its checks yet.
+        ("failure", False, UNFINISHED, "none", "checks_not_failed"),
+        ("success", False, UNFINISHED, "none", "checks_not_failed"),
+        # The worker failed after its push, so CI decides about the new commit.
+        ("failure", True, UNFINISHED, "none", "checks_not_failed"),
+        ("failure", True, GREEN, "none", "checks_green"),
+        ("failure", True, RED, "escalate", "worker_outcome:failure"),
+    ],
+)
+def test_w5_escalates_only_while_a_check_of_the_head_is_red(
+    sample_config: Config,
+    outcome: str,
+    by_worker: bool,
+    checks: CheckEvaluation,
+    action: str,
+    reason: str,
+) -> None:
+    decision = decide_ci_remediation_post_run(
+        worker_outcome=outcome,
+        before_sha="sha1",
+        after_sha="sha2" if by_worker else "sha1",
+        live_labels=["ai-pr"],
+        comments=[],
+        config=sample_config,
+        evaluate_head=lambda: checks,
+        pushes=Pushes(by_worker=by_worker),
+    )
+    assert (decision.action, decision.reason) == (action, reason)
+    assert (decision.marker == MARKER_TEST_FIX_INTERRUPTED) is (action == "interrupted")

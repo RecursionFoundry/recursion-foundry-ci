@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -544,14 +544,17 @@ def decide_ci_remediation_post_run(
     live_labels: Sequence[str],
     comments: Sequence[dict[str, Any]],
     config: Config,
+    evaluate_head: Callable[[], CheckEvaluation],
     pushes: Pushes = NO_PUSHES,
     job_cancelled: bool = False,
 ) -> CiRemediationDecision:
     """W5 post-fix escalation check: escalate if worker failed OR pushed nothing (unchanged SHA).
 
     If somebody else pushed (`pushes.superseded`) or the job was cancelled, nobody has to
-    take over: the new commit, or the run that comes next, gets a fix of its own. If that
-    also kept the worker from pushing, the attempt was `interrupted`.
+    take over: the new commit, or the run that comes next, gets a fix of its own. The same
+    goes if no required check of the head has failed: somebody re-ran CI, or the worker
+    failed after its push. `evaluate_head` is called only if that matters. If any of this
+    kept the worker from pushing, the attempt was `interrupted`.
     """
     outcome = worker_outcome.strip().lower()
     prior_attempts = _count_ci_fix_attempts(comments, config.limits.ci_fix_retries)
@@ -575,7 +578,25 @@ def decide_ci_remediation_post_run(
             marker=MARKER_TEST_FIX_INTERRUPTED if interrupted else "",
         )
 
-    if outcome != "success":
+    failed = outcome != "success"
+    unchanged = after_sha == before_sha
+    if failed or (unchanged and not has_needs_human):
+        checks = evaluate_head()
+        if not checks.any_failed:
+            # Nothing was left to fix. `wait-for-push` stops the worker then, which may end
+            # with any exit code.
+            interrupted = unchanged and checks.all_green
+            return CiRemediationDecision(
+                action="interrupted" if interrupted else "none",
+                reason="checks_green" if checks.all_green else "checks_not_failed",
+                prior_attempts=prior_attempts,
+                next_attempt=prior_attempts,
+                max_retries=config.limits.ci_fix_retries,
+                already_escalated=already_escalated,
+                marker=MARKER_TEST_FIX_INTERRUPTED if interrupted else "",
+            )
+
+    if failed:
         return CiRemediationDecision(
             action="escalate",
             reason=f"worker_outcome:{worker_outcome}",
@@ -586,7 +607,7 @@ def decide_ci_remediation_post_run(
             marker=MARKER_TEST_FIX_ESCALATED,
         )
 
-    if after_sha == before_sha and not has_needs_human:
+    if unchanged and not has_needs_human:
         return CiRemediationDecision(
             action="escalate",
             reason="unchanged_head_sha",

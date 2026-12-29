@@ -587,7 +587,11 @@ def test_cli_w5_ci_gate_budget_and_post_run_subcommands(
     assert budget_data["next_attempt"] == 1
     assert "run_fix=true" in budget_out.read_text(encoding="utf-8")
 
-    # decide-ci-post-run: unchanged SHA with worker success -> escalate
+    # decide-ci-post-run: unchanged SHA with worker success and a red check -> escalate
+    required = load_config(Path(DOGFOOD_CFG)).checks.required
+    fake_client.check_runs["sha-new"] = [
+        {"name": name, "status": "completed", "conclusion": "failure"} for name in required
+    ]
     code, out, err = _invoke(
         [
             "--config",
@@ -3566,16 +3570,21 @@ def test_ci_of_an_older_commit_starts_no_second_review(
 
 
 @pytest.mark.parametrize(
-    ("status", "email", "expected"),
+    ("status", "email", "check", "expected"),
     [
-        ("cancelled", None, "interrupted"),
-        ("success", None, "escalate"),
-        ("success", "octocat@example.com", "interrupted"),
+        ("cancelled", None, "failure", "interrupted"),
+        ("success", None, "failure", "escalate"),
+        ("success", None, "success", "interrupted"),
+        ("success", None, None, "none"),
+        ("success", "octocat@example.com", "failure", "interrupted"),
     ],
 )
-def test_ci_post_run_reads_the_job_status_and_the_pushes(
-    fake_client: FakeGitHubClient, status: str, email: str | None, expected: str
+def test_ci_post_run_reads_the_job_status_the_pushes_and_the_checks(
+    fake_client: FakeGitHubClient, status: str, email: str | None, check: str | None, expected: str
 ) -> None:
+    required = load_config(Path(DOGFOOD_CFG)).checks.required
+    runs = [{"name": n, "status": "completed", "conclusion": check} for n in required]
+    fake_client.check_runs["old"] = runs if check else []
     fake_client.prs[5] = {"labels": [], "head": {"sha": "new" if email else "old"}}
     commit = {"sha": "new", "commit": {"committer": {"email": email}}}
     fake_client.compares["old", "new"] = {"commits": [commit]}
@@ -3596,6 +3605,13 @@ def test_wait_for_push_and_the_wait_for_checks_end_after_a_push(
     code, out, err = _invoke([*args, "--head-sha", "old"], client=fake_client)
     assert code == 0, err
     assert json.loads(out) == {"head_sha": "new"}
+    fake_client.check_runs["new"] = [
+        {"name": name, "status": "completed", "conclusion": "success"}
+        for name in load_config(Path(DOGFOOD_CFG)).checks.required
+    ]
+    code, out, err = _invoke([*args, "--head-sha", "new", "--or-green"], client=fake_client)
+    assert code == 0 and json.loads(out) == {"head_sha": "new"}, err
+    fake_client.check_runs.clear()
 
     now = [0.0]
     fake_time = functools.partial(
@@ -3614,3 +3630,44 @@ def test_wait_for_push_and_the_wait_for_checks_end_after_a_push(
     assert waited("--ref", "old", "--pr", "5") == 60
     assert waited("--ref", "new", "--pr", "5") == 1800
     assert waited("--ref", "old") == 1800
+
+
+@pytest.mark.parametrize(
+    ("run_sha", "states", "already_approved"),
+    [
+        ("sha-old", ["sha-new APPROVED"], True),
+        ("sha-old", ["sha-new CHANGES_REQUESTED", "sha-new APPROVED"], True),
+        # Not the last word, or not about the head.
+        ("sha-old", ["sha-new APPROVED", "sha-new CHANGES_REQUESTED"], False),
+        ("sha-old", ["sha-old APPROVED"], False),
+        ("sha-old", ["sha-new DISMISSED"], False),
+        ("sha-old", [], False),
+        # Somebody re-ran CI of the head, as before.
+        ("sha-new", ["sha-new APPROVED"], False),
+    ],
+)
+def test_ci_of_an_older_commit_starts_no_review_of_an_approved_head(
+    fake_client: FakeGitHubClient, run_sha: str, states: list[str], already_approved: bool
+) -> None:
+    """REC-136: without W4, nothing else tells W5 that the bot has approved the head."""
+    fake_client.reviews[5] = [
+        {
+            "id": i,
+            "user": {"login": load_config(Path(DOGFOOD_CFG)).bots.reviewer_login},
+            "commit_id": state.split()[0],
+            "state": state.split()[1],
+            "submitted_at": f"2026-10-01T0{i}:00:00Z",
+        }
+        for i, state in enumerate(states)
+    ]
+    args = ["--config", DOGFOOD_CFG, "decide-ci-gate", "--repo", "org/repo", "--pr", "5"]
+    args += ["--run-sha", run_sha, "--workflow-id", "7", "--preflight-proceed", "true"]
+    args += ["--preflight-head-sha", "sha-new", "--preflight-labels", "[]"]
+    # Also on a review-only PR.
+    for fixes_allowed in ("true", "false"):
+        more = ["--preflight-fixes-allowed", fixes_allowed]
+        code, out, err = _invoke([*args, *more], client=fake_client)
+        assert code == 0, err
+        gate = json.loads(out)
+        # If a check of the head has failed, W5 still fixes it.
+        assert gate["process_ci"] is True and gate["already_approved"] is already_approved

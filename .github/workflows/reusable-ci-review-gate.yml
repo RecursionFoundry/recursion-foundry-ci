@@ -508,9 +508,11 @@ jobs:
           prompt-file: .github/prompts/w5-ci-fix.md
           prompt-allow-vars: PR_NUMBER,BRANCH,HEAD_SHA,RUN_URL,CI_DETAILS,REPO
           prompt-require-vars: PR_NUMBER,BRANCH,HEAD_SHA,RUN_URL,CI_DETAILS,REPO
-          # The new commit gets its own run, and the fix would be for an outdated one.
+          # Then there is nothing left to fix here: a new commit gets its own run, and after a
+          # green re-run of CI, the run that waits for this one requests the review.
           stop-on-push-to-pr: ${{ steps.pr.outputs.pr_number }}
           head-sha: ${{ steps.preflight.outputs.head_sha }}
+          stop-on-green-checks: 'true'
           control-plane-dir: _control_plane
           working-directory: _pr_worktree
           config-path: ${{ vars.RF_CI_CONFIG_PATH || '.agentic-ci.toml' }}
@@ -679,7 +681,8 @@ jobs:
           steps.safety-net.outcome == 'success' &&
           steps.gate-state.outputs.has_pending != 'true' &&
           steps.gate-state.outputs.has_requested != 'true' &&
-          steps.gate-state.outputs.awaiting_fix != 'true'
+          steps.gate-state.outputs.awaiting_fix != 'true' &&
+          steps.gate-state.outputs.already_approved != 'true'
         env:
           GH_TOKEN: ${{ steps.orchestration-token.outputs.token }}
           PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
@@ -729,12 +732,13 @@ jobs:
           MARKER="$(jq -r '.marker' <<< "$DECISION_JSON")"
 
           if jq -e '.interrupted' <<< "$DECISION_JSON" >/dev/null; then
-            WHY="its run was cancelled"
-            if jq -e '.reason == "superseded"' <<< "$DECISION_JSON" >/dev/null; then
-              WHY="someone else pushed. W5 looks at the new commit once its CI has finished"
-            fi
+            case "$(jq -r '.reason' <<< "$DECISION_JSON")" in
+              superseded) WHY="someone else pushed. W5 looks at the new commit once its CI has finished" ;;
+              checks_green) WHY="the required checks are green now. If no review starts, add the ${{ steps.cfg.outputs.label_review_requested }} label" ;;
+              *) WHY="its run was cancelled" ;;
+            esac
             gh pr comment "$PR_NUMBER" --body "${MARKER}
-          This CI fix was stopped before it pushed anything, because ${WHY}. The first $(jq -r '.max_retries' <<< "$DECISION_JSON") stopped attempts on a PR do not count toward the limit."
+          This CI fix ended before it pushed anything, because ${WHY}. The first $(jq -r '.max_retries' <<< "$DECISION_JSON") such attempts on a PR do not count toward the limit."
           fi
           if [ "$ESCALATE" != "true" ]; then
             exit 0

@@ -87,8 +87,64 @@ def test_wait_for_push_ignores_the_worker_and_outages(
     next_step()
     new_head = wait_for_push(fake_client, "org/repo", 1, "start", sample_config, sleep=sleep)
     assert new_head == "head"
-    # One request of the App token's hourly 5,000 every 30 seconds.
-    assert sleeps == [30] * 5
+    # Two or three requests per minute, of the App token's 5,000 per hour.
+    assert sleeps == [60] * 5
+
+
+@pytest.mark.parametrize("or_green", [True, False])
+def test_wait_for_push_or_green_checks(
+    fake_client: FakeGitHubClient, sample_config: Config, or_green: bool
+) -> None:
+    """A re-run that has not ended, or fails again, leaves something to fix."""
+
+    def runs(conclusion: str) -> list[dict[str, Any]]:
+        status = "completed" if conclusion else "in_progress"
+        required = sample_config.checks.required
+        return [{"name": n, "status": status, "conclusion": conclusion} for n in required]
+
+    fake_client.check_runs["fix"] = runs("success")
+    fake_client.compares["start", "fix"] = _commits(sample_config, "w")
+    fake_client.compares["start", "fix"]["commits"][-1]["sha"] = "fix"
+    fake_client.compares["fix", "head"] = _commits(sample_config, "p")
+    states = [("start", c) for c in ("failure", "", "failure", "", "success")]
+    states += [("fix", "success")] * 2 + [("head", "")]
+    seen: list[tuple[str, str]] = []
+
+    def next_state(_: float = 0) -> None:
+        seen.append(states.pop(0))
+        fake_client.prs[1] = {"head": {"sha": seen[-1][0]}}
+        fake_client.check_runs["start"] = runs(seen[-1][1])
+
+    next_state()
+    head = wait_for_push(
+        fake_client, "org/repo", 1, "start", sample_config, or_green=or_green, sleep=next_state
+    )
+    assert head == ("start" if or_green else "head")
+    assert len(seen) == (5 if or_green else 8)
+
+
+def test_green_checks_do_not_stop_a_worker_that_has_pushed(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    """It may still be working on another commit."""
+    green = [
+        {"name": name, "status": "completed", "conclusion": "success"}
+        for name in sample_config.checks.required
+    ]
+    fake_client.check_runs = {"start": green, "fix": green}
+    fake_client.prs[1] = {"head": {"sha": "fix"}}
+    fake_client.compares["start", "fix"] = _commits(sample_config, "w")
+    fake_client.compares["start", "fix"]["commits"][-1]["sha"] = "fix"
+    fake_client.compares["fix", "head"] = _commits(sample_config, "p")
+    waits: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        waits.append(seconds)
+        if len(waits) == 3:
+            fake_client.prs[1] = {"head": {"sha": "head"}}
+
+    args = (fake_client, "org/repo", 1, "start", sample_config)
+    assert wait_for_push(*args, or_green=True, sleep=sleep) == "head"
 
 
 @pytest.mark.parametrize("status_code", [401, 403, 404])

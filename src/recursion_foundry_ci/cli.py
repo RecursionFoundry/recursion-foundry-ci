@@ -623,6 +623,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_push.add_argument("--repo", default=None, help="Repository owner/name.")
     p_push.add_argument("--pr", type=int, required=True, help="Pull request number.")
     p_push.add_argument("--head-sha", required=True, help="Head SHA the worker started from.")
+    p_push.add_argument(
+        "--or-green",
+        action="store_true",
+        help="Also stop waiting once the required checks of --head-sha are green.",
+    )
 
     # 10. watchdog-scan
     p_wd = sub.add_parser(
@@ -1438,16 +1443,24 @@ def run_cli(
             # W3 and W5 push nothing to a review-only PR, so the same commit would
             # get the same review again whenever someone re-runs CI. On any PR, the end of
             # CI for an older commit is no reason to review the head again.
-            awaiting_fix = False
+            awaiting_fix = already_approved = False
             if process_ci and (
                 is_outdated or args.preflight_fixes_allowed.strip().lower() == "false"
             ):
                 gh = get_client()
+                reviews = gh.list_pr_reviews(repo, args.pr)
                 awaiting_fix = awaits_fix_for_head(
-                    gh.list_pr_reviews(repo, args.pr),
+                    reviews,
                     preflight_head_sha,
                     config,
                     lambda: gh.list_issue_events(repo, args.pr),
+                )
+                verdict = latest_substantive_verdict(reviews, config.bots.reviewer_login)
+                already_approved = (
+                    is_outdated
+                    and verdict is not None
+                    and verdict.state == "APPROVED"
+                    and validate_approval_freshness(preflight_head_sha, verdict.commit_id)
                 )
 
             payload = {
@@ -1458,6 +1471,7 @@ def run_cli(
                 "has_requested": has_requested,
                 "process_ci": process_ci,
                 "awaiting_fix": awaiting_fix,
+                "already_approved": already_approved,
             }
             _emit_json(payload, stdout=out, github_output=args.github_output)
             return 0
@@ -1482,6 +1496,7 @@ def run_cli(
                 live_labels=extract_label_names(pr_obj, config.labels),
                 comments=comments,
                 config=config,
+                evaluate_head=lambda: evaluate_checks_live(gh, repo, after_sha, config.checks),
                 pushes=read_pushes(gh, repo, args.before_sha, after_sha, config),
                 job_cancelled=args.job_status.strip().lower() == "cancelled",
             )
@@ -1490,7 +1505,9 @@ def run_cli(
 
         if args.command == "wait-for-push":
             repo = _resolve_repo(args.repo)
-            new_head = wait_for_push(get_client(), repo, args.pr, args.head_sha, config)
+            new_head = wait_for_push(
+                get_client(), repo, args.pr, args.head_sha, config, or_green=args.or_green
+            )
             _emit_json({"head_sha": new_head}, stdout=out, github_output=args.github_output)
             return 0
 

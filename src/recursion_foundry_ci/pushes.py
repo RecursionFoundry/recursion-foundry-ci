@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from recursion_foundry_ci.checks import evaluate_checks_live
 from recursion_foundry_ci.config import Config
 from recursion_foundry_ci.github import GitHubAPIError, GitHubClient
 
@@ -52,14 +53,26 @@ def wait_for_push(
     head_sha: str,
     config: Config,
     *,
-    interval_seconds: float = 30,
+    or_green: bool = False,
+    interval_seconds: float = 60,
     sleep: Callable[[float], None] = time.sleep,
 ) -> str:
-    """Return the new head once somebody other than the worker has pushed to the PR."""
+    """Return the head once somebody other than the worker has pushed to the PR.
+
+    With `or_green`, also once the required checks of `head_sha` are green, unless the worker
+    has pushed: then it may still be working on another commit.
+    """
+    start_sha = head_sha
     while True:
         try:
             live = pr_head_sha(client.get_pull_request(repo, pr_number))
             if live and read_pushes(client, repo, head_sha, live, config).superseded:
+                return live
+            if (
+                or_green
+                and live == start_sha
+                and evaluate_checks_live(client, repo, live, config.checks).all_green
+            ):
                 return live
         except GitHubAPIError as exc:
             # Asking again helps after a network or server error only.

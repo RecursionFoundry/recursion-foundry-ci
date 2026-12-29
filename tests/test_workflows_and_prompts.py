@@ -4795,8 +4795,9 @@ POST_RUN = "Escalate when CI remediation failed or pushed no commits"
 @pytest.mark.parametrize(
     ("reason", "why"),
     [
-        ("job_cancelled", "because its run was cancelled. The first 2 stopped attempts"),
+        ("job_cancelled", "because its run was cancelled. The first 2 such attempts"),
         ("superseded", "because someone else pushed. W5 looks at the new commit"),
+        ("checks_green", "because the required checks are green now. If no review starts, add the"),
     ],
 )
 def test_w5_says_that_a_stopped_fix_does_not_count(tmp_path: Path, reason: str, why: str) -> None:
@@ -4813,7 +4814,7 @@ def test_w5_says_that_a_stopped_fix_does_not_count(tmp_path: Path, reason: str, 
     assert "--worker-outcome cancelled --job-status cancelled" in calls[0]
     # Nobody has to take over.
     assert len(calls) == 2
-    assert f"--body {MARKER_TEST_FIX_INTERRUPTED}\nThis CI fix was stopped" in calls[1]
+    assert f"--body {MARKER_TEST_FIX_INTERRUPTED}\nThis CI fix ended before" in calls[1]
     assert why in calls[1]
     assert _added(calls) == []
 
@@ -4847,10 +4848,11 @@ def test_w5_worker_stops_when_somebody_else_pushes() -> None:
     (worker,) = [s for s in steps if s.get("id") == "worker"]
     assert worker["with"]["stop-on-push-to-pr"] == "${{ steps.pr.outputs.pr_number }}"
     assert worker["with"]["head-sha"] == "${{ steps.preflight.outputs.head_sha }}"
+    assert worker["with"]["stop-on-green-checks"] == "true"
     prompt = (REPO_ROOT / worker["with"]["prompt-file"]).read_text(encoding="utf-8")
     assert "Do not pull, rebase or force-push" in prompt
     # Nobody else asked for it: a push during a review or a W3 round has rules of its own.
-    others = [path for path in WORKFLOWS_DIR.glob("*.yml") if "stop-on-push" in path.read_text()]
+    others = [path for path in WORKFLOWS_DIR.glob("*.yml") if "stop-on-" in path.read_text()]
     assert [path.name for path in others] == ["reusable-ci-review-gate.yml"]
 
 

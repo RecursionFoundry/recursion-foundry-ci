@@ -120,17 +120,24 @@ follows holds for releases after v0.4.0.
 - **A push ends what is outdated.** A run that waits for checks stops within about a
   minute after a push. A CI fix stops if somebody other than the worker has pushed; the
   worker's commits are recognised by their committer email
-  (`[bots].commit_author_email`). The new commit gets its own run. The check uses the
-  agent's App token, which expires after an hour. After that, the agent runs on until it
-  is done or times out, but cannot push any more either.
+  (`[bots].commit_author_email`). The new commit gets its own run.
+- **Green checks end a fix too.** If somebody re-runs a flaky check and all required checks
+  turn green before the worker has pushed, the fix stops within about a minute, and the
+  W5 run that waits requests the review. A workflow that starts no W5 run leaves none
+  waiting: then add `ai-review-requested`.
+- **`needs-human` after a fix** means that a required check of the PR's current commit has
+  failed, and the worker failed or pushed nothing. If the checks are green, still running or
+  missing by then, W5 leaves the PR to their next result, or to W6.
 - **A fix that was stopped before it pushed anything** does not count toward
-  `limits.ci_fix_retries`, whether somebody pushed or the run was cancelled. W5 says so
-  on the PR. At most `ci_fix_retries` stopped fixes are free, so W5 never starts more than
-  twice that number per PR. If the runner was lost, the fix counts.
+  `limits.ci_fix_retries`, whether somebody pushed, the checks turned green or the run was
+  cancelled. W5 says so on the PR. At most `ci_fix_retries` stopped fixes are free, so W5
+  never starts more than twice that number per PR. If the runner was lost, the fix counts.
 - **To stop W5 on a PR,** add `needs-human` first, then cancel the run. If you only cancel,
   a waiting run or the next CI event starts another fix.
-- **Limit:** after its push, a worker that goes on working holds back the W5 run for its new
-  commit until it ends.
+- **Limits:** after its push, a worker that goes on working holds back the W5 run for its new
+  commit until it ends. W5 looks for pushes and green checks with the agent's App token,
+  which expires after an hour. After that, the agent runs on until it is done or times out,
+  but cannot push any more either.
 
 With `cancel-in-progress: true`, as in the example callers up to v0.4.0, each new CI
 event cancels a running fix. The rest applies there too, so the PR no longer gets
@@ -433,10 +440,10 @@ Authentication for GitHub API commands reads `GH_TOKEN` (fallback: `GITHUB_TOKEN
 | `decide-pr-body` | `--issue <N>` `[--worker-outcome <str>]` `[--repo owner/name]` | Computes W1 PR body (`Part of #N` vs `Closes #N`), authenticating `<!-- ai-deferred-workflows -->` strictly against the worker's identity in the tracker: `bots.worker_login` (GitHub), `[linear].worker_author_name` or `[jira].worker_author_id`. |
 | `decide-no-verdict` | `--pr <N> --head-sha <sha>` `[--primary-exit-code <int>]` `[--after-review-id <id>]` `[--in-job-retry-attempted]` `[--retry-token-available]` `[--no-worker-app]` `[--repo owner/name]` | Computes W2 two-tier recovery action (`none`, `in_job_retry`, `retrigger`, `escalate`, `fail_no_token`). `--after-review-id` ignores verdicts up to that id; if empty, no verdict counts. With `--no-worker-app` it never returns `retrigger` or `fail_no_token`. |
 | `decide-noop-round` | `--pr <N> --before-sha <sha> --reviewer <login>` `[--repo owner/name]` | Computes W3 no-op bot round recovery (`none`, `reclaim`, `stall_escalate`) using live PR head, labels, and check-runs. |
-| `decide-ci-gate` | `--pr <N> --preflight-proceed <bool> --preflight-head-sha <sha> --preflight-labels <json>` `[--run-sha <sha>]` `[--workflow-id <id>]` `[--preflight-reason <str>]` `[--preflight-fixes-allowed <bool>]` `[--repo owner/name]` | Computes the W5 gate decision after a completed `workflow_run`: eligibility to act on this run, label flags, and `ai-approved` staleness state. If `--run-sha` is an older commit, `--workflow-id` (after v0.4.0) makes it act on the head anyway, unless that workflow is still running there. For review-only PRs, and then also after CI of an older commit, also `awaiting_fix`: the bot requested changes on this head and no newer review was requested or started. |
+| `decide-ci-gate` | `--pr <N> --preflight-proceed <bool> --preflight-head-sha <sha> --preflight-labels <json>` `[--run-sha <sha>]` `[--workflow-id <id>]` `[--preflight-reason <str>]` `[--preflight-fixes-allowed <bool>]` `[--repo owner/name]` | Computes the W5 gate decision after a completed `workflow_run`: eligibility to act on this run, label flags, and `ai-approved` staleness state. If `--run-sha` is an older commit, `--workflow-id` (after v0.4.0) makes it act on the head anyway, unless that workflow is still running there. For review-only PRs, and then also after CI of an older commit, also `awaiting_fix`: the bot requested changes on this head and no newer review was requested or started. After CI of an older commit also `already_approved`: the bot's last verdict approves this head. |
 | `decide-ci-budget` | `--pr <N>` `[--repo owner/name]` | Decides the W5 pre-fix remediation budget (`run_fix` vs `escalate`) from `limits.ci_fix_retries` and prior `<!-- ai-test-fix-attempt -->` markers. After v0.4.0, up to `ci_fix_retries` `<!-- ai-test-fix-interrupted -->` markers are subtracted. |
-| `decide-ci-post-run` | `--pr <N> --before-sha <sha> --worker-outcome <outcome>` `[--job-status <status>]` `[--repo owner/name]` | Decides W5 post-fix escalation when the CI-fix worker failed or pushed no commits (budget/unchanged-SHA handling). After v0.4.0, returns `interrupted` instead if somebody else pushed, or the job was cancelled (`--job-status`), before the worker pushed anything. |
-| `wait-for-push` | `--pr <N> --head-sha <sha>` `[--repo owner/name]` | After v0.4.0. Waits until somebody other than the worker has pushed to the PR, then exits `0`. `run-agent` stops the W5 agent with it. |
+| `decide-ci-post-run` | `--pr <N> --before-sha <sha> --worker-outcome <outcome>` `[--job-status <status>]` `[--repo owner/name]` | Decides W5 post-fix escalation when the CI-fix worker failed or pushed no commits (budget/unchanged-SHA handling). After v0.4.0, returns `interrupted` instead if somebody else pushed, the job was cancelled (`--job-status`), or the checks turned green, before the worker pushed anything. Escalates only if a required check of the head has failed. |
+| `wait-for-push` | `--pr <N> --head-sha <sha>` `[--or-green]` `[--repo owner/name]` | After v0.4.0. Waits until somebody other than the worker has pushed to the PR, then exits `0`. With `--or-green`, also once the required checks of `--head-sha` are green, unless the worker has pushed. `run-agent` stops the W5 agent with it. |
 | `watchdog-scan` | `[--dry-run]` `[--repo owner/name]` | Runs W6 flag-only scan over open PRs admitted by `[pr_admission]`; posts `needs-human`, evidence comment, and HITL notification unless `--dry-run`. On a Linear or Jira backend, additionally mirrors the needs-human outcome to the linked tracker issue (fail-loud on mirror failure) and runs the orphan sweep: `ai_pr`-claimed issues whose branch has **no open, merged, or closed PR** are re-qualified (restore the backend's `state_ready` — `[linear].state_ready` / `[jira].state_ready` — when needed, re-apply the ready label, marker comment, remove `ai_pr`); repeat detections, closed-PR situations, blocking labels, prior escalations, and non-dispatchable states escalate to needs-human instead. Fails loudly (`exit 1`) if every PR fetch errors or any mutation fails. |
 | `render-prompt` | `--template <path>` `[--allow VAR]...` `[--require VAR]...` `[--var KEY=VAL]...` `[--output <path>]` | Strict single-pass allowlisted `${VAR}` prompt rendering (falls back to process env for `--var`). |
 | `hitl-notify` | `<message>` `[--backend <name>]` `[--repo owner/name]` `[--issue <N>]` `[--target-url <url>]` | Sends a one-way notification via `github_comment`, `slack`, `telegram`, `webhook`, or `noop`. |
