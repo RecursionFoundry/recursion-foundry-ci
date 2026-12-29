@@ -39,10 +39,11 @@ jobs:
     concurrency:
       # Key on the PR branch (not workflow_run.id): two CI completions for the same
       # branch must never produce two concurrent CI-fix workers racing on one branch.
-      # cancel-in-progress cancels a stale in-flight remediation when a newer CI run
-      # for the same branch completes.
+      # A new run waits for the current one, so that no CI event cancels a CI fix. Of
+      # several waiting runs GitHub keeps the newest. That one is enough, because each
+      # run acts on the PR's current commit, whichever commit started it.
       group: ci-review-gate-${{ github.event.workflow_run.head_branch }}
-      cancel-in-progress: true
+      cancel-in-progress: false
     uses: ./.github/workflows/reusable-ci-review-gate.yml
     with:
       control-plane-ref: ${{ github.event.repository.default_branch }}

@@ -15,7 +15,9 @@ from recursion_foundry_ci.markers import (
     MARKER_REVIEW_ESCALATED,
     MARKER_TEST_FIX_ATTEMPT,
     MARKER_TEST_FIX_ESCALATED,
+    MARKER_TEST_FIX_INTERRUPTED,
 )
+from recursion_foundry_ci.pushes import NO_PUSHES, Pushes
 from recursion_foundry_ci.recovery import (
     JIRA_ISSUE_ID_RE,
     ci_fix_needs_scan,
@@ -627,3 +629,108 @@ def test_jira_issue_id_re_canonical_shape() -> None:
     assert not JIRA_ISSUE_ID_RE.fullmatch("PROJ-0")
     assert not JIRA_ISSUE_ID_RE.fullmatch("PROJ-007")
     assert not JIRA_ISSUE_ID_RE.fullmatch("MY-PROJ-42")
+
+
+@pytest.mark.parametrize(
+    ("started", "interrupted", "max_retries", "used", "action"),
+    [
+        (1, 1, 2, 0, "run_fix"),
+        (2, 1, 2, 1, "run_fix"),
+        (3, 1, 2, 2, "escalate"),
+        # The free ones run out: this bounds the paid runs, whatever interrupts them.
+        (3, 3, 2, 1, "run_fix"),
+        (4, 4, 2, 2, "escalate"),
+        (1, 1, 1, 0, "run_fix"),
+        (2, 2, 1, 1, "escalate"),
+        (0, 0, 0, 0, "escalate"),
+        # Somebody deleted the attempt's comment.
+        (0, 1, 2, 0, "run_fix"),
+    ],
+)
+def test_w5_interrupted_attempts_are_free_up_to_the_limit(
+    started: int, interrupted: int, max_retries: int, used: int, action: str
+) -> None:
+    comments = [
+        {"body": f"{marker}\nText", "user": {"login": ORCH}}
+        for marker, count in (
+            (MARKER_TEST_FIX_ATTEMPT, started),
+            (MARKER_TEST_FIX_INTERRUPTED, interrupted),
+        )
+        for _ in range(count)
+    ]
+    decision = decide_ci_remediation_budget(comments, max_retries)
+    assert (decision.prior_attempts, decision.action) == (used, action)
+    # Nobody else can make an attempt free.
+    spoofed = [{**c, "user": {"login": "octocat"}} for c in comments[started:]]
+    decision = decide_ci_remediation_budget(comments[:started] + spoofed, max_retries)
+    assert decision.prior_attempts == started
+
+
+BOTH = Pushes(by_worker=True, superseded=True)
+
+
+@pytest.mark.parametrize(
+    ("outcome", "pushes", "job_cancelled", "action", "reason"),
+    [
+        # Somebody else pushed: no escalation, whatever became of the worker.
+        ("failure", Pushes(superseded=True), False, "interrupted", "superseded"),
+        ("success", Pushes(superseded=True), False, "interrupted", "superseded"),
+        ("cancelled", Pushes(superseded=True), True, "interrupted", "superseded"),
+        ("failure", BOTH, False, "none", "superseded"),
+        ("cancelled", BOTH, True, "none", "superseded"),
+        # The run was cancelled.
+        ("cancelled", NO_PUSHES, True, "interrupted", "job_cancelled"),
+        ("skipped", NO_PUSHES, True, "interrupted", "job_cancelled"),
+        ("cancelled", Pushes(by_worker=True), True, "none", "job_cancelled"),
+        # The worker had ended by itself before that.
+        ("success", NO_PUSHES, True, "none", "job_cancelled"),
+        ("failure", NO_PUSHES, True, "none", "job_cancelled"),
+        # As before.
+        ("skipped", NO_PUSHES, False, "escalate", "worker_outcome:skipped"),
+        ("failure", Pushes(by_worker=True), False, "escalate", "worker_outcome:failure"),
+        ("success", Pushes(by_worker=True), False, "none", "progress_made_or_already_flagged"),
+        ("success", NO_PUSHES, False, "escalate", "unchanged_head_sha"),
+    ],
+)
+def test_w5_post_run_tells_an_interrupted_fix_from_a_failed_one(
+    sample_config: Config,
+    outcome: str,
+    pushes: Pushes,
+    job_cancelled: bool,
+    action: str,
+    reason: str,
+) -> None:
+    decision = decide_ci_remediation_post_run(
+        worker_outcome=outcome,
+        before_sha="sha1",
+        after_sha="sha1" if pushes == NO_PUSHES else "sha2",
+        live_labels=["ai-pr"],
+        comments=[],
+        config=sample_config,
+        pushes=pushes,
+        job_cancelled=job_cancelled,
+    )
+    assert (decision.action, decision.reason) == (action, reason)
+    assert decision.to_dict()["interrupted"] is (action == "interrupted")
+    assert (decision.marker == MARKER_TEST_FIX_INTERRUPTED) is (action == "interrupted")
+
+
+@pytest.mark.parametrize("outcome", ["success", "failure", "cancelled", "skipped", ""])
+@pytest.mark.parametrize("by_worker", [False, True])
+@pytest.mark.parametrize("superseded", [False, True])
+@pytest.mark.parametrize("attempts", [0, 1, 9])
+def test_a_cancelled_w5_run_never_escalates(
+    sample_config: Config, outcome: str, by_worker: bool, superseded: bool, attempts: int
+) -> None:
+    comment = {"body": MARKER_TEST_FIX_ATTEMPT, "user": {"login": ORCH}}
+    decision = decide_ci_remediation_post_run(
+        worker_outcome=outcome,
+        before_sha="sha1",
+        after_sha="sha2" if by_worker or superseded else "sha1",
+        live_labels=["ai-pr"],
+        comments=[comment] * attempts,
+        config=sample_config,
+        pushes=Pushes(by_worker=by_worker, superseded=superseded),
+        job_cancelled=True,
+    )
+    assert decision.action in ("interrupted", "none")

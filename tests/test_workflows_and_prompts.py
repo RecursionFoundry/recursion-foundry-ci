@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import re
@@ -25,7 +26,7 @@ from recursion_foundry_ci.config import (
     load_config,
     parse_config,
 )
-from recursion_foundry_ci.markers import MARKER_TEST_FIX_ATTEMPT
+from recursion_foundry_ci.markers import MARKER_TEST_FIX_ATTEMPT, MARKER_TEST_FIX_INTERRUPTED
 from recursion_foundry_ci.preflight import check_pr_preflight
 from recursion_foundry_ci.prompts import PromptRenderError, render_prompt
 from recursion_foundry_ci.recovery import decide_no_verdict_recovery
@@ -1787,7 +1788,7 @@ def test_w5_ci_review_gate_conversion_invariants() -> None:
     assert "# zizmor: ignore[dangerous-triggers]" in caller_path.read_text(encoding="utf-8")
     assert caller_job["concurrency"] == {
         "group": "ci-review-gate-${{ github.event.workflow_run.head_branch }}",
-        "cancel-in-progress": True,
+        "cancel-in-progress": False,
     }
 
     # Caller pins control-plane-ref to default branch.
@@ -2428,6 +2429,11 @@ def test_consumer_caller_templates_mirror_dogfood_caller_contracts() -> None:
             assert list(doc["jobs"]) == list(dogfood["jobs"]), f"{template_set}/{name}: job keys"
             (e_job,) = doc["jobs"].values()
             (d_job,) = dogfood["jobs"].values()
+            if name == "ci-review-gate.yml":
+                # REC-136: `false` is wrong with the reusable workflow of v0.4.0, which the
+                # examples pin. `test_w5_sequences.py` covers both values with this one.
+                cancel = e_job["concurrency"]["cancel-in-progress"]
+                d_job["concurrency"]["cancel-in-progress"] = cancel
             assert _caller_contract(e_job) == _caller_contract(d_job), (
                 f"{template_set}/{name}: caller-owned job contract drifted from "
                 f"the dogfood caller {name}"
@@ -3294,7 +3300,7 @@ SAFETY_NET = "Safety net — scan live PR files for protected-path violations"
 REQUEST_REVIEW = "Request automated review when required checks are green"
 
 
-def _eval_if(expression: str, values: dict[str, Any]) -> bool:
+def _eval_if(expression: str, values: dict[str, Any], *, cancelled: bool = False) -> bool:
     """Evaluate the subset of GitHub `if:` expressions used by W2-W5.
 
     Unknown contexts are empty strings, as on GitHub.
@@ -3318,7 +3324,7 @@ def _eval_if(expression: str, values: dict[str, Any]) -> bool:
         "format": lambda fmt, *args: fmt.format(*args),
         "fromJSON": json.loads,
         "always": lambda: True,
-        "cancelled": lambda: False,
+        "cancelled": lambda: cancelled,
         "failure": lambda: False,
     }
     return bool(eval("".join(code), scope))
@@ -3451,17 +3457,23 @@ def test_w2_refuses_a_mode_that_w3_and_w4_would_ignore(sample_config: Config) ->
     "name",
     ["reusable-address-feedback.yml", "reusable-pr-approved.yml", "reusable-ci-review-gate.yml"],
 )
-@pytest.mark.parametrize("engine", ["current", "f273e0f", "v0.2.1"])
+@pytest.mark.parametrize("engine", ["current", "v0.4.0", "f273e0f", "v0.2.1"])
 def test_preflight_step_rejects_an_older_engine(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], name: str, engine: str
 ) -> None:
     """Otherwise W3 and W5 would silently stop fixing, and W4 would not enforce admission.
 
     The examples pinned f273e0f before v0.3.0. It has no `--after-ci-fix`, which argparse
-    reports with exit code 2, as if the scan had found changes. W3 does not need it.
+    reports with exit code 2, as if the scan had found changes. W3 does not need it. W5 needs
+    `--job-status`, or it would fail only after the paid part.
     """
-    assert run_cli(["scan-protected-paths", "--help"]) == 0
-    usage = capsys.readouterr().out if engine == "current" else "--pr PR"
+    usage = "--pr PR"
+    if engine == "current":
+        for command in ("scan-protected-paths", "decide-ci-post-run"):
+            assert run_cli([command, "--help"]) == 0
+        usage = capsys.readouterr().out
+    elif engine == "v0.4.0":
+        usage = "--after-ci-fix"
     engine_output = "proceed=true" if engine == "v0.2.1" else "admitted=false\\nfixes_allowed=false"
     (step,) = [s for s in _reusable_steps(name) if s.get("id") == "preflight"]
     output = tmp_path / "out"
@@ -3481,21 +3493,33 @@ def test_preflight_step_rejects_an_older_engine(
         "USAGE": usage,
     }
     result = subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True, text=True)
-    needs_flag = name != "reusable-address-feedback.yml"
-    accepted = engine == "current" or (engine == "f273e0f" and not needs_flag)
+    accepted = (
+        engine
+        in {
+            "reusable-address-feedback.yml": ("current", "v0.4.0", "f273e0f"),
+            "reusable-pr-approved.yml": ("current", "v0.4.0"),
+            "reusable-ci-review-gate.yml": ("current",),
+        }[name]
+    )
     assert (result.returncode == 0) is accepted
     assert ("set control-plane-ref" in result.stderr) is (result.returncode != 0)
 
 
-@pytest.mark.parametrize("fixes_allowed", ["true", "false"])
-def test_w5_gate_step_passes_on_whether_fixes_are_allowed(
-    tmp_path: Path, fixes_allowed: str
+@pytest.mark.parametrize(("fixes_allowed", "head"), [("true", "sha-1"), ("false", "sha-2")])
+def test_w5_gate_step_passes_on_what_it_knows(
+    tmp_path: Path, fixes_allowed: str, head: str
 ) -> None:
-    """Without the flag, re-running CI would review a review-only commit again."""
+    """Without the first flag, re-running CI would review a review-only commit again."""
     (step,) = [
         s for s in _reusable_steps("reusable-ci-review-gate.yml") if s.get("id") == "gate-state"
     ]
-    values = {"steps.preflight.outputs.fixes_allowed": fixes_allowed}
+    values = {
+        "steps.preflight.outputs.fixes_allowed": fixes_allowed,
+        "steps.preflight.outputs.head_sha": head,
+        "steps.pr.outputs.run_sha": "sha-1",
+        "steps.pr.outputs.run_url": "https://github.com/org/repo/actions/runs/1",
+        "steps.pr.outputs.workflow_id": "7",
+    }
     env = {
         key: values.get(str(expr).removeprefix("${{ ").removesuffix(" }}"), "x")
         for key, expr in step["env"].items()
@@ -3507,11 +3531,26 @@ def test_w5_gate_step_passes_on_whether_fixes_are_allowed(
     env |= {
         "PATH": f"{tmp_path}:{os.environ['PATH']}",
         "RF_CI_CONFIG": "cfg",
-        "GITHUB_OUTPUT": "out",
+        "GITHUB_OUTPUT": str(tmp_path / "out"),
+        "GITHUB_SERVER_URL": "https://github.com",
         "GH_REPO": "org/repo",
     }
     subprocess.run(["bash", "-c", step["run"]], env=env, check=True, capture_output=True)
-    assert f"--preflight-fixes-allowed {fixes_allowed}" in log.read_text(encoding="utf-8")
+    call = log.read_text(encoding="utf-8")
+    assert f"--preflight-fixes-allowed {fixes_allowed}" in call
+    assert "--run-sha sha-1 --workflow-id 7" in call
+    # REC-136: the agent and people must not be sent to the CI run of an older commit.
+    url = {
+        "sha-1": "https://github.com/org/repo/actions/runs/1",
+        "sha-2": "https://github.com/org/repo/commit/sha-2/checks",
+    }[head]
+    assert (tmp_path / "out").read_text(encoding="utf-8") == f"run_url={url}\n"
+    used = [
+        s["env"]["RUN_URL"]
+        for s in _reusable_steps("reusable-ci-review-gate.yml")
+        if "RUN_URL" in (s.get("env") or {}) and s is not step and s.get("id") != "gate-state"
+    ]
+    assert used == ["${{ steps.gate-state.outputs.run_url }}"] * 4
 
 
 def test_w2_red_ci_comment_promises_fixes_only_where_they_happen(tmp_path: Path) -> None:
@@ -3956,8 +3995,19 @@ def _checks_json(all_green: bool, any_failed: bool) -> str:
         pytest.param(_checks_json(False, True), 1, {}, 0, [], True, id="red"),
         pytest.param(_checks_json(False, False), 1, {}, 0, ["wait"], True, id="unfinished"),
         pytest.param("", 2, {}, 0, [], False, id="outage"),
+        # The run for an older commit does the work of the one it may have replaced, unless
+        # its workflow has yet to end for the head.
         pytest.param(
-            _checks_json(False, False), 1, {"head": "new"}, 0, [], True, id="outdated-run"
+            _checks_json(False, False), 1, {"run": "old"}, 0, ["wait"], True, id="outdated-run"
+        ),
+        pytest.param(
+            _checks_json(False, False),
+            1,
+            {"run": "old", "ci": "in_progress"},
+            0,
+            [],
+            True,
+            id="outdated-run-too-early",
         ),
         pytest.param(_checks_json(False, False), 1, {"labels": []}, 0, [], True, id="not-admitted"),
         pytest.param(
@@ -4022,6 +4072,7 @@ def test_w5_waits_for_unfinished_checks_before_it_reads_the_pr(
     assert step["env"] == {
         **preflight_env,
         "RUN_SHA": "${{ steps.pr.outputs.run_sha }}",
+        "WORKFLOW_ID": "${{ steps.pr.outputs.workflow_id }}",
         "LABEL_APPROVED": "${{ steps.cfg.outputs.label_approved }}",
     }
 
@@ -4034,7 +4085,8 @@ def test_w5_waits_for_unfinished_checks_before_it_reads_the_pr(
         "commit_id": pr.get("approved"),
         "submitted_at": "2026-10-01T02:00:00Z",
     }
-    head = {"ref": "feature/x", "sha": pr.get("head", "sha-1"), "repo": {"full_name": "org/repo"}}
+    head = {"ref": "feature/x", "sha": "sha-1", "repo": {"full_name": "org/repo"}}
+    ci_run = {"workflow_id": 7, "event": "pull_request", "status": pr.get("ci", "completed")}
     pull = {
         "number": 1,
         "state": "open",
@@ -4058,9 +4110,11 @@ client = FakeGitHubClient()
 client.prs[1] = {pull!r}
 client.reviews[1] = {[review] if "approved" in pr else []!r}
 client.commits["sha-1"] = {{"commit": {{"committer": {{"date": "2026-10-01T01:00:00Z"}}}}}}
+client.workflow_runs_by_sha["sha-1"] = [{ci_run!r}]
 sys.exit(run_cli(sys.argv[1:], client=client))
 """,
         "gh": f"""#!/bin/bash
+if [ "$*" = "api repos/org/repo/pulls/1 --jq .head.sha" ]; then echo sha-1; exit; fi
 echo "$*" >> "{log}"
 exit {gh_exit_code}
 """,
@@ -4074,7 +4128,8 @@ exit {gh_exit_code}
         "RF_CI_CONFIG": config,
         "GH_REPO": "org/repo",
         "PR_NUMBER": "1",
-        "RUN_SHA": "sha-1",
+        "RUN_SHA": pr.get("run", "sha-1"),
+        "WORKFLOW_ID": "7",
         "LABEL_APPROVED": "ai-approved",
     }
     result = subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True, text=True)
@@ -4082,7 +4137,7 @@ exit {gh_exit_code}
     evaluate = f"--config {config} evaluate-checks --repo org/repo --ref sha-1"
     calls = {
         "clear": "api repos/org/repo/issues/1/labels/ai-approved --method DELETE",
-        "wait": f"{evaluate} --wait",
+        "wait": f"{evaluate} --wait --pr 1",
     }
     assert log.read_text(encoding="utf-8").splitlines() == [
         evaluate,
@@ -4727,3 +4782,92 @@ def test_readme_quickstart_config_is_valid() -> None:
     authors = authors.replace("# allowed_authors", "allowed_authors")
     for text, mode in ((admission, "same_repo"), (authors, "authors")):
         assert parse_config(tomllib.loads(f"{block}\n{text}")).pr_admission.mode == mode
+
+
+# ---------------------------------------------------------------------------
+# CI fixes that were stopped (REC-136; see also test_w5_sequences.py)
+# ---------------------------------------------------------------------------
+
+
+POST_RUN = "Escalate when CI remediation failed or pushed no commits"
+
+
+@pytest.mark.parametrize(
+    ("reason", "why"),
+    [
+        ("job_cancelled", "because its run was cancelled. The first 2 stopped attempts"),
+        ("superseded", "because someone else pushed. W5 looks at the new commit"),
+    ],
+)
+def test_w5_says_that_a_stopped_fix_does_not_count(tmp_path: Path, reason: str, why: str) -> None:
+    decision = {"escalate": False, "interrupted": True, "reason": reason, "max_retries": 2}
+    decision |= {"already_escalated": False, "marker": MARKER_TEST_FIX_INTERRUPTED}
+    calls = _run_step(
+        tmp_path,
+        "reusable-ci-review-gate.yml",
+        POST_RUN,
+        json.dumps(decision),
+        WORKER_OUTCOME="cancelled",
+        JOB_STATUS="cancelled",
+    )
+    assert "--worker-outcome cancelled --job-status cancelled" in calls[0]
+    # Nobody has to take over.
+    assert len(calls) == 2
+    assert f"--body {MARKER_TEST_FIX_INTERRUPTED}\nThis CI fix was stopped" in calls[1]
+    assert why in calls[1]
+    assert _added(calls) == []
+
+
+def test_w5_post_run_step_leaves_no_mark_after_progress(tmp_path: Path) -> None:
+    decision = {"escalate": False, "interrupted": False, "reason": "x", "marker": ""}
+    calls = _run_step(tmp_path, "reusable-ci-review-gate.yml", POST_RUN, json.dumps(decision))
+    assert len(calls) == 1
+
+
+def test_w5_post_run_step_also_runs_after_a_cancellation() -> None:
+    (step,) = [
+        s for s in _reusable_steps("reusable-ci-review-gate.yml") if s.get("name") == POST_RUN
+    ]
+    assert step["env"]["JOB_STATUS"] == "${{ job.status }}"
+    assert step["env"]["GH_TOKEN"] == "${{ secrets.GITHUB_TOKEN }}"
+    fixing = {
+        "steps.gate-state.outputs.process_ci": "true",
+        "steps.ci.outputs.all_green": "false",
+        "steps.budget.outputs.run_fix": "true",
+    }
+    started = {**fixing, "steps.attempt.outcome": "success"}
+    assert _eval_if(step["if"], started) and _eval_if(step["if"], started, cancelled=True)
+    # Without an attempt, there is nothing to give back.
+    assert _eval_if(step["if"], fixing) and not _eval_if(step["if"], fixing, cancelled=True)
+    assert not _eval_if(step["if"], {"steps.attempt.outcome": "success"}, cancelled=True)
+
+
+def test_w5_worker_stops_when_somebody_else_pushes() -> None:
+    steps = _reusable_steps("reusable-ci-review-gate.yml")
+    (worker,) = [s for s in steps if s.get("id") == "worker"]
+    assert worker["with"]["stop-on-push-to-pr"] == "${{ steps.pr.outputs.pr_number }}"
+    assert worker["with"]["head-sha"] == "${{ steps.preflight.outputs.head_sha }}"
+    prompt = (REPO_ROOT / worker["with"]["prompt-file"]).read_text(encoding="utf-8")
+    assert "Do not pull, rebase or force-push" in prompt
+    # Nobody else asked for it: a push during a review or a W3 round has rules of its own.
+    others = [path for path in WORKFLOWS_DIR.glob("*.yml") if "stop-on-push" in path.read_text()]
+    assert [path.name for path in others] == ["reusable-ci-review-gate.yml"]
+
+
+def test_w5_writes_nothing_but_the_comment_after_a_cancellation() -> None:
+    """Somebody who cancels a run must not get `needs-human` or a review for it."""
+    may_run = []
+    for step in _reusable_steps("reusable-ci-review-gate.yml"):
+        script, expression = str(step.get("run")), str(step.get("if") or "")
+        writes = "gh api" in script or "gh pr" in script or "hitl-notify" in script
+        # GitHub adds `success()` to any condition without one of these.
+        if not writes or not re.search(r"\b(always|cancelled|failure)\(", expression):
+            continue
+        names = sorted(set(re.findall(r"steps\.[\w.-]+", expression)))
+        states = itertools.product(["true", "false", "success", "cancelled", ""], repeat=len(names))
+        if any(
+            _eval_if(expression, dict(zip(names, s, strict=True)), cancelled=True) for s in states
+        ):
+            may_run.append(step["name"])
+    # `test_a_cancelled_w5_run_never_escalates` covers what this one decides.
+    assert may_run == [POST_RUN]

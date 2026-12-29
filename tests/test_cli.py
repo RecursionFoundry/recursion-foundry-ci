@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import io
 import json
 import re
@@ -10,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from recursion_foundry_ci.checks import wait_for_checks
 from recursion_foundry_ci.cli import run_cli, write_github_outputs
 from recursion_foundry_ci.config import load_config
 from recursion_foundry_ci.github import GitHubAPIError
@@ -607,7 +609,10 @@ def test_cli_w5_ci_gate_budget_and_post_run_subcommands(
     assert post_data["escalate"] is True
     assert post_data["reason"] == "unchanged_head_sha"
 
-    # decide-ci-post-run: head moved -> no escalation
+    # decide-ci-post-run: the worker pushed -> no escalation
+    worker = load_config(Path(DOGFOOD_CFG)).bots.commit_author_email
+    commit = {"sha": "sha-new", "commit": {"committer": {"email": worker}}}
+    fake_client.compares["sha-old", "sha-new"] = {"commits": [commit]}
     code, out, err = _invoke(
         [
             "--config",
@@ -3488,3 +3493,124 @@ def test_cli_validate_config_warnings_leave_outputs_unchanged(
     assert stderr.count("\n") == 1
     assert set(json.loads(stdout)) == {"valid", "config"}
     assert "warning" not in outputs.lower()
+
+
+@pytest.mark.parametrize(
+    ("run_sha", "workflow", "event", "status", "acts"),
+    [
+        ("sha-old", 7, "pull_request", "completed", True),
+        # Its end starts W5 again.
+        ("sha-old", 7, "pull_request", "in_progress", False),
+        ("sha-old", 7, "pull_request", "queued", False),
+        # The end of these does not, as far as W5 knows.
+        ("sha-old", 7, "push", "in_progress", True),
+        ("sha-old", 8, "pull_request", "in_progress", True),
+        ("sha-old", None, "", "", True),
+        ("sha-new", 7, "pull_request", "in_progress", True),
+    ],
+)
+def test_ci_gate_acts_on_the_head_after_ci_of_an_older_commit(
+    fake_client: FakeGitHubClient,
+    run_sha: str,
+    workflow: int | None,
+    event: str,
+    status: str,
+    acts: bool,
+) -> None:
+    """REC-136: that run may have cancelled or replaced the one for the head."""
+    if workflow:
+        run = {"workflow_id": workflow, "event": event, "status": status}
+        fake_client.workflow_runs_by_sha["sha-new"] = [run]
+    args = ["--config", DOGFOOD_CFG, "decide-ci-gate", "--repo", "org/repo", "--pr", "5"]
+    args += ["--run-sha", run_sha, "--preflight-proceed", "true"]
+    args += ["--preflight-head-sha", "sha-new", "--preflight-labels", "[]"]
+    code, out, err = _invoke([*args, "--workflow-id", "7"], client=fake_client)
+    assert code == 0, err
+    gate = json.loads(out)
+    assert gate["process_ci"] is acts and gate["stale_run"] is not acts
+    # An older workflow file passes no workflow, and expects the old answer.
+    code, out, err = _invoke(args, client=fake_client)
+    assert code == 0 and json.loads(out)["process_ci"] is (run_sha == "sha-new")
+
+
+@pytest.mark.parametrize(
+    ("run_sha", "fixes_allowed", "awaiting_fix"),
+    [
+        ("sha-new", "true", False),
+        ("sha-old", "true", True),
+        # A review-only PR never gets the same review twice.
+        ("sha-new", "false", True),
+        ("sha-old", "false", True),
+    ],
+)
+def test_ci_of_an_older_commit_starts_no_second_review(
+    fake_client: FakeGitHubClient, run_sha: str, fixes_allowed: str, awaiting_fix: bool
+) -> None:
+    """W3 may still be working on the review of the head."""
+    fake_client.reviews[5] = [
+        {
+            "id": 1,
+            "user": {"login": load_config(Path(DOGFOOD_CFG)).bots.reviewer_login},
+            "state": "CHANGES_REQUESTED",
+            "commit_id": "sha-new",
+            "submitted_at": "2026-10-01T01:00:00Z",
+        }
+    ]
+    args = ["--config", DOGFOOD_CFG, "decide-ci-gate", "--repo", "org/repo", "--pr", "5"]
+    args += ["--run-sha", run_sha, "--workflow-id", "7", "--preflight-proceed", "true"]
+    args += ["--preflight-head-sha", "sha-new", "--preflight-labels", "[]"]
+    args += ["--preflight-fixes-allowed", fixes_allowed]
+    code, out, err = _invoke(args, client=fake_client)
+    assert code == 0, err
+    assert json.loads(out)["awaiting_fix"] is awaiting_fix
+
+
+@pytest.mark.parametrize(
+    ("status", "email", "expected"),
+    [
+        ("cancelled", None, "interrupted"),
+        ("success", None, "escalate"),
+        ("success", "octocat@example.com", "interrupted"),
+    ],
+)
+def test_ci_post_run_reads_the_job_status_and_the_pushes(
+    fake_client: FakeGitHubClient, status: str, email: str | None, expected: str
+) -> None:
+    fake_client.prs[5] = {"labels": [], "head": {"sha": "new" if email else "old"}}
+    commit = {"sha": "new", "commit": {"committer": {"email": email}}}
+    fake_client.compares["old", "new"] = {"commits": [commit]}
+    args = ["--config", DOGFOOD_CFG, "decide-ci-post-run", "--repo", "org/repo", "--pr", "5"]
+    args += ["--before-sha", "old", "--worker-outcome", "cancelled", "--job-status", status]
+    code, out, err = _invoke(args, client=fake_client)
+    assert code == 0, err
+    assert json.loads(out)["action"] == expected
+
+
+def test_wait_for_push_and_the_wait_for_checks_end_after_a_push(
+    fake_client: FakeGitHubClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_client.prs[5] = {"head": {"sha": "new"}}
+    commit = {"sha": "new", "commit": {"committer": {"email": "octocat@example.com"}}}
+    fake_client.compares["old", "new"] = {"commits": [commit]}
+    args = ["--config", DOGFOOD_CFG, "wait-for-push", "--repo", "org/repo", "--pr", "5"]
+    code, out, err = _invoke([*args, "--head-sha", "old"], client=fake_client)
+    assert code == 0, err
+    assert json.loads(out) == {"head_sha": "new"}
+
+    now = [0.0]
+    fake_time = functools.partial(
+        wait_for_checks,
+        monotonic=lambda: now[0],
+        sleep=lambda seconds: now.__setitem__(0, now[0] + seconds),
+    )
+    monkeypatch.setattr("recursion_foundry_ci.cli.wait_for_checks", fake_time)
+    args = ["--config", DOGFOOD_CFG, "evaluate-checks", "--repo", "org/repo", "--wait"]
+
+    def waited(*more: str) -> float:
+        now[0] = 0.0
+        assert _invoke([*args, *more], client=fake_client)[0] == 1
+        return now[0]
+
+    assert waited("--ref", "old", "--pr", "5") == 60
+    assert waited("--ref", "new", "--pr", "5") == 1800
+    assert waited("--ref", "old") == 1800

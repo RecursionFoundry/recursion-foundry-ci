@@ -883,3 +883,70 @@ def test_wait_survives_a_short_outage(
         with pytest.raises(GitHubAPIError):
             wait()
         assert now[0] == (20 if status_code == 502 else 0)
+
+
+@pytest.mark.parametrize(
+    ("conclusion", "outdated_after", "ends_at", "polls"),
+    [
+        # Looks once a minute, not each time it reads the checks.
+        ("", 70, 120, [60, 120]),
+        ("", 10_000, 300, [60, 120, 180, 240, 300]),
+        # A result counts more than a push in the same moment.
+        ("success", 0, 0, []),
+    ],
+)
+def test_wait_for_checks_ends_when_nobody_needs_the_result(
+    fake_client: FakeGitHubClient,
+    conclusion: str,
+    outdated_after: int,
+    ends_at: int,
+    polls: list[int],
+) -> None:
+    run = _run(1, conclusion) if conclusion else {"name": "Tests", "status": "in_progress"}
+    fake_client.check_runs["sha"] = [run]
+    config = ChecksConfig(required=("Tests",), poll_interval_seconds=15, poll_timeout_seconds=300)
+    now = [0.0]
+    asked: list[float] = []
+
+    def is_outdated() -> bool:
+        asked.append(now[0])
+        return now[0] >= outdated_after
+
+    result = wait_for_checks(
+        fake_client,
+        "org/repo",
+        "sha",
+        config,
+        is_outdated=is_outdated,
+        monotonic=lambda: now[0],
+        sleep=lambda seconds: now.__setitem__(0, now[0] + seconds),
+    )
+    assert now[0] == ends_at and asked == polls
+    assert result.all_green is bool(conclusion)
+    assert result.timed_out is (ends_at == 300)
+
+
+def test_wait_for_checks_survives_an_outage_while_it_looks_for_a_push(
+    fake_client: FakeGitHubClient,
+) -> None:
+    fake_client.check_runs["sha"] = [{"name": "Tests", "status": "in_progress"}]
+    config = ChecksConfig(required=("Tests",), poll_interval_seconds=15, poll_timeout_seconds=300)
+    now = [0.0]
+    answers: list[Any] = [GitHubAPIError("down", status_code=502), True]
+
+    def is_outdated() -> bool:
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return bool(answer)
+
+    wait_for_checks(
+        fake_client,
+        "org/repo",
+        "sha",
+        config,
+        is_outdated=is_outdated,
+        monotonic=lambda: now[0],
+        sleep=lambda seconds: now.__setitem__(0, now[0] + seconds),
+    )
+    assert now[0] == 120 and not answers

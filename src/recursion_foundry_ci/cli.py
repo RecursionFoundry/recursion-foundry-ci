@@ -50,6 +50,7 @@ from recursion_foundry_ci.protected_paths import (
     scan_compare_protected_paths,
     scan_pr_protected_paths,
 )
+from recursion_foundry_ci.pushes import pr_head_sha, read_pushes, wait_for_push
 from recursion_foundry_ci.recovery import (
     JIRA_ISSUE_ID_RE,
     LINEAR_ISSUE_ID_RE,
@@ -456,6 +457,12 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Poll until all required checks pass, any fails, or timeout expires.",
     )
+    p_checks.add_argument(
+        "--pr",
+        type=int,
+        default=None,
+        help="With --wait: also stop once --ref is no longer the head of this pull request.",
+    )
 
     # 6. review-state
     p_rev = sub.add_parser(
@@ -555,6 +562,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p_gate.add_argument("--pr", type=int, required=True, help="Pull request number.")
     p_gate.add_argument("--run-sha", default="", help="Head SHA of the completed CI workflow_run.")
     p_gate.add_argument(
+        "--workflow-id",
+        type=int,
+        default=None,
+        help=(
+            "Workflow of the completed CI run. If --run-sha is an older commit, act on the "
+            "PR's head anyway, unless this workflow is still running there."
+        ),
+    )
+    p_gate.add_argument(
         "--preflight-proceed",
         required=True,
         help="Preflight proceed flag ('true' or 'false').",
@@ -593,6 +609,20 @@ def _build_parser() -> argparse.ArgumentParser:
         required=True,
         help="Worker step outcome ('success', 'failure', 'cancelled', etc.).",
     )
+    p_post.add_argument(
+        "--job-status",
+        default="",
+        help="`job.status` of the fix run; 'cancelled' if somebody or something cancelled it.",
+    )
+
+    # 9e. wait-for-push
+    p_push = sub.add_parser(
+        "wait-for-push",
+        help="Wait until somebody other than the worker pushes to a pull request.",
+    )
+    p_push.add_argument("--repo", default=None, help="Repository owner/name.")
+    p_push.add_argument("--pr", type=int, required=True, help="Pull request number.")
+    p_push.add_argument("--head-sha", required=True, help="Head SHA the worker started from.")
 
     # 10. watchdog-scan
     p_wd = sub.add_parser(
@@ -1162,7 +1192,17 @@ def run_cli(
             gh = get_client()
             try:
                 if args.wait:
-                    eval_res = wait_for_checks(gh, repo, args.ref, config.checks)
+                    eval_res = wait_for_checks(
+                        gh,
+                        repo,
+                        args.ref,
+                        config.checks,
+                        is_outdated=(
+                            None
+                            if args.pr is None
+                            else lambda: pr_head_sha(gh.get_pull_request(repo, args.pr)) != args.ref
+                        ),
+                    )
                 else:
                     eval_res = evaluate_checks_live(gh, repo, args.ref, config.checks)
             except GitHubAPIError as exc:
@@ -1352,7 +1392,21 @@ def run_cli(
             label_set = {str(lbl) for lbl in raw_labels}
             run_sha = args.run_sha.strip()
             preflight_head_sha = args.preflight_head_sha.strip()
-            stale_run = bool(run_sha) and run_sha != preflight_head_sha
+            is_outdated = bool(run_sha) and run_sha != preflight_head_sha
+            # The run for an older commit may have cancelled or replaced the one for the
+            # head, so it does that one's work. If the same workflow has yet to end for the
+            # head, that starts W5 again, and there is nothing to do before.
+            stale_run = is_outdated and (
+                args.workflow_id is None
+                or any(
+                    run.get("workflow_id") == args.workflow_id
+                    and run.get("event") == "pull_request"
+                    and run.get("status") != "completed"
+                    for run in get_client().list_workflow_runs(
+                        repo, head_sha=preflight_head_sha, per_page=100
+                    )
+                )
+            )
 
             has_approved = config.labels.approved in label_set
             has_pending = config.labels.review_pending in label_set
@@ -1382,9 +1436,12 @@ def run_cli(
             )
 
             # W3 and W5 push nothing to a review-only PR, so the same commit would
-            # get the same review again whenever someone re-runs CI.
+            # get the same review again whenever someone re-runs CI. On any PR, the end of
+            # CI for an older commit is no reason to review the head again.
             awaiting_fix = False
-            if process_ci and args.preflight_fixes_allowed.strip().lower() == "false":
+            if process_ci and (
+                is_outdated or args.preflight_fixes_allowed.strip().lower() == "false"
+            ):
                 gh = get_client()
                 awaiting_fix = awaits_fix_for_head(
                     gh.list_pr_reviews(repo, args.pr),
@@ -1416,7 +1473,7 @@ def run_cli(
             repo = _resolve_repo(args.repo)
             gh = get_client()
             pr_obj = gh.get_pull_request(repo, args.pr)
-            after_sha = str(pr_obj.get("headRefOid") or (pr_obj.get("head") or {}).get("sha") or "")
+            after_sha = pr_head_sha(pr_obj)
             comments = gh.list_issue_comments(repo, args.pr)
             decision = decide_ci_remediation_post_run(
                 worker_outcome=args.worker_outcome,
@@ -1425,8 +1482,16 @@ def run_cli(
                 live_labels=extract_label_names(pr_obj, config.labels),
                 comments=comments,
                 config=config,
+                pushes=read_pushes(gh, repo, args.before_sha, after_sha, config),
+                job_cancelled=args.job_status.strip().lower() == "cancelled",
             )
             _emit_json(decision.to_dict(), stdout=out, github_output=args.github_output)
+            return 0
+
+        if args.command == "wait-for-push":
+            repo = _resolve_repo(args.repo)
+            new_head = wait_for_push(get_client(), repo, args.pr, args.head_sha, config)
+            _emit_json({"head_sha": new_head}, stdout=out, github_output=args.github_output)
             return 0
 
         if args.command == "watchdog-scan":
