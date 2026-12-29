@@ -133,13 +133,27 @@ uvx --from ../recursion-foundry-ci rf-ci validate-config
 
 Without `uv`: `pip install ../recursion-foundry-ci`, then `rf-ci validate-config`.
 
-**4. Choose the model.** The built-in OpenCode configuration knows one model, `litellm/glm-5.3-flash`. If your endpoint serves it under the name `glm-5.3-flash`, skip this step. For another model, copy the whole folder. This overwrites files of the same name, so do not repeat it after your changes:
+**4. Choose the model.** Skip this step unless one of these is true:
+
+- **Your workflows pin v0.3.0**, as the copied files do today, and your model is not `glm-5.3-flash`. v0.3.0 knows only that model. Newer releases accept any model of your endpoint.
+- **Your model has a context window under 200,000 tokens, or allows fewer than 32,000 output tokens.** OpenCode assumes these limits for every model, and your endpoint may reject its requests.
+- **Your repository already has an `.opencode/` folder.** It replaces the built-in one, including the reviewer's instructions.
+
+In these cases, copy the whole folder. This overwrites files of the same name, so do not repeat it after your changes:
 
 ```bash
 cp -r ../recursion-foundry-ci/.opencode .
 ```
 
-In `.opencode/opencode.ci.template.json`, replace `glm-5.3-flash` under `models` with the model name your endpoint uses. Keep the other files: your folder replaces the built-in one, including the reviewer's instructions. If your repository already has an `.opencode/` folder, you need this step too: add `agents/`, `skills/pr-review/` and the template to it.
+In `.opencode/opencode.ci.template.json`, replace `glm-5.3-flash` under `models` with the model name your endpoint uses. If its limits are lower, add them:
+
+```json
+"models": {
+  "<your model>": { "limit": { "context": 128000, "output": 16384 } }
+}
+```
+
+Keep the other files, because your folder replaces the built-in one as a whole.
 
 **5. Set the secrets, variables and labels.**
 
@@ -353,9 +367,9 @@ The full schema — including `[labels]`, `[bots]`, `[tracker]`/`[linear]`/`[jir
 When using the OpenCode runtime (`AGENT_RUNTIME = "opencode"`, the default), the agent's OpenCode configuration is rendered from the trusted control-plane template `.opencode/opencode.ci.template.json` (`LLM_BASE_URL` / `LLM_API_KEY` supply the gateway endpoint and key). Two constraints learned during production bring-up:
 
 - **Use a non-reserved provider id.** `openai-compatible` is an OpenCode-reserved id and yields an **empty model registry**; register your OpenAI-compatible gateway under a custom id such as `litellm`.
-- **Declare gateway models explicitly.** Runtime `/models` discovery is unreliable in clean CI environments (it only works locally when your maintainer auth state masks the gap), so list every model in the template's `providers.<id>.models` block.
+- **Gateway models must be declared.** Runtime `/models` discovery is unreliable in clean CI environments (it only works locally when your maintainer auth state masks the gap). Releases after v0.3.0 declare the model that `AGENT_MODEL` / `REVIEWER_MODEL` names, if the template has its provider. With v0.3.0, list it in the template's `providers.<id>.models` block. That block is also the place for a model's `limit`: without one, OpenCode assumes 200,000 tokens of context and 32,000 of output.
 
-`AGENT_MODEL` / `REVIEWER_MODEL` must then reference models provider-prefixed, e.g. `litellm/glm-5.3-flash`. Both behaviors are covered by template invariant tests in `tests/`.
+`AGENT_MODEL` / `REVIEWER_MODEL` must reference models provider-prefixed, e.g. `litellm/glm-5.3-flash`. Always set them: without a model, OpenCode chooses one itself, which may be a hosted model instead of one from your endpoint. Tests in `tests/` cover the provider id and the declaration.
 
 ---
 

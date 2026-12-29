@@ -393,6 +393,7 @@ runs:
         CP_DIR: ${{ steps.paths.outputs.control_plane_dir }}
         AGENT_NAME: ${{ inputs.agent }}
         INPUT_OPENCODE_VERSION: ${{ inputs.opencode-version }}
+        MODEL: ${{ inputs.model }}
       run: |
         set -euo pipefail
         VERSION="$(printf '%s' "$INPUT_OPENCODE_VERSION" | tr -d '[:space:]')"
@@ -425,8 +426,18 @@ runs:
             --allow DEFAULT_AGENT \
             --require DEFAULT_AGENT \
             --var "DEFAULT_AGENT=${AGENT_NAME}")"
-          # Validate strict JSON before exporting
-          COMPACT_CFG="$(python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin), separators=(",", ":")))' <<< "$RENDERED_CFG")"
+          # Validate strict JSON before exporting. OpenCode refuses a model that its
+          # provider does not declare, so declare the requested one. Its reference is
+          # <provider>/<model>[#variant], and the model may contain more slashes.
+          COMPACT_CFG="$(python3 -c '
+        import json, os, sys
+        config = json.load(sys.stdin)
+        provider, _, model = os.environ.get("MODEL", "").partition("/")
+        model = model.partition("#")[0]
+        if model and provider in config.get("providers", {}):
+            config["providers"][provider].setdefault("models", {}).setdefault(model, {})
+        print(json.dumps(config, separators=(",", ":")))
+        ' <<< "$RENDERED_CFG")"
           DELIM="RF_CI_OC_CFG_$(python3 -c 'import secrets; print(secrets.token_hex(8))')"
           {
             printf 'OPENCODE_CONFIG_CONTENT<<%s\n' "$DELIM"

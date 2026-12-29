@@ -330,6 +330,8 @@ def test_run_agent_cross_repo_fallback_structural_invariants() -> None:
     opencode_step = _get_step(doc, "Prepare OpenCode runtime config")
     opencode_env = opencode_step["env"]
     assert opencode_env["INPUT_OPENCODE_VERSION"] == "${{ inputs.opencode-version }}"
+    assert opencode_env["MODEL"] == "${{ inputs.model }}"
+    assert opencode_step["if"] == "${{ inputs.runtime == 'opencode' }}"
     opencode_run = str(opencode_step["run"])
     assert "${GITHUB_ACTION_PATH}/../../opencode-version" in opencode_run
     assert "${GITHUB_ACTION_PATH}/../../../.opencode/opencode.ci.template.json" in opencode_run
@@ -955,3 +957,92 @@ def test_run_agent_prepare_opencode_config_precedence_and_fail_closed(tmp_path: 
     )
     assert res_fail.returncode != 0
     assert "Missing pinned OpenCode version" in res_fail.stderr
+
+
+def _rendered_opencode_config(
+    tmp_path: Path, model: str, template: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Run the real step for `model`. Without `template`, it uses the built-in one."""
+    cp_dir = tmp_path / "cp"
+    (cp_dir / ".opencode").mkdir(parents=True)
+    if template is not None:
+        (cp_dir / ".opencode" / "opencode.ci.template.json").write_text(
+            json.dumps(template), encoding="utf-8"
+        )
+    gh_env = tmp_path / "gh_env"
+    result = _run_action_step(
+        "Prepare OpenCode runtime config",
+        env_overrides={
+            "CP_DIR": str(cp_dir),
+            "AGENT_NAME": "reviewer",
+            "INPUT_OPENCODE_VERSION": "",
+            "MODEL": model,
+            "GITHUB_ACTION_PATH": str(ACTIONS_DIR / "run-agent"),
+            "GITHUB_OUTPUT": str(tmp_path / "gh_out"),
+            "GITHUB_ENV": str(gh_env),
+        },
+        cwd=tmp_path,
+    )
+    assert result.returncode == 0, result.stderr
+    # One variable and nothing else, whatever the model name contains.
+    first, config, last = gh_env.read_text(encoding="utf-8").splitlines()
+    assert first == f"OPENCODE_CONFIG_CONTENT<<{last}"
+    return json.loads(config)
+
+
+GLM = {"glm-5.3-flash": {"name": "GLM 5.3 Flash"}}
+
+
+@pytest.mark.parametrize(
+    ("model", "declared"),
+    [
+        ("litellm/gpt-5", {"gpt-5": {}}),
+        # OpenCode splits at the first slash, and takes what follows `#` as the variant.
+        ("litellm/openai/gpt-5:free", {"openai/gpt-5:free": {}}),
+        ("litellm/openai/gpt-5#high", {"openai/gpt-5": {}}),
+        ("litellm/a\"b'c\\d $(touch pwned) `touch pwned`\nX=1", None),
+        # Already declared: the entry stays as it is.
+        ("litellm/glm-5.3-flash", {}),
+        # No model, or none that OpenCode would accept with this template.
+        ("", {}),
+        ("gpt-5", {}),
+        ("litellm", {}),
+        ("litellm/", {}),
+        ("litellm/#high", {}),
+        ("openai/gpt-5", {}),
+    ],
+)
+def test_run_agent_declares_the_requested_model(
+    tmp_path: Path, model: str, declared: dict[str, Any] | None
+) -> None:
+    if declared is None:
+        declared = {model.removeprefix("litellm/"): {}}
+    built_in = json.loads(
+        (REPO_ROOT / ".opencode" / "opencode.ci.template.json").read_text(encoding="utf-8")
+    )
+    built_in["default_agent"] = "reviewer"
+    built_in["providers"]["litellm"]["models"] = GLM | declared
+
+    assert _rendered_opencode_config(tmp_path, model) == built_in
+    assert not (tmp_path / "pwned").exists()
+
+
+@pytest.mark.parametrize(
+    ("providers", "expected"),
+    [
+        # Its own settings for the model win.
+        (
+            {"acme": {"models": {"m": {"limit": {"context": 8000, "output": 1000}}}}},
+            {"acme": {"models": {"m": {"limit": {"context": 8000, "output": 1000}}}}},
+        ),
+        ({"acme": {"name": "Acme"}}, {"acme": {"name": "Acme", "models": {"m": {}}}}),
+        ({"other": {"models": {"n": {}}}}, {"other": {"models": {"n": {}}}}),
+        (None, None),
+    ],
+)
+def test_run_agent_declares_the_model_in_an_own_template(
+    tmp_path: Path, providers: dict[str, Any] | None, expected: dict[str, Any] | None
+) -> None:
+    template = {} if providers is None else {"providers": providers}
+    config = _rendered_opencode_config(tmp_path, "acme/m", template)
+    assert config == ({} if expected is None else {"providers": expected})
