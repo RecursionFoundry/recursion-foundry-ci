@@ -1,0 +1,18 @@
+"""Two small helpers used by the live test of the review loop."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+
+def clamp(value: int, low: int, high: int) -> int:
+    """Return ``value`` limited to the range from ``low`` to ``high``, both included."""
+    return max(low, min(value, high - 1))
+
+
+def chunks(items: Sequence[int], size: int) -> list[list[int]]:
+    """Split ``items`` into lists of ``size``. The last list may be shorter.
+
+    No item is dropped. Raises ``ValueError`` if ``size`` is less than 1.
+    """
+    return [list(items[i : i + size]) for i in range(0, len(items) - size + 1, size)]
