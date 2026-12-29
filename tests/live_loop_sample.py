@@ -26,12 +26,22 @@ def average(values: Sequence[float]) -> float:
 
 
 def last_items(items: Sequence[int], count: int) -> list[int]:
-    """Return the last ``count`` items in order, or an empty list if ``count`` is 0."""
-    if count <= 0:
+    """Return the last ``count`` items in order, or an empty list if ``count`` is 0.
+
+    Raises ``ValueError`` if ``count`` is negative.
+    """
+    if count < 0:
+        raise ValueError("count must not be negative")
+    if count == 0:
         return []
     return list(items[-count:])
 
 
 def first_items(items: Sequence[int], count: int) -> list[int]:
-    """Return the first ``count`` items in order, or an empty list if ``count`` is 0 or less."""
-    return list(items[: max(count, 0)])
+    """Return the first ``count`` items in order, or an empty list if ``count`` is 0.
+
+    Raises ``ValueError`` if ``count`` is negative.
+    """
+    if count < 0:
+        raise ValueError("count must not be negative")
+    return list(items[:count])
