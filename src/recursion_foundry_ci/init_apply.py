@@ -50,12 +50,15 @@ from recursion_foundry_ci.init import (
     Question,
     Repo,
     make_plan,
+    model_providers,
     variable_values,
 )
 
 # Exit codes. 2 is wrong usage, from `argparse`.
 QUESTIONS_OPEN = 3
 INTERRUPTED = 130
+# The exit code of `gh` after Ctrl-C at its prompt.
+GH_CANCELLED = 2
 
 
 def run_init(args: argparse.Namespace, inp: TextIO, out: TextIO, err: TextIO) -> int:
@@ -82,8 +85,8 @@ def run_init(args: argparse.Namespace, inp: TextIO, out: TextIO, err: TextIO) ->
                 details = {**plan, **details, "next_command": command, "applied": run.applied}
             _write_json(out, details)
         return INTERRUPTED if interrupted else 1
-    assert run.plan
     if args.json:
+        assert run.plan
         details = init.to_json(run.plan, run.written, installed=_installed(run.plan))
         if args.apply:
             details["next_command"] += " --apply"
@@ -111,12 +114,14 @@ def _run_init(run: _Run, args: argparse.Namespace) -> tuple[str, int]:
         if "mode" not in given:
             run.say(text)
             if run.ask("Make a new set-up on this branch? (y = yes, Enter = stop)").lower() != "y":
-                raise InitError("Nothing was changed.")
+                run.say("Nothing was changed.")
+                return "stopped", 1
     if run.may_ask:
         if repo.existing is None:
             run.say("\n".join(repo.notes))
             if run.ask("Go on? (f = only write the files, Enter = stop)").lower() != "f":
-                raise InitError("Nothing was changed. Once this is solved, start again.")
+                run.say("Nothing was changed. Once this is solved, start again.")
+                return "stopped", 1
         given = _ask_mode(run, given, repo)
     given = {"mode": _present_mode(repo)} | given
     if given["mode"] == "full":
@@ -356,20 +361,22 @@ def _answer(run: _Run, plan: Plan, field: str, value: str | tuple[str, ...]) -> 
 
 def _ask_variables(run: _Run, plan: Plan) -> Plan:
     new = {setting_names(app.role)[0] for app in _new_apps(plan)}
+    providers = model_providers(plan.repo.root)
+    prefix = f"{providers[0]}/" if len(providers) == 1 else ""
+    first_model = DEFAULT_MODEL if PROVIDER in providers else ""
     for setting in plan.variables:
         if setting.is_set or setting.name in new:
             continue
         while setting.name not in (values := variable_values(plan.options)):
             is_model = setting.name.endswith("_MODEL")
-            default = values.get("REVIEWER_MODEL", DEFAULT_MODEL) if is_model else ""
+            default = values.get("REVIEWER_MODEL", first_model) if is_model else ""
             hint = f"{default}, if your endpoint has it" if default else "later"
             run.say(f"\n{setting.name}: {setting.purpose}")
             answer = run.ask(f"Value (Enter = {hint}):") or default
             if not answer:
                 break
-            # The built-in configuration has no other provider.
-            if is_model and not (plan.repo.root / ".opencode").exists():
-                answer = PROVIDER + answer.removeprefix(PROVIDER)
+            if is_model:
+                answer = prefix + answer.removeprefix(prefix)
             variables = (*plan.options.variable, f"{setting.name}={answer}")
             plan = _answer(run, plan, "variable", variables)
     return plan
@@ -505,6 +512,11 @@ def _apply(run: _Run) -> None:
             _install_app(run, app.role)
     secrets = [s for s in plan.secrets if _gh_can_ask(s) and s.name not in target.existing]
     if run.may_ask and secrets and _gh_asks(run):
+        run.say(
+            "\nFor each secret, `gh` asks for the value, and init does not see it. To skip one "
+            "there, press Ctrl-C.\nDo not press only Enter, because `gh` may then store an empty "
+            "value."
+        )
         for secret in secrets:
             _let_gh_ask(run, secret, to_repo)
     # Now with the logins of the new Apps.
@@ -624,13 +636,17 @@ def _gh_asks(run: _Run) -> bool:
 
 def _let_gh_ask(run: _Run, secret: init.Setting, to_repo: list[str]) -> None:
     run.say(f"\n{secret.name}: {secret.purpose}")
-    while run.confirm("Set it now? `gh` asks for the value, and init does not see it."):
+    # Enter means no, so that pressing it twice does not store an empty value.
+    while run.ask("Set it now? (y = yes, Enter = later)").lower() in ("y", "yes"):
         run.unsure = ("secret", secret.name)
         code = gh_on_terminal(["secret", "set", secret.name, *to_repo])
         run.unsure = ("", "")
         if not code:
             return run.done("secret", secret.name)
         run.say("`gh` did not store it.")
+        if code == GH_CANCELLED:
+            return None
+    return None
 
 
 def gh_on_terminal(args: list[str]) -> int:

@@ -128,8 +128,7 @@ class World:
         self.event(f"before secret {name}")
         self.writes.append(args)
         if self.failures.get(name):
-            self.failures[name].pop(0)
-            return 1
+            return int(self.failures[name].pop(0))
         self.secrets[name] = SECRET
         self.event(f"after secret {name}")
         return 0
@@ -210,7 +209,7 @@ ANSWERS: dict[str, Any] = {
     "AGENT_MODEL: ": "",
     CONSENT: "y",
     INSTALLED: "",
-    SET_SECRET: "",
+    SET_SECRET: "y",
     TRY_AGAIN: "y",
 }
 
@@ -345,7 +344,6 @@ def test_whole_set_up(
     for done in ("gh label", "gh variable", "gh secret", "Install the"):
         assert done not in left
     assert f"cd {repo} && git add .agentic-ci.toml" in left
-    assert ".opencode" not in left
     assert "After the files are merged: add the label" in left
     assert ("In Linear, create the labels" in left) == (answers is LINEAR_ANSWERS)
     for name in re.findall(r"Written: \.github/workflows/(\S+)", text):
@@ -400,11 +398,10 @@ def test_wrong_answers_are_asked_again(world: World, repo: Path) -> None:
     # Of an App that init did not create, the key and the installation are left.
     left = text[text.index("What is left to do") :]
     assert "gh secret set REVIEWER_APP_PRIVATE_KEY" in left and "Install the Reviewer App" in left
-    assert 'described under "Choose the model"' in left
 
 
 def test_what_can_wait_is_left(world: World, repo: Path) -> None:
-    text = _talk(world, answers={"LLM_BASE_URL: ": "", SET_SECRET: "n", INSTALLED: "later"})
+    text = _talk(world, answers={"LLM_BASE_URL: ": "", SET_SECRET: "", INSTALLED: "later"})
     left = text[text.index("What is left to do") :]
     assert "gh variable set LLM_BASE_URL --repo acme/widgets\n" in left
     assert "gh secret set LLM_API_KEY --repo acme/widgets\n" in left
@@ -476,7 +473,7 @@ def test_without_admin_rights_only_files(world: World, repo: Path) -> None:
     # The reason comes before all questions.
     before = _tree(repo)
     text = _talk(world, answers={"Go on?": ""}, code=1)
-    assert "not an admin" in text and "Nothing was changed" in text
+    assert "not an admin" in text and "Nothing was changed" in text and "ERROR" not in text
     assert "What should the loop do?" not in text and _tree(repo) == before
     text = _talk(world, answers={"Go on?": "f", "What is the login of the Reviewer": "r[bot]"})
     assert "Change acme/widgets now?" not in text
@@ -856,10 +853,56 @@ def test_a_number_can_be_the_name_of_a_check(world: World, repo: Path) -> None:
     assert load_config(repo / CONFIG).checks.required == ("18",)
 
 
-def test_another_provider_in_the_users_own_configuration(world: World, repo: Path) -> None:
-    (repo / ".opencode").mkdir()
-    _talk(world, answers={"REVIEWER_MODEL: ": "openai/other"})
-    assert world.variables["REVIEWER_MODEL"] == "openai/other"
+def _template(repo: Path, content: Any) -> None:
+    (repo / ".opencode").mkdir(exist_ok=True)
+    (repo / init.OPENCODE_TEMPLATE).write_text(json.dumps(content))
+
+
+@pytest.mark.parametrize(
+    ("template", "typed", "model"),
+    [
+        (None, ["openai/other"], "litellm/openai/other"),
+        (None, ["litellm/other"], "litellm/other"),
+        ({"providers": {"acme": {}}}, ["x"], "acme/x"),
+        ({"providers": {"acme": {}}}, ["acme/x"], "acme/x"),
+        ({"providers": {"acme": {}}}, [""], None),  # There is no default to propose.
+        ({"providers": {"acme": {}, "litellm": {}}}, [""], "litellm/glm-5.3-flash"),
+        ({"providers": {"acme": {}, "b": {}}}, ["x", "openai/x", "b/x"], "b/x"),
+    ],
+)
+def test_provider_of_the_model(
+    world: World, repo: Path, template: Any, typed: list[str], model: str | None
+) -> None:
+    """`run-agent` stops if the template does not have the provider."""
+    if template:
+        _template(repo, template)
+    else:  # Then the built-in template counts, whatever else the folder has.
+        (repo / ".opencode").mkdir()
+    text = _talk(world, answers={"REVIEWER_MODEL: ": typed})
+    assert world.variables.get("REVIEWER_MODEL") == model
+    if len(typed) > 1:
+        assert "as acme/<its name at your endpoint> or b/<its name at your endpoint>." in text
+        assert "REVIEWER_MODEL must be <provider>/<model>" in text
+        assert "REVIEWER_MODEL must start with acme/ or b/, because" in text
+
+
+def test_provider_of_a_given_model(world: World, repo: Path) -> None:
+    model = ["--variable", "REVIEWER_MODEL=openai/x"]
+    data, _ = _agent(world, "--apply", *model, code=1)
+    assert "must start with litellm/, because" in data["error"] and world.writes == []
+    _template(repo, {"providers": {"openai": {}}})
+    assert _agent(world, "--apply", *model)[0]["status"] == "applied"
+
+
+def test_gh_after_ctrl_c_at_its_prompt(world: World, repo: Path) -> None:
+    """It skips this secret. After an error, the question comes again."""
+    world.failures = {"LLM_API_KEY": ["2"]}
+    text = _talk(world, answers={SET_SECRET: ["y"]})
+    assert text.index("press Ctrl-C") < text.index(SET_SECRET)
+    assert "gh secret set LLM_API_KEY" in text[text.index("What is left to do") :]
+    world.failures = {"LLM_API_KEY": ["1"]}
+    _talk(world, answers={SET_SECRET: ["y", "yes"]})
+    assert "LLM_API_KEY" in world.secrets
 
 
 def test_gh_that_does_not_ask(world: World, repo: Path) -> None:
@@ -1013,7 +1056,7 @@ def test_second_run(world: World, repo: Path, origin: Path, commands: str, expec
         assert ELSEWHERE in error and error.endswith("pass --mode.")
         question = "Make a new set-up on this branch?"
         text = _talk(world, answers={question: ""}, code=1)
-        assert ELSEWHERE in text and "Nothing was changed" in text
+        assert ELSEWHERE in text and "Nothing was changed" in text and "ERROR" not in text
         assert _tree(repo) == before  # An agent does not get the files of another mode.
         # Each way to go on works.
         if "merge" not in commands:
@@ -1076,25 +1119,19 @@ def test_smaller_mode_after_deleting_by_hand(world: World, repo: Path, before: s
 @pytest.mark.parametrize("setting", ["status.showUntrackedFiles=no", "core.excludesFile=ignored"])
 def test_git_that_does_not_show_new_files(world: World, repo: Path, setting: str) -> None:
     _git(repo, "config", *setting.split("="))
-    (repo / "ignored").write_text(".agentic-ci.toml\n.opencode\n")
-    (repo / ".opencode").mkdir()
-    (repo / ".opencode" / "opencode.ci.template.json").touch()
+    (repo / "ignored").write_text(".agentic-ci.toml\n")
     data, _ = _agent(world, "--apply", *VARIABLES)
     (step,) = (step for step in data["left"] if step["kind"] == "files")
     # If they are ignored, `git add` says so.
-    assert step["command"].endswith(" .opencode")
-    _git(repo, "add", "-f", CONFIG, WORKFLOWS)
+    assert CONFIG in step["command"]
+    _git(repo, "add", "-f", WORKFLOWS)
     _git(repo, "commit", "-q", "-m", "x")
     for expected in (ADD, PUSH):
         data, _ = _agent(world, "--apply", *VARIABLES)
         (step,) = (step for step in data["left"] if step["kind"] == "files")
         assert expected in step["text"] + step["command"]
-        _git(repo, "add", "-f", ".opencode")
+        _git(repo, "add", "-f", CONFIG)
         _git(repo, "commit", "-q", "-m", "y", "--allow-empty")
-    if setting.startswith("status"):
-        (repo / ".opencode" / "more").touch()
-        data, _ = _agent(world, "--apply", *VARIABLES)
-        assert "Commit these files" in str(data["left"])
 
 
 def test_git_variables_of_a_hook(world: World, repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1215,25 +1252,6 @@ def test_command_to_remove_keeps_what_is_not_committed(
     assert _tree(repo).keys() == before.keys() and "# mine" in (repo / CONFIG).read_text()
 
 
-def test_files_of_another_model(world: World, repo: Path, origin: Path) -> None:
-    """The folder for the model belongs to the set-up, before and after it is there."""
-    model = ["--variable", "REVIEWER_MODEL=litellm/other"]
-    text = _talk(world, answers={"REVIEWER_MODEL: ": "other"})
-    _paste(text, "git add", origin, code=128)  # Nothing is added yet.
-    (repo / ".opencode").mkdir()
-    (repo / ".opencode" / "opencode.ci.template.json").touch()
-    again = _talk(world, *model)
-    assert "add an .opencode folder" in text and "add an .opencode folder" not in again
-    _ship(again, origin, "one")
-    data, _ = _agent(world, "--apply", *model)
-    (step,) = (step for step in data["left"] if step["kind"] == "files")
-    assert PUSH in step["text"]
-    (repo / ".opencode" / "more").touch()
-    data, _ = _agent(world, "--apply", *model)
-    (step,) = (step for step in data["left"] if step["kind"] == "files")
-    assert step["command"].endswith(" .opencode")
-
-
 def test_what_users_may_change(world: World, repo: Path) -> None:
     """init itself recommends the first two."""
     _talk(world, answers=LINEAR_ANSWERS)
@@ -1275,8 +1293,7 @@ def test_app_that_was_deleted_later(world: World, repo: Path) -> None:
 
 def test_renamed_app_is_remembered(world: World, repo: Path) -> None:
     world.new_slug = "my-reviewer"
-    world.failures["LLM_API_KEY"] = ["x"]
-    _talk(world, answers={SET_SECRET: ["", KeyboardInterrupt()]}, code=130)
+    _talk(world, answers={SET_SECRET: KeyboardInterrupt()}, code=130)
     assert not (repo / CONFIG).exists()
     data, _ = _agent(world, "--apply")
     assert data["apps"][0]["login"] == "my-reviewer[bot]"
@@ -1452,7 +1469,7 @@ def test_real_terminal(repo: Path, tmp_path: Path) -> None:
         ("Value (Enter = later):", f"{URL}\n"),
         ("Value (Enter = litellm/glm-5.3-flash, if your endpoint has it):", "\n"),
         ("Enter = no)", "y\n"),
-        ("Set it now?", "\n"),
+        ("Set it now?", "y\n"),
         ("Paste your secret: ", f"{SECRET}\n"),
         ("What is left to do", ""),
     )

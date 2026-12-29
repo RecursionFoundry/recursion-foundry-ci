@@ -435,12 +435,16 @@ per file — which run the workflows **from this upstream repository** via
 .agentic-ci.toml             # your trusted control-plane config (default branch)
 ```
 
-From a clone of this repository, `rf-ci init` can do this and steps 3 to 6 for you. You
-need admin access to your repository and the `gh` CLI, signed in. Run it in your own
-repository:
+`rf-ci init` can do this and steps 3 to 6 for you, in every version after v0.4.0. (In
+v0.4.0 itself, it only plans, and writes the files.) You need admin access to your
+repository and the `gh` CLI, signed in. Run it in your own repository:
 
 ```bash
+# From a clone of this repository's main branch
 uvx --from ../recursion-foundry-ci rf-ci init
+
+# From PyPI, if the newest release there is newer than v0.4.0
+uvx --from recursion-foundry-ci@latest rf-ci init
 ```
 
 It reads your CI workflows and asks what it cannot know. Then it shows what it will do, and

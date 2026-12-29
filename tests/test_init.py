@@ -1062,7 +1062,7 @@ def test_own_opencode_folder(repo: Path) -> None:
 
     assert lacking("full-github") == set()
     (repo / ".opencode").mkdir()
-    (repo / ".opencode" / "opencode.ci.template.json").touch()
+    (repo / ".opencode" / "opencode.ci.template.json").write_text('{"provider": {"x": {}}}')
     assert lacking("review-only") == {reviewer, skill}
     assert lacking("standalone-review") == {reviewer, skill, worker}
     (repo / ".opencode" / "opencode.ci.template.json").unlink()
@@ -1072,6 +1072,33 @@ def test_own_opencode_folder(repo: Path) -> None:
         (repo / ".opencode" / file).touch()
     assert lacking("review-only") == set()
     assert lacking("full-github") == {worker}
+
+
+@pytest.mark.parametrize(
+    ("template", "expected"),
+    [
+        ('{"provider": {"a": {}}, "providers": {"b": {}}}', ("a", "b")),
+        ('{"providers": {"a": {}, "b": {}}, "disabled_providers": ["a"]}', ("b",)),
+        ('{"providers": {"a": {}}, "enabled_providers": ["c"]}', ("c",)),
+        ('{"providers": {}}', "has no provider"),
+        ("", "is broken"),
+        ("[]", "is broken"),
+        ('{"providers": 1}', "is broken"),
+    ],
+)
+def test_providers_of_the_users_own_template(
+    repo: Path, template: str, expected: str | tuple[str, ...]
+) -> None:
+    (repo / ".opencode").mkdir()
+    (repo / init.OPENCODE_TEMPLATE).write_text(template)
+    if isinstance(expected, tuple):
+        assert init.model_providers(repo) == expected
+    else:
+        assert f"{init.OPENCODE_TEMPLATE} {expected}" in _error(*REVIEWER)
+
+
+def test_the_built_in_template_has_the_default_provider() -> None:
+    assert init.model_providers(ROOT) == (init.PROVIDER,)
 
 
 # ---------------------------------------------------------------------------

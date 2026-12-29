@@ -65,9 +65,10 @@ UPSTREAM_URL = f"https://github.com/{UPSTREAM}"
 WORKFLOWS_DIR = ".github/workflows"
 CI_GATE = "ci-review-gate.yml"  # W5
 POLLER = "tracker-intake-poll.yml"
-# The provider of the built-in OpenCode configuration, and the model that it declares.
-PROVIDER = "litellm/"
-DEFAULT_MODEL = f"{PROVIDER}glm-5.3-flash"
+# The provider of the built-in OpenCode template, and the model that it declares.
+PROVIDER = "litellm"
+DEFAULT_MODEL = f"{PROVIDER}/glm-5.3-flash"
+OPENCODE_TEMPLATE = ".opencode/opencode.ci.template.json"
 # Goes with a command to run. Nothing shows reliably how this was started.
 UVX_HINT = " (after `uvx --from ...`, if you used it)"
 # The documentation calls the workflows W1 to W6.
@@ -450,6 +451,7 @@ def _gh_api(path: str, *args: str) -> str:
 def make_plan(options: Options, repo: Repo, release: Release) -> Plan:
     """Work out the whole set-up. Changes nothing."""
     _check_options(options)
+    _check_models(options, repo)
     has_worker = options.mode != "review-only"
     poller = options.mode == "full" and options.tracker != "github"
     questions: list[Question] = []
@@ -597,7 +599,7 @@ def variable_values(options: Options) -> dict[str, str]:
             # A login or a query could contain a key.
             pattern, wanted = r"https?://[^\s/?#@]+(/[^\s?#@]*)?", "a URL, without a login or a `?`"
         elif name.endswith("_MODEL"):
-            pattern, wanted = r"[\w.-]+/[\w./:@-]+", f"provider/model, such as {DEFAULT_MODEL}"
+            pattern, wanted = r"[\w.-]+/[\w./:@-]+", "<provider>/<model>"
         else:
             # A client secret or a token never starts like this.
             pattern, wanted = r"Iv[\w.]+", "the App's client ID, such as Iv23abc"
@@ -605,6 +607,35 @@ def variable_values(options: Options) -> dict[str, str]:
             raise InitError(f"{name} must be {wanted}")
         values[name] = value
     return values
+
+
+def _check_models(options: Options, repo: Repo) -> None:
+    providers = model_providers(repo.root)
+    for name, value in variable_values(options).items():
+        if name.endswith("_MODEL") and value.partition("/")[0] not in providers:
+            raise InitError(
+                f"{name} must start with {' or '.join(f'{p}/' for p in providers)}, because the "
+                "OpenCode template has no other provider"
+            )
+
+
+def model_providers(root: Path) -> tuple[str, ...]:
+    """The providers that a model can have. With another one, `run-agent` stops."""
+    path = root / OPENCODE_TEMPLATE
+    if not path.is_file():
+        return (PROVIDER,)
+    try:
+        config = json.loads(path.read_text(encoding="utf-8"))
+        # As in `run-agent`.
+        names = config.get(
+            "enabled_providers", [*config.get("provider", {}), *config.get("providers", {})]
+        )
+        allowed = tuple(name for name in names if name not in config.get("disabled_providers", []))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise InitError(f"{OPENCODE_TEMPLATE} is broken, so no agent could start: {exc}") from exc
+    if not allowed:
+        raise InitError(f"{OPENCODE_TEMPLATE} has no provider, so no agent could start")
+    return allowed
 
 
 def _choose_checks(
@@ -894,9 +925,10 @@ def _plan_settings(
         variables[client_id] = f"Client ID of the {app.role.title()} App"
         secrets[key] = f"Private key of the {app.role.title()} App, the whole .pem file"
     variables["LLM_BASE_URL"] = "Address of your OpenAI-compatible LLM endpoint"
+    names = [f"{name}/<its name at your endpoint>" for name in model_providers(repo.root)]
     model = (
-        f"as {PROVIDER}<its name at your endpoint>. If it takes less than 200,000 tokens of "
-        'context or 32,000 of output, see "Choose the model" in the README'
+        f"as {' or '.join(names)}. If it takes less than 200,000 tokens of context or 32,000 of "
+        'output, see "Choose the model" in the README'
     )
     variables["REVIEWER_MODEL"] = f"Model for reviews, {model}"
     if options.mode != "review-only":
@@ -1477,19 +1509,10 @@ def steps_left(plan: Plan, installed: frozenset[str] = frozenset()) -> tuple[Ste
         command = f"gh secret set {setting.name} {target}{source}"
         steps.append(Step("secret", setting.name, text, command))
 
-    models = {value for name, value in values.items() if name.endswith("_MODEL")}
-    own_model = bool(models - {DEFAULT_MODEL})
-    has_folder = (repo.root / ".opencode").exists()
-    if own_model and not has_folder:
-        text = (
-            f"The built-in configuration knows only {DEFAULT_MODEL}. For another model, add an "
-            '.opencode folder as described under "Choose the model".'
-        )
-        steps.append(Step("model", "", text, url=f"{UPSTREAM_URL}#quickstart"))
     for item in plan.repo_settings:
         steps.append(Step("repository-setting", item.id, item.text, url=item.url))
 
-    planned = [file.path for file in plan.files] + [".opencode"] * own_model
+    planned = [file.path for file in plan.files]
     # Also those that the user has removed.
     paths = (*planned, *(f"{WORKFLOWS_DIR}/{name}" for name in WORKFLOWS))
     args = ("status", "--porcelain", "--untracked-files=normal", "--", *paths)
@@ -1501,7 +1524,7 @@ def steps_left(plan: Plan, installed: frozenset[str] = frozenset()) -> tuple[Ste
     with contextlib.suppress(InitError):
         args = ("diff", "--name-only", f"origin/{main}", "--", *paths)
         unmerged = _git(repo.root, *args, problem="No such branch")
-    if status or not all(any(f"{t}/".startswith(f"{p}/") for t in tracked) for p in planned):
+    if status or not set(planned) <= set(tracked):
         # Only the user knows on which branch, and whether there is a pull request already.
         text = (
             f"Commit these files on a new branch from {main}, push it, open a pull request, and "
