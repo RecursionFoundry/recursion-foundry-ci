@@ -31,7 +31,11 @@ from recursion_foundry_ci.preflight import (
     extract_linked_issue_number,
     is_pr_admitted,
 )
-from recursion_foundry_ci.tracker import TrackerAPIError, TrackerNotFoundError
+from recursion_foundry_ci.tracker import (
+    TrackerAPIError,
+    TrackerNotFoundError,
+    create_issue_tracker,
+)
 from tests.conftest import FakeGitHubClient, FakeIssueTrackerClient, make_tracker_issue
 
 
@@ -1371,6 +1375,109 @@ def test_pr_preflight_rejects_before_escalation_and_linked_issue_lookup(
     assert (res.head_ref, res.head_sha, res.is_fork) == ("agent/issue-42", "sha-1", is_fork)
 
 
+@pytest.mark.parametrize("through_adapter", [False, True])
+@pytest.mark.parametrize(
+    ("labels", "reason"),
+    [
+        (["ready for work"], "ok"),
+        (["READY FOR WORK", "Needs-Human"], "blocked_label:needs-human"),
+        (["Ready for work", "Epic"], "container_issue:epic"),
+        (["Ready for work", "Workflow-Changes"], "workflow_changes:workflow-changes"),
+        (["Ready for work", "Epics"], "ok"),
+    ],
+)
+def test_case_of_github_issue_labels_does_not_matter(
+    fake_client: FakeGitHubClient,
+    sample_config: Config,
+    labels: list[str],
+    reason: str,
+    through_adapter: bool,
+) -> None:
+    """GitHub has one label per name, whatever its case, and `if:` ignores case too."""
+    fake_client.issues[1] = {
+        "number": 1,
+        "state": "open",
+        "labels": [{"name": label} for label in labels],
+    }
+    client = (
+        create_issue_tracker(sample_config, github_client=fake_client, repo="org/repo")
+        if through_adapter
+        else fake_client
+    )
+    result = check_issue_preflight(client, "org/repo", 1, sample_config)
+    assert (result.reason, result.proceed) == (reason, reason == "ok")
+
+
+def test_case_of_jira_labels_matters(sample_config: Config) -> None:
+    """Removing `ready-for-work` would leave `Ready-For-Work` on, and W1 would start again."""
+    config = replace(
+        sample_config,
+        labels=replace(sample_config.labels, ready_for_work="ready-for-work"),
+        tracker=TrackerConfig(backend="jira"),
+        jira=JiraConfig(base_url="https://acme.atlassian.net", project_key="PROJ"),
+    )
+    issue = make_tracker_issue("PROJ-1", state_type="new", labels=("Ready-For-Work",))
+    client = FakeIssueTrackerClient(issues={"PROJ-1": issue})
+    result = check_issue_preflight(client, "org/repo", "PROJ-1", config)
+    assert result.reason == "missing_label:ready-for-work"
+
+
+@pytest.mark.parametrize(
+    ("labels", "reason"),
+    [
+        (["AI-PR"], "ok"),
+        (["ai-pr", "Needs-Human"], "blocked_label:needs-human"),
+        (["ai-pr", "AI-Approved"], "blocked_label:ai-approved"),
+    ],
+)
+def test_case_of_pr_labels_does_not_matter(
+    fake_client: FakeGitHubClient, sample_config: Config, labels: list[str], reason: str
+) -> None:
+    fake_client.prs[1] = _admission_pr(*labels)
+    result = check_pr_preflight(fake_client, "org/repo", 1, sample_config)
+    assert (result.reason, result.proceed) == (reason, reason == "ok")
+
+
+@pytest.mark.parametrize("on_github", ["same", "Same"])
+@pytest.mark.parametrize(
+    ("roles", "issue_reason", "pr_reason"),
+    [
+        ({"needs_human": "same", "container_labels": ("Same",)}, "blocked_label", "blocked_label"),
+        ({"approved": "same", "container_labels": ("Same",)}, "container_issue", "blocked_label"),
+        ({"needs_human": "same", "approved": "Same"}, "blocked_label", "blocked_label"),
+        (
+            {"workflow_changes": "same", "review_pending": "Same"},
+            "workflow_changes",
+            "workflow_changes_on_pr",
+        ),
+    ],
+)
+def test_no_role_is_lost_if_names_differ_only_in_case(
+    fake_client: FakeGitHubClient,
+    sample_config: Config,
+    roles: dict[str, object],
+    issue_reason: str,
+    pr_reason: str,
+    on_github: str,
+) -> None:
+    config = replace(sample_config, labels=replace(sample_config.labels, **roles))
+    names = [{"name": "Ready for work"}, {"name": on_github}]
+    fake_client.issues[1] = {"number": 1, "state": "open", "labels": names}
+    fake_client.prs[1] = _admission_pr("ai-pr", on_github)
+    issue = check_issue_preflight(fake_client, "org/repo", 1, config)
+    pr = check_pr_preflight(fake_client, "org/repo", 1, config)
+    assert (issue.proceed, issue.reason.split(":")[0]) == (False, issue_reason)
+    assert (pr.proceed, pr.reason.split(":")[0]) == (False, pr_reason)
+
+
+def test_case_of_labels_on_the_linked_issue_does_not_matter(
+    fake_client: FakeGitHubClient, sample_config: Config
+) -> None:
+    fake_client.prs[1] = _admission_pr("ai-pr", ref="agent/issue-42")
+    fake_client.issues[42] = {"number": 42, "state": "open", "labels": [{"name": "Needs-Human"}]}
+    assert not check_pr_preflight(fake_client, "org/repo", 1, sample_config).proceed
+
+
 def _labeled(label: str, actor: str | None, event: str = "labeled") -> dict[str, object]:
     return {
         "event": event,
@@ -1385,6 +1492,8 @@ def _labeled(label: str, actor: str | None, event: str = "labeled") -> dict[str,
         ([_labeled("ai-pr", "octocat")], True),
         ([_labeled("ai-pr", "ci-worker[bot]")], True),
         ([_labeled("ai-pr", "CI-Reviewer[bot]")], False),
+        ([_labeled("AI-PR", "octocat")], True),
+        ([_labeled("ai-pr", "octocat"), _labeled("AI-PR", "ci-reviewer[bot]")], False),
         ([_labeled("ai-pr", "octocat"), _labeled("ai-pr", "ci-reviewer[bot]")], False),
         ([_labeled("ai-pr", "ci-reviewer[bot]"), _labeled("ai-pr", "octocat")], True),
         # Other events say nothing about who opted the PR in.

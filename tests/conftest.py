@@ -121,7 +121,8 @@ class FakeGitHubClient:
                     lbl["name"] if isinstance(lbl, dict) else lbl
                     for lbl in (issue.get("labels") or [])
                 ]
-                if label not in lbls:
+                # GitHub ignores case here.
+                if label.lower() not in {name.lower() for name in lbls}:
                     continue
             candidates.append(issue)
         bounded = candidates[:limit] if limit is not None else candidates
@@ -148,7 +149,8 @@ class FakeGitHubClient:
                     lbl["name"] if isinstance(lbl, dict) else lbl
                     for lbl in (pr.get("labels") or [])
                 ]
-                if label not in lbls:
+                # GitHub ignores case here.
+                if label.lower() not in {name.lower() for name in lbls}:
                     continue
                 # Label filtering goes through the Issues API, which has no head/base.
                 pr = {k: v for k, v in pr.items() if k not in ("head", "base")}

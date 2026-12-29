@@ -209,6 +209,15 @@ def test_create_issue_tracker_factory_selects_github_backend(sample_config, fake
     assert isinstance(tracker, IssueTrackerClient)
 
 
+def test_github_labels_are_spelled_as_configured(sample_config, fake_client) -> None:
+    config = replace(sample_config, labels=replace(sample_config.labels, needs_human="Stop"))
+    fake_client.issues[7] = _github_issue(7, labels=["ready for work", "STOP", "Bug"])
+    tracker = create_issue_tracker(config, github_client=fake_client, repo=REPO)
+    expected = ("Ready for work", "Stop", "Bug")
+    assert tracker.get_issue("7").labels == expected
+    assert [issue.labels for issue in tracker.list_ready_issues(READY_LABEL)] == [expected]
+
+
 def _linear_backend_config(sample_config):
     return replace(
         sample_config,

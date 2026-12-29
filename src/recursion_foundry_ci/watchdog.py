@@ -217,14 +217,14 @@ def _has_active_label_events(
     loop_labels: Sequence[str],
     cutoff: datetime,
 ) -> bool:
-    tracked = set(loop_labels)
+    tracked = {name.lower() for name in loop_labels}
     for event in events:
         kind = str(event.get("event") or "").lower()
         if kind not in {"labeled", "unlabeled"}:
             continue
         label_obj = event.get("label")
         label_name = label_obj.get("name") if isinstance(label_obj, dict) else ""
-        if label_name not in tracked:
+        if str(label_name or "").lower() not in tracked:
             continue
         if _is_after_cutoff(event.get("created_at"), cutoff):
             return True
@@ -522,7 +522,7 @@ def _not_scannable_reason(pr_data: dict[str, Any], config: Config, repo: str) ->
     admission = is_pr_admitted(pr_data, config, repo)
     if not admission.admitted:
         return f"not_admitted:{admission.reason}"
-    if _has_skip_label(extract_label_names(pr_data), config):
+    if _has_skip_label(extract_label_names(pr_data, config.labels), config):
         return "labels_not_stuck_signature"
     return ""
 
@@ -580,7 +580,7 @@ def evaluate_watchdog_candidate(
 
     head = pr_data.get("head") if isinstance(pr_data.get("head"), dict) else {}
     head_sha = str(pr_data.get("headRefOid") or head.get("sha") or "")
-    labels = extract_label_names(pr_data)
+    labels = extract_label_names(pr_data, config.labels)
     # REC-88: pure payload derivation (no API call, no failure path) — only
     # the flag comment wording depends on it.
     mergeable_conflicting = _pr_merge_conflict(pr_data)
@@ -851,7 +851,7 @@ def run_watchdog_scan(
                 )
             )
             continue
-        if _has_skip_label(extract_label_names(item), config):
+        if _has_skip_label(extract_label_names(item, config.labels), config):
             continue
         if is_pr_admitted(item, config, repo, check_fork="head" in item).admitted:
             pending.append(pr_number)
@@ -873,7 +873,7 @@ def run_watchdog_scan(
             branch = str(pr_data.get("headRefName") or pr_head.get("ref") or "")
 
             state = str(pr_data.get("state") or "")
-            labels = extract_label_names(pr_data)
+            labels = extract_label_names(pr_data, config.labels)
 
             # Cheap short-circuits before fetching reviews/runs/checks/events/comments.
             if state.strip().lower() != "open":

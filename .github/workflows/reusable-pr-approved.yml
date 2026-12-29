@@ -352,7 +352,7 @@ jobs:
             exit 1
           fi
           # W5 may have flagged the PR since the preflight. The scan above then passes.
-          if grep -Fxq -- "${{ steps.cfg.outputs.label_needs_human }}" <<< "$LIVE_PR"; then
+          if grep -Fixq -- "${{ steps.cfg.outputs.label_needs_human }}" <<< "$LIVE_PR"; then
             echo "::error::PR was labeled ${{ steps.cfg.outputs.label_needs_human }} during verification; refusing to apply ai-approved." >&2
             exit 1
           fi

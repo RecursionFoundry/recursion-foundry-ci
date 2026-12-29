@@ -13,7 +13,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
-from recursion_foundry_ci.config import VALID_TRACKER_BACKENDS, Config
+from recursion_foundry_ci.config import VALID_TRACKER_BACKENDS, Config, LabelsConfig
 from recursion_foundry_ci.github import GitHubAPIError, GitHubClient
 
 READY_ISSUES_DEFAULT_LIMIT = 50
@@ -133,10 +133,10 @@ def _translate_github_error(exc: GitHubAPIError) -> TrackerAPIError:
     return translated(str(exc), status_code=exc.status_code, url=exc.url, body=exc.body)
 
 
-def _normalize_github_issue(data: dict[str, Any]) -> TrackerIssue:
+def _normalize_github_issue(data: dict[str, Any], labels_config: LabelsConfig) -> TrackerIssue:
     """Map a GitHub Issues-API payload onto the normalized `TrackerIssue` shape."""
     state = str(data.get("state") or "").lower()
-    labels = tuple(
+    labels = labels_config.spell(
         str(label.get("name") or "") if isinstance(label, dict) else str(label or "")
         for label in (data.get("labels") or [])
     )
@@ -183,9 +183,12 @@ class GitHubIssueTrackerAdapter:
     labels-first (parity with `[labels]` state-machine configuration).
     """
 
-    def __init__(self, github_client: GitHubClient, repo: str) -> None:
+    def __init__(
+        self, github_client: GitHubClient, repo: str, labels: LabelsConfig | None = None
+    ) -> None:
         self._client = github_client
         self._repo = repo
+        self._labels = labels or LabelsConfig()
         self._verified_issues: set[int] = set()
 
     def _ensure_issue(self, number: int) -> dict[str, Any]:
@@ -204,7 +207,7 @@ class GitHubIssueTrackerAdapter:
     def get_issue(self, issue_id: str) -> TrackerIssue:
         number = _coerce_issue_number(issue_id)
         data = self._ensure_issue(number)
-        return _normalize_github_issue(data)
+        return _normalize_github_issue(data, self._labels)
 
     def list_ready_issues(
         self, label: str, *, limit: int = READY_ISSUES_DEFAULT_LIMIT
@@ -238,7 +241,7 @@ class GitHubIssueTrackerAdapter:
                     f"Unexpected non-object entry in ready-issue list for {self._repo}"
                 )
             if "pull_request" not in item:
-                ready.append(_normalize_github_issue(item))
+                ready.append(_normalize_github_issue(item, self._labels))
         return ready
 
     def list_issue_comments(self, issue_id: str) -> list[dict[str, Any]]:
@@ -312,7 +315,7 @@ def create_issue_tracker(
                 github_client = UrllibGitHubClient.from_env()
             except GitHubAPIError as exc:
                 raise _translate_github_error(exc) from exc
-        return GitHubIssueTrackerAdapter(github_client, resolved_repo)
+        return GitHubIssueTrackerAdapter(github_client, resolved_repo, config.labels)
     if backend == "linear":
         # Imported lazily: `linear.py` imports the tracker protocol at module
         # scope, so an eager import here would be a circular import.

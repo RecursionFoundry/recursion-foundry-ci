@@ -1279,7 +1279,7 @@ def run_cli(
                     pr_obj.get("headRefOid") or (pr_obj.get("head") or {}).get("sha") or ""
                 )
                 head_moved = live_head_sha not in ("", args.head_sha)
-                live_labels = extract_label_names(pr_obj)
+                live_labels = extract_label_names(pr_obj, config.labels)
                 admission = is_pr_admitted(pr_obj, config, repo)
                 if str(pr_obj.get("state") or "").lower() != "open":
                     blocked_by = "not_open"
@@ -1321,7 +1321,7 @@ def run_cli(
             live_head_sha = str(
                 pr_obj.get("headRefOid") or (pr_obj.get("head") or {}).get("sha") or ""
             )
-            live_labels = extract_label_names(pr_obj)
+            live_labels = extract_label_names(pr_obj, config.labels)
             checks_eval = None
             if (
                 args.reviewer == config.bots.reviewer_login
@@ -1422,7 +1422,7 @@ def run_cli(
                 worker_outcome=args.worker_outcome,
                 before_sha=args.before_sha,
                 after_sha=after_sha,
-                live_labels=extract_label_names(pr_obj),
+                live_labels=extract_label_names(pr_obj, config.labels),
                 comments=comments,
                 config=config,
             )

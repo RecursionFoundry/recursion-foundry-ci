@@ -9,6 +9,7 @@ import pytest
 
 from recursion_foundry_ci.config import (
     ConfigError,
+    LabelsConfig,
     config_warnings,
     hitl_tracker_conflict,
     jira_label_problem,
@@ -202,6 +203,11 @@ def test_missing_security_section_gets_hardened_defaults() -> None:
         "^\\.gitleaks\\.toml$",
         "^\\.agentic-ci(?:\\.[^/]+)?\\.toml$",
     )
+
+
+def test_spell_returns_each_configured_spelling_once() -> None:
+    labels = LabelsConfig(ai_pr="Epic", container_labels=("epic", "Epic", "epic"))
+    assert labels.spell(["EPIC", "Bug", "AI-Approved"]) == ("Epic", "epic", "Bug", "ai-approved")
 
 
 def test_label_names_reject_commas() -> None:

@@ -25,6 +25,7 @@ from recursion_foundry_ci.preflight import check_pr_preflight
 from recursion_foundry_ci.tracker import TrackerAPIError
 from recursion_foundry_ci.watchdog import (
     WatchdogAllFetchesFailedError,
+    _has_active_label_events,
     evaluate_watchdog_candidate,
     format_watchdog_comment,
     run_orphan_sweep,
@@ -276,7 +277,7 @@ def test_watchdog_blocks_on_recent_check_runs_w5_proxy_and_label_events(
         workflow_runs=[],
         check_runs=[],
         issue_events=[
-            {"event": "unlabeled", "label": {"name": "ai-review-pending"}, "created_at": RECENT_TS}
+            {"event": "unlabeled", "label": {"name": "AI-Review-Pending"}, "created_at": RECENT_TS}
         ],
         comments=[],
         config=sample_config,
@@ -284,6 +285,9 @@ def test_watchdog_blocks_on_recent_check_runs_w5_proxy_and_label_events(
     )
     assert ev_lbl.stuck is False
     assert "label_events=True" in ev_lbl.reason
+
+    event = {"event": "labeled", "label": {"name": "needs-human"}, "created_at": RECENT_TS}
+    assert _has_active_label_events([event], ["Needs-Human"], NOW - timedelta(hours=3))
 
 
 def test_watchdog_idempotency_and_reflag_after_new_bot_review(sample_config: Config) -> None:
@@ -1391,6 +1395,7 @@ def test_watchdog_same_repo_finds_stuck_pr_behind_newer_non_admitted_prs(
     [
         {"labels": ("ai-pr", "needs-human")},
         {"labels": ("ai-pr", "ai-approved", "needs-human")},
+        {"labels": ("ai-pr", "Needs-Human")},
         {"labels": ("ai-pr",), "head_repo": "attacker/repo"},
         {"labels": ("ai-pr",), "draft": True},
     ],
