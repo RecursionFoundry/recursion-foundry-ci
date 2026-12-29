@@ -101,6 +101,11 @@ jobs:
       # in the candidate-selection step (public repos allow implicit metadata read).
       pull-requests: read
     steps:
+      # On a persistent runner, files from earlier jobs are left here, such as a PR that
+      # CI checked out. Python and the agents would load code from them.
+      - name: Start with an empty workspace
+        run: find "${GITHUB_WORKSPACE:?}/" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+
       - name: Checkout trusted control plane (default branch)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

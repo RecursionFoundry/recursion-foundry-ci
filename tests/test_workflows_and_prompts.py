@@ -1741,7 +1741,7 @@ def test_w2_pr_auto_review_conversion_invariants() -> None:
         assert with_cfg.get("permission-pull-requests") == "write"
 
     # Tamper-sweep structure: W2 x2 (primary + Tier-1 retry).
-    sweep_resets = [s for s in steps if "rm -rf _control_plane _rf_ci" in str(s.get("run") or "")]
+    sweep_resets = [s for s in steps if "-maxdepth 1 ! -name _" in str(s.get("run") or "")]
     assert len(sweep_resets) == 2, "W2 must run 2 tamper sweeps scrubbing _control_plane and _rf_ci"
     for reset in sweep_resets:
         run_cmd = str(reset["run"])
@@ -1840,7 +1840,7 @@ def test_w5_ci_review_gate_conversion_invariants() -> None:
     assert worker_with.get("permission-actions") == "read"
 
     # Tamper-sweep structure: W5 x1 (after worker, before safety-net).
-    sweep_resets = [s for s in steps if "rm -rf _control_plane _rf_ci" in str(s.get("run") or "")]
+    sweep_resets = [s for s in steps if "-maxdepth 1 ! -name _" in str(s.get("run") or "")]
     assert len(sweep_resets) == 1, "W5 must run 1 tamper sweep scrubbing _control_plane and _rf_ci"
     reset_run = str(sweep_resets[0]["run"])
     assert 'rm -f "$HOME/.gitconfig"' in reset_run
@@ -1958,7 +1958,7 @@ def test_w3_address_feedback_conversion_invariants() -> None:
     assert worker_with.get("hitl-webhook-url") == "${{ secrets.HITL_WEBHOOK_URL }}"
 
     # Tamper-sweep structure: W3 x1 (after worker, before safety-net).
-    sweep_resets = [s for s in steps if "rm -rf _control_plane _rf_ci" in str(s.get("run") or "")]
+    sweep_resets = [s for s in steps if "-maxdepth 1 ! -name _" in str(s.get("run") or "")]
     assert len(sweep_resets) == 1, "W3 must run 1 tamper sweep scrubbing _control_plane and _rf_ci"
     reset_run = str(sweep_resets[0]["run"])
     assert 'rm -f "$HOME/.gitconfig"' in reset_run
@@ -2185,7 +2185,7 @@ def test_w1_issue_to_pr_conversion_invariants() -> None:
     assert worker_with.get("working-directory") == "_worktree"
 
     # Tamper-sweep structure: 1 post-agent sweep scrubbing _control_plane + _rf_ci.
-    sweep_resets = [s for s in steps if "rm -rf _control_plane _rf_ci" in str(s.get("run") or "")]
+    sweep_resets = [s for s in steps if "-maxdepth 1 ! -name _" in str(s.get("run") or "")]
     assert len(sweep_resets) == 1, "W1 must run 1 tamper sweep scrubbing _control_plane and _rf_ci"
     reset_cmd = str(sweep_resets[0]["run"])
     assert 'rm -f "$HOME/.gitconfig"' in reset_cmd
@@ -2300,6 +2300,45 @@ def test_reusable_workflows_are_workflow_call_and_referenced() -> None:
         assert reusable_path.name in referenced, (
             f"{reusable_path.name} is not called by any workflow"
         )
+
+
+def _steps_by_reusable_workflow() -> dict[str, list[dict[str, Any]]]:
+    paths = sorted(WORKFLOWS_DIR.glob(REUSABLE_WORKFLOW_GLOB))
+    return {path.name: _reusable_steps(path.name) for path in paths}
+
+
+def _run_in_workspace(run: str, workspace: Path, link: Path) -> list[str]:
+    for name in ("json.py", ".opencode/plugins/x.ts", "_pr_worktree/a", "_worktree/a", "_rf_ci/a"):
+        (workspace / name).parent.mkdir(parents=True, exist_ok=True)
+        (workspace / name).write_text("", encoding="utf-8")
+    link.symlink_to(workspace)
+    env = {**os.environ, "GITHUB_WORKSPACE": str(link), "HOME": str(workspace.parent)}
+    subprocess.run(["bash", "-e", "-c", run], cwd=workspace, env=env, check=True)
+    link.unlink()
+    return sorted(path.name for path in workspace.iterdir())
+
+
+def test_reusable_workflows_start_with_an_empty_workspace(tmp_path: Path) -> None:
+    """Files of earlier jobs, such as a `json.py` of a PR, would run with the job's tokens."""
+    for name, steps in _steps_by_reusable_workflow().items():
+        assert steps[0].keys() == {"name", "run"}, f"{name}: always, and before anything else"
+        assert _run_in_workspace(steps[0]["run"], tmp_path / "ws", tmp_path / "link") == [], name
+
+
+def test_tamper_sweeps_leave_only_the_worktree_in_the_workspace(tmp_path: Path) -> None:
+    sweeps = 0
+    for name, steps in _steps_by_reusable_workflow().items():
+        worktrees = {
+            step["with"]["working-directory"]
+            for step in steps
+            if str(step.get("uses")).endswith("/run-agent")
+        }
+        for step in steps:
+            if "tamper sweep" in str(step.get("name")):
+                sweeps += 1
+                left = _run_in_workspace(step["run"], tmp_path / "ws", tmp_path / "link")
+                assert set(left) == worktrees, f"{name}: {step['name']}"
+    assert sweeps == 5
 
 
 def _workflow_on(doc: Any) -> Any:
