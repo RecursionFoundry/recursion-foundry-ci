@@ -5,7 +5,7 @@ name: CI Review Gate (W5)
 # Thin dogfood caller (REC-92 / 81c-2): the job body lives in
 # `reusable-ci-review-gate.yml`, which any repository may also call for
 # standalone verification (REC-80). This caller keeps the public filename, the
-# `workflow_run` trigger, the same-repo fork gate, and the job
+# `workflow_run` and `ready_for_review` triggers, the same-repo fork gate, and the job
 # `permissions:`/`concurrency:`; the reusable workflow owns the run steps.
 #
 # `concurrency:` is owned here: the reusable workflow must not duplicate it with
@@ -16,6 +16,9 @@ on:
   workflow_run:
     workflows: [CI]
     types: [completed]
+  # W5 skips drafts, and CI does not run again when one is marked ready.
+  pull_request:
+    types: [ready_for_review]
 
 permissions:
   contents: read
@@ -26,9 +29,22 @@ jobs:
     # Same-repo fork-PR gate: avoid dispatching the reusable workflow on fork
     # PRs or non-PR CI runs (the reusable workflow also enforces the same gate
     # as defense-in-depth).
+    # `ready_for_review` runs the workflow file from the PR itself, with this
+    # repository's secrets. So PRs without `ai-pr` need an admin's opt-in, and
+    # dependency bots always need the label: their unmerged action bumps would run here.
     if: >-
-      github.event.workflow_run.event == 'pull_request' &&
-      github.event.workflow_run.head_repository.full_name == github.repository
+      (
+        github.event.workflow_run.event == 'pull_request' &&
+        github.event.workflow_run.head_repository.full_name == github.repository
+      ) ||
+      (
+        github.event.action == 'ready_for_review' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        (contains(github.event.pull_request.labels.*.name, 'ai-pr') ||
+        (vars.RF_CI_REVIEW_UNLABELED_PRS == 'true' &&
+        github.event.pull_request.user.login != 'dependabot[bot]' &&
+        github.event.pull_request.user.login != 'renovate[bot]'))
+      )
     permissions:
       contents: read
       pull-requests: write
@@ -42,7 +58,7 @@ jobs:
       # A new run waits for the current one, so that no CI event cancels a CI fix. Of
       # several waiting runs GitHub keeps the newest. That one is enough, because each
       # run acts on the PR's current commit, whichever commit started it.
-      group: ci-review-gate-${{ github.event.workflow_run.head_branch }}
+      group: ci-review-gate-${{ github.event.workflow_run.head_branch || github.event.pull_request.head.ref }}
       cancel-in-progress: false
     uses: ./.github/workflows/reusable-ci-review-gate.yml
     with:

@@ -160,6 +160,14 @@ def test_triggers_that_cover_every_pr(tmp_path: Path, on: str) -> None:
         ("on:\n  pull_request:\n    branches: ['**', '!main']", "`branches` filter"),
         ("on:\n  pull_request:\n    branches-ignore: [main]", "`branches-ignore` filter"),
         ("on:\n  pull_request:\n    types: [labeled]", "`types` filter"),
+        ("on:\n  pull_request:\n    types: [ready_for_review, opened]", "`types` filter"),
+        (
+            "on:\n  push:\n  workflow_run:\n  pull_request:\n    types: [ready_for_review]",
+            "`types` filter",
+        ),
+        ("on:\n  workflow_run:\n  pull_request:\n    types: [labeled]", "`types` filter"),
+        # Expensive tests that do not run for drafts. Only W5 also has `workflow_run`.
+        ("on:\n  pull_request:\n    types: [ready_for_review]", "`types` filter"),
         ("on:\n  pull_request:\n    types: [opened]", "`types` filter"),
         ("on:\n  pull_request:\n    types: [synchronize]", "`types` filter"),
         ("on: push", "runs on `push`"),
@@ -191,6 +199,8 @@ def test_workflows_not_known_to_run_on_every_pr(tmp_path: Path, on: str, reason:
     [
         "on: workflow_call",
         "on: [pull_request_target, schedule]",
+        # W5 (REC-138).
+        "on:\n  workflow_run:\n    workflows: [CI]\n  pull_request:\n    types: [ready_for_review]",
         "on:\n  push:\n    branches: [main]",
         "on:\n  push:\n    branches: [main, develop]\n    tags: ['v*']",
         "on:\n  push:\n    tags:\n      - v*",
