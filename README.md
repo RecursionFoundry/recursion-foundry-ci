@@ -135,7 +135,6 @@ Without `uv`: `pip install ../recursion-foundry-ci`, then `rf-ci validate-config
 
 **4. Choose the model.** Skip this step unless one of these is true:
 
-- **Your workflows pin v0.3.0 or older** (see the comment after `uses:`), and your model is not `glm-5.3-flash`. Those releases know only that model. v0.4.0 and newer accept any model of your endpoint.
 - **Your model has a context window under 200,000 tokens, or allows fewer than 32,000 output tokens.** OpenCode assumes these limits for every model, and your endpoint may reject its requests.
 - **Your repository already has an `.opencode/` folder.** It replaces the built-in one, including the reviewer's instructions.
 
@@ -372,7 +371,7 @@ When using the OpenCode runtime (`AGENT_RUNTIME = "opencode"`, the default), the
 `AGENT_MODEL` / `REVIEWER_MODEL` must reference models provider-prefixed, e.g. `litellm/glm-5.3-flash`. Reviews use `REVIEWER_MODEL`, or `AGENT_MODEL` without it. Fixes and issues use only `AGENT_MODEL`.
 
 - **v0.4.0 and newer** stop before the agent starts if no model is set, or if the template does not have its provider. A `model` in your own template counts as set. OpenCode may use only the providers in the template, also for session titles. To use another one, add it under `providers`, for example `"openai": {}`.
-- **v0.3.0 and older do not stop.** Without a model, OpenCode chooses one itself. It then sends your code to a free model hosted by OpenCode (`opencode.ai`), or to any provider that has a key on the runner. Set both variables. In the log of the agent step, the line `> reviewer · <model>` or `> worker · <model>` shows which model a run used.
+- **v0.3.0 and older do not stop.** Without a model in these variables, OpenCode can choose one itself, also if an agent's file names a model. It then sends your code to a free model hosted by OpenCode (`opencode.ai`), or to any provider that has a key on the runner. Set both variables. In the log of the agent step, the line `> reviewer · <model>` or `> worker · <model>` shows which model a run used.
 
 ---
 
