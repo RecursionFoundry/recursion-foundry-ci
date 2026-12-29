@@ -10,6 +10,7 @@ from recursion_foundry_ci.checks import evaluate_checks
 from recursion_foundry_ci.config import Config
 from recursion_foundry_ci.markers import (
     MARKER_DEFERRED_WORKFLOWS,
+    MARKER_PROTECTED_PATHS_FLAGGED,
     MARKER_REVIEW_ATTEMPT,
     MARKER_REVIEW_ESCALATED,
     MARKER_TEST_FIX_ATTEMPT,
@@ -17,6 +18,7 @@ from recursion_foundry_ci.markers import (
 )
 from recursion_foundry_ci.recovery import (
     JIRA_ISSUE_ID_RE,
+    ci_fix_needs_scan,
     decide_ci_remediation_budget,
     decide_ci_remediation_post_run,
     decide_no_verdict_recovery,
@@ -333,6 +335,38 @@ def test_w3_noop_round_recovery_bot_vs_human_and_green_vs_red(sample_config: Con
             checks_evaluation=green_ci,
             config=sample_config,
         )
+
+
+@pytest.mark.parametrize(
+    ("comments", "needed"),
+    [
+        pytest.param([], False, id="no-fix"),
+        pytest.param([("flag", ORCH, "02")], False, id="flag-without-fix"),
+        pytest.param([("fix", ORCH, "01")], True, id="fix"),
+        pytest.param([("fix", "someone", "01")], False, id="fix-by-someone-else"),
+        pytest.param([("fix", ORCH, "01"), ("flag", ORCH, "02")], False, id="flagged"),
+        pytest.param([("fix", ORCH, "01"), ("flag", "ci-worker[bot]", "02")], True, id="forged"),
+        pytest.param(
+            [("fix", ORCH, "01"), ("flag", ORCH, "02"), ("fix", ORCH, "03")], True, id="fixed-again"
+        ),
+        pytest.param([("fix", ORCH, "01"), ("flag", ORCH, "01")], True, id="same-second"),
+        pytest.param([("fix", ORCH, "01"), ("flag", ORCH, "")], True, id="flag-without-time"),
+        pytest.param([("fix", ORCH, ""), ("flag", ORCH, "02")], True, id="fix-without-time"),
+    ],
+)
+def test_ci_fix_needs_scan_until_a_newer_flag(
+    comments: list[tuple[str, str, str]], needed: bool
+) -> None:
+    markers = {"fix": MARKER_TEST_FIX_ATTEMPT, "flag": MARKER_PROTECTED_PATHS_FLAGGED}
+    raw = [
+        {
+            "body": f"{markers[kind]}\ntext",
+            "user": {"login": author},
+            "created_at": f"2026-12-29T03:00:{second}Z" if second else None,
+        }
+        for kind, author, second in comments
+    ]
+    assert ci_fix_needs_scan(raw) is needed
 
 
 def test_w5_ci_remediation_budget_and_unchanged_sha_escalation(sample_config: Config) -> None:
