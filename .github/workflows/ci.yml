@@ -74,7 +74,7 @@ jobs:
           # jira.py today, but this explicit probe keeps the guarantee pinned
           # even if those imports ever become lazy (catches third-party
           # runtime deps in the tracker modules either way).
-          "$SMOKE_VENV/bin/python" -c "import recursion_foundry_ci.tracker, recursion_foundry_ci.linear, recursion_foundry_ci.jira, recursion_foundry_ci.discovery"
+          "$SMOKE_VENV/bin/python" -c "import recursion_foundry_ci.tracker, recursion_foundry_ci.linear, recursion_foundry_ci.jira, recursion_foundry_ci.discovery, recursion_foundry_ci.app_manifest"
           "$SMOKE_VENV/bin/rf-ci" --config .agentic-ci.toml validate-config >/dev/null
           "$SMOKE_VENV/bin/rf-ci" render-prompt \
             --template .github/prompts/w1-implement.md \
