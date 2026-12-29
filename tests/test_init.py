@@ -640,6 +640,8 @@ def _gate(plan: dict[str, Any]) -> dict[str, Any]:
         "[x], {y}",
         "- &a *b",
         "null",
+        "C/C++ CI",
+        "!Build? (#1)",
     ],
 )
 def test_unusual_names_survive(repo: Path, name: str) -> None:
@@ -647,7 +649,11 @@ def test_unusual_names_survive(repo: Path, name: str) -> None:
     ci = CI.replace("name: CI", f"name: {quoted}").replace("name: Tests", f"name: {quoted}")
     (repo / WORKFLOWS / "ci.yml").write_text(ci, encoding="utf-8")
     plan = _plan(*SET_UPS["standalone-review"])
-    assert _gate(plan)["workflows"] == [name]
+    # GitHub reads these as patterns, in which a backslash makes the next character literal.
+    (pattern,) = _gate(plan)["workflows"]
+    assert re.fullmatch(r"(\\[\\*?+!\[\]]|[^\\*?+!\[\]])+", pattern)
+    assert re.sub(r"\\(.)", r"\1", pattern) == name
+    assert plan["ci_workflows"] == [name]
     config = tomllib.loads(plan["files"][0]["content"])
     assert config["checks"]["required"] == [name]
     # Also as an answer, and in the text.

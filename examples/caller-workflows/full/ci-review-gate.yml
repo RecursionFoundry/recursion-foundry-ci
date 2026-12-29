@@ -12,6 +12,8 @@ name: CI Review Gate (W5)
 #
 # The `workflow_run.workflows` filter must name YOUR CI workflow by its `name:`
 # field (`CI` below — rename it if your CI workflow is named differently).
+# GitHub reads it as a pattern: put a `\` before each of \ * ? + ! [ ] in the
+# name, and quote it, as in ['C/C\+\+ CI'].
 #
 # `control-plane-ref` MUST equal the `uses:` ref SHA — never `github.sha` or
 # `github.event.repository.default_branch`, which resolve against YOUR

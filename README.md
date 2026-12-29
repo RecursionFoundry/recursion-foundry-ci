@@ -436,7 +436,8 @@ To do it by hand, copy the set you chose: `standalone-review/` (W2–W6, for PRs
 person) or `full/` (also W1 and the poller for Linear or Jira). If you started
 with `review-only/`, replace its files: here W5 requests the reviews, not W2
 itself. In `ci-review-gate.yml`, change `workflows: [CI]` to the `name:` of your
-CI workflow.
+CI workflow. GitHub reads it as a pattern: put a `\` before each of
+`\ * ? + ! [ ]` in the name, and quote it, as in `['C/C\+\+ CI']`.
 
 Every file pins one upstream commit twice, in `uses:` and in
 `control-plane-ref`. Keep both equal, and the same in all files. The reusable

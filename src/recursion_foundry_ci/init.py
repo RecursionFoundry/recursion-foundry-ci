@@ -919,7 +919,9 @@ def _replace_once(text: str, old: str, new: str) -> str:
 
 
 def _flow_list(names: tuple[str, ...]) -> str:
-    return f"workflows: [{', '.join(map(_quote, names))}]"
+    # GitHub reads them as patterns. Unescaped, `C++` is an error and `[CI] Build` never matches.
+    patterns = [re.sub(r"[\\*?+!\[\]]", r"\\\g<0>", name) for name in names]
+    return f"workflows: [{', '.join(map(_quote, patterns))}]"
 
 
 def _quote(text: str) -> str:
