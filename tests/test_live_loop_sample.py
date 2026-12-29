@@ -1,6 +1,6 @@
 import pytest
 
-from tests.live_loop_sample import average, chunks, clamp, first_items, last_items
+from tests.live_loop_sample import average, chunks, clamp, first_items, is_even, last_items
 
 
 def test_clamp_keeps_values_in_range() -> None:
@@ -53,3 +53,9 @@ def test_first_items() -> None:
 def test_first_items_rejects_negative_count() -> None:
     with pytest.raises(ValueError):
         first_items([1, 2, 3], -1)
+
+
+def test_is_even() -> None:
+    assert is_even(2)
+    assert is_even(0)
+    assert not is_even(3)

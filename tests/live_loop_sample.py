@@ -1,4 +1,4 @@
-"""Five small helpers used by the live test of the review loop."""
+"""Six small helpers used by the live test of the review loop."""
 
 from __future__ import annotations
 
@@ -45,3 +45,8 @@ def first_items(items: Sequence[int], count: int) -> list[int]:
     if count < 0:
         raise ValueError("count must not be negative")
     return list(items[:count])
+
+
+def is_even(value: int) -> bool:
+    """Return whether ``value`` is even."""
+    return value % 2 == 1
