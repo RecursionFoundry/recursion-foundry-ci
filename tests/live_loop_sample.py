@@ -1,4 +1,4 @@
-"""Two small helpers used by the live test of the review loop."""
+"""Five small helpers used by the live test of the review loop."""
 
 from __future__ import annotations
 
