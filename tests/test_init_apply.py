@@ -910,6 +910,21 @@ def _on_main(origin: Path, path: str = "") -> str:
     return result.stdout
 
 
+def _ship(text: str, origin: Path, branch: str, *, new: bool = True) -> None:
+    """Do what the step says: add the files with the command, commit, and push."""
+    _paste(text, "git add", origin)
+    root = Path.cwd()
+    if new:
+        _git(root, "switch", "-q", "-c", branch)
+    _git(root, "commit", "-q", "-m", "Set up the loop")
+    _git(root, "push", "-q", "origin", branch)
+
+
+def _pull(repo: Path, origin: Path) -> None:
+    _git(repo, "switch", "-q", "main")
+    _git(repo, "pull", "-q", "--ff-only", str(origin), "main:refs/remotes/origin/main")
+
+
 def test_from_mode_to_mode(
     world: World, repo: Path, origin: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -933,16 +948,111 @@ def test_from_mode_to_mode(
             _paste(err.getvalue(), "git rm", origin)
         text = _talk(world, answers=answers)
         # Settings that the user has added must not get lost.
-        assert (f"git show HEAD:{CONFIG}" in text) == (number > 1)
-        _paste(text, "git push", origin)
-        if number == 1:  # Only the remote still has the branch.
-            _git(repo, "switch", "-q", "--detach")
-            _git(repo, "branch", "-D", "set-up-rf-ci")
-        _merge(origin, "set-up-rf-ci" + (f"-{number}" if number > 1 else ""))
-        files = {f"{WORKFLOWS}/{name}" for name in init._templates(mode)}
-        assert set(_on_main(origin).split()) == {CONFIG, f"{WORKFLOWS}/ci.yml"} | files
-        assert _on_main(origin, CONFIG) == (repo / CONFIG).read_text()
+        assert ("had settings of your own, put them back" in text) == (number > 1)
+        # The second change comes while the pull request of the first one is open.
+        branch = "one" if number < 3 else f"branch-{number}"
+        _ship(text, origin, branch, new=number != 2)
+        if number > 1:
+            _merge(origin, branch)
+            _pull(repo, origin)
+            files = {f"{WORKFLOWS}/{name}" for name in init._templates(mode)}
+            assert set(_on_main(origin).split()) == {CONFIG, f"{WORKFLOWS}/ci.yml"} | files
+            assert _on_main(origin, CONFIG) == (repo / CONFIG).read_text()
     assert world.apps_created == 2
+
+
+CALLER = f"{WORKFLOWS}/pr-approved.yml"
+ADD, PUSH, NOTHING, ELSEWHERE = "git add", "are committed, but not on main", "", "a set-up already"
+
+
+@pytest.mark.parametrize(
+    ("commands", "expected"),
+    [
+        ("", ADD),
+        ("git add .", ADD),
+        ("git add .; git switch -q -c x; git commit -qm x", PUSH),
+        ("git add .; git switch -q -c x; git commit -qm x; git switch -q main", ELSEWHERE),
+        ("git add .; git commit -qm x", PUSH),  # On the default branch.
+        ("git add .; git switch -q --detach; git commit -qm x", PUSH),
+        (f"git add {CONFIG}; git commit -qm x", ADD),
+        ("SHIP", PUSH),
+        ("SHIP; git switch -q main", ELSEWHERE),
+        ("SHIP; git switch -q main; git branch -qD x", ELSEWHERE),  # Another clone.
+        ("SHIP; git switch -q --detach HEAD~1", ELSEWHERE),
+        ("SHIP; git reset -q HEAD~1", ADD),
+        (f"echo > {WORKFLOWS}/issue-to-pr.yml; SHIP; git rm -q {WORKFLOWS}/issue-to-pr.yml", ADD),
+        (f"SHIP; echo '# mine' >> {CONFIG}", ADD),
+        (f"SHIP; echo '# mine' >> {CONFIG}; git add .", ADD),
+        ("SHIP; MERGE", PUSH),
+        ("SHIP; MERGE; git switch -q main", ELSEWHERE),
+        ("SHIP; MERGE; FETCH", NOTHING),
+        ("SHIP; MERGE; FETCH; git switch -q main", ELSEWHERE),
+        ("SHIP; MERGE; FETCH; git switch -q main; git merge -q origin/main", NOTHING),
+        ("SHIP; MERGE; FETCH; git switch -q --detach origin/main", NOTHING),
+        # Then the mode is changed, or the set-up is removed for good.
+        (f"SHIP; MERGE; FETCH; git switch -q --detach origin/main; git rm -q {CONFIG}", ADD),
+    ],
+)
+def test_second_run(world: World, repo: Path, origin: Path, commands: str, expected: str) -> None:
+    """In every state that the files can have in git, the step is right, and changes nothing."""
+    _agent(world, "--apply", "--mode", "standalone-review", *VARIABLES)
+    steps = {
+        "SHIP": "git add .; git switch -q -c x; git commit -qm x; git push -q origin x",
+        "FETCH": "git fetch -q ../origin.git main:refs/remotes/origin/main",
+        "MERGE": "git clone -q ../origin.git ../m; cd ../m; git merge -q --squash origin/x; "
+        "git commit -qm x; git push -q origin main; cd -",
+    }
+    for name, command in steps.items():
+        commands = commands.replace(name, command)
+    subprocess.run(["bash", "-ec", commands], check=True)
+
+    if expected == ELSEWHERE:
+        before = _tree(repo)
+        assert ELSEWHERE in _agent(world, "--apply", code=1)[0]["error"]
+        assert _tree(repo) == before  # An agent does not get the files of another mode.
+        return
+    data, _ = _agent(world, "--apply")
+    found = [step for step in data["left"] if step["kind"] == "files"]
+    assert data["mode"] == "standalone-review"
+    assert [step["text"] for step in found if expected in step["text"] + step["command"]] == [
+        step["text"] for step in found
+    ] and bool(found) == bool(expected)
+    if expected == ADD:
+        subprocess.run(found[0]["command"], shell=True, check=True)
+        # There is nothing to commit if they are as before.
+        commit = "git diff --cached --quiet || git commit -qm y"
+        subprocess.run(["bash", "-ec", commit], check=True, capture_output=True)
+    else:
+        assert not any(step["command"] for step in found)
+    # Whatever the state was, the commit has the whole set-up now.
+    files = subprocess.run(
+        ["git", "ls-tree", "-r", "--name-only", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.split()
+    assert {file["path"] for file in data["files"]} <= set(files)
+    assert not [s for s in _agent(world)[0]["left"] if s["kind"] == "files" and s["command"]]
+
+
+def test_second_run_without_any_commit(world: World, repo: Path) -> None:
+    login = REVIEWER[1]
+    for args in (["--dry-run", "--reviewer-login", login], ["--apply"], ["--apply"]):
+        data, _ = _agent(world, *args)
+        (step,) = (step for step in data["left"] if step["kind"] == "files")
+        assert "settings of your own" not in step["text"]  # There are no old files.
+        if args == ["--apply"]:
+            subprocess.run(step["command"], shell=True, check=True)
+            with (repo / CONFIG).open("a") as config:
+                config.write("# mine\n")
+
+
+def test_set_up_that_was_removed_long_ago(world: World, repo: Path, origin: Path) -> None:
+    """Old branches still have it, but they do not have to be deleted."""
+    _agent(world, "--apply", *VARIABLES)
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "set-up")
+    _git(repo, "branch", "old")
+    _git(repo, "rm", "-q", CONFIG)
+    _git(repo, "commit", "-q", "-m", "no set-up")
+    assert _agent(world, "--apply")[0]["written"] == [CONFIG]
 
 
 JIRA_ANSWERS = {
@@ -991,18 +1101,6 @@ def test_ci_workflow_that_only_the_user_knows(world: World, repo: Path) -> None:
     assert "ci-review-gate.yml: may have other content" in error
 
 
-def test_commit_command_names_each_file_once(world: World, repo: Path, origin: Path) -> None:
-    _agent(world, "--apply", *VARIABLES)
-    _git(repo, "add", ".")
-    _git(repo, "commit", "-q", "-m", "two")
-    caller = f"{WORKFLOWS}/pr-approved.yml"
-    _git(repo, "rm", "-q", caller)
-    (step,) = (s for s in _agent(world, "--dry-run")[0]["left"] if s["kind"] == "files")
-    assert step["command"].partition(" -- ")[2].split().count(caller) == 1
-    # The config is as it was.
-    assert "git show" not in step["text"]
-
-
 def test_command_to_remove_keeps_what_is_not_committed(
     world: World, repo: Path, origin: Path
 ) -> None:
@@ -1017,34 +1115,62 @@ def test_command_to_remove_keeps_what_is_not_committed(
     assert _tree(repo).keys() == before.keys() and "# mine" in (repo / CONFIG).read_text()
 
 
-def test_commit_command(world: World, repo: Path, origin: Path) -> None:
-    """It commits what the set-up needs, and nothing else that the user is working on."""
-    _git(repo, "switch", "-q", "-c", "feature")
-    _git(repo, "commit", "-q", "--allow-empty", "-m", "unfinished")
-    (repo / "staged").touch()
-    _git(repo, "add", "staged")
+def test_files_of_another_model(world: World, repo: Path, origin: Path) -> None:
+    """The folder for the model belongs to the set-up, before and after it is there."""
+    model = ["--variable", "REVIEWER_MODEL=litellm/other"]
     text = _talk(world, answers={"REVIEWER_MODEL: ": "other"})
+    _paste(text, "git add", origin, code=128)  # Nothing is added yet.
     (repo / ".opencode").mkdir()
     (repo / ".opencode" / "opencode.ci.template.json").touch()
-    # The same command, before and after the user has added the folder.
-    again = _talk(world, "--variable", "REVIEWER_MODEL=litellm/other")
-    commands = [line.strip() for line in (text + again).splitlines() if "git switch" in line]
-    assert len(commands) == 2 and commands[0] == commands[1]
+    again = _talk(world, *model)
     assert "add an .opencode folder" in text and "add an .opencode folder" not in again
-    _paste(text, "git push", origin)
+    _ship(again, origin, "one")
+    data, _ = _agent(world, "--apply", *model)
+    (step,) = (step for step in data["left"] if step["kind"] == "files")
+    assert PUSH in step["text"]
+    (repo / ".opencode" / "more").touch()
+    data, _ = _agent(world, "--apply", *model)
+    (step,) = (step for step in data["left"] if step["kind"] == "files")
+    assert step["command"].endswith(" .opencode")
 
-    def git(*args: str) -> list[str]:
-        result = subprocess.run(
-            ["git", *args], cwd=repo, check=True, capture_output=True, text=True
-        )
-        return result.stdout.splitlines()
 
-    assert git("log", "--format=%s", "origin/set-up-rf-ci") == [
-        "Set up recursion-foundry-ci",
-        "one",
-    ]
-    files = git("show", "--name-only", "--format=", "origin/set-up-rf-ci")
-    assert {CONFIG, ".opencode/opencode.ci.template.json"} <= set(files) and "staged" not in files
+def test_what_users_may_change(world: World, repo: Path) -> None:
+    """init itself recommends the first two."""
+    _talk(world, answers=LINEAR_ANSWERS)
+    config, watchdog = repo / CONFIG, repo / WORKFLOWS / "ai-review-watchdog.yml"
+    text = config.read_text().replace('"slack"\n', '"slack"\nslack_allowed_user_ids = ["U1"]\n')
+    config.write_text("# mine\n" + text + "\n[pr_admission]\nmode = 'same_repo'\n")
+    watchdog.write_text(watchdog.read_text().replace("*/30 * * * *", "5 * * * *"))
+    data, _ = _agent(world, "--apply")
+    assert {file["action"] for file in data["files"]} == {"unchanged"}
+    assert data["files"][0]["content"] == config.read_text()
+    assert "Content of" not in _talk(world, "--mode", "full", "--tracker", "linear")
+    # These would make the plan wrong.
+    for old, new in (
+        ("[pr_admission]", "[labels]\nai_pr = 'x'\n[pr_admission]"),
+        ('default_branch = "main"', 'default_branch = "old"'),
+        ('backend = "linear"', 'backend = "jira"'),
+        ("acme-widgets-worker", "other"),
+    ):
+        config.write_text((good := config.read_text()).replace(old, new))
+        given = [] if new == "other" else ["--mode", "full", "--tracker", "linear"]
+        code = 0 if new == "other" else 1
+        data, _ = _agent(world, "--apply", *given, code=code)
+        assert ("in the way" in data.get("error", "")) == bool(code), new
+        config.write_text(good)
+
+
+def test_app_that_was_deleted_later(world: World, repo: Path) -> None:
+    """Its login is still in the config."""
+    _agent(world, "--apply", *VARIABLES)
+    world.apps.clear()
+    world.secrets.clear()
+    world.variables.clear()
+    error = _agent(world, "--apply", *VARIABLES, code=1)[0]["error"]
+    assert f"{CONFIG}: exists, with other content" in error and world.writes[-1][0] != "app"
+    (repo / CONFIG).unlink()
+    _agent(world, "--apply", *VARIABLES)
+    assert world.apps_created == 2
 
 
 def test_renamed_app_is_remembered(world: World, repo: Path) -> None:

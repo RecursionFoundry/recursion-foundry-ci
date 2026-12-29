@@ -265,7 +265,9 @@ def _present_mode(repo: Repo) -> str:
 
 
 def _present_tracker(repo: Repo) -> str:
-    return init.answers_in_config(repo.root).get("tracker", Options.tracker)
+    config = repo.root / init.DEFAULT_CONFIG_FILENAME
+    text = init._read(config) if config.is_file() else ""
+    return init.answers_in_config(text).get("tracker", Options.tracker)
 
 
 def _pick(answer: str, candidates: tuple[str, ...]) -> str:
@@ -702,8 +704,11 @@ def _recall_apps(options: Options, repo: Repo) -> Options:
         if repo.existing is not None and name in repo.existing:
             if not login and (found := _find_login(repo, role, app)):
                 options = replace(options, **{f"{role}_login": found})
-        elif app and login in ("", app["login"]) and not _is_gone(repo, role, app["login"]):
-            options = _with_app(options, role, app["login"], app["client_id"])
+        elif app and login in ("", app["login"]):
+            if _is_gone(repo, role, app["login"]):  # The config may still have it.
+                options = replace(options, **{f"{role}_login": ""})
+            else:
+                options = _with_app(options, role, app["login"], app["client_id"])
     return options
 
 
