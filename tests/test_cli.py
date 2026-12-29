@@ -12,6 +12,7 @@ import pytest
 
 from recursion_foundry_ci.cli import run_cli, write_github_outputs
 from recursion_foundry_ci.config import load_config
+from recursion_foundry_ci.github import GitHubAPIError
 from recursion_foundry_ci.jira import JiraAPIError, JiraAuthError, JiraNotFoundError
 from recursion_foundry_ci.linear import LinearAPIError, LinearNotFoundError, UrllibLinearClient
 from recursion_foundry_ci.markers import MARKER_DEFERRED_WORKFLOWS
@@ -222,6 +223,17 @@ def test_cli_preflight_scan_checks_reviews_recovery_watchdog_prompt_and_hitl(
     )
     assert code == 2
     assert json.loads(out)["clean"] is False
+
+    # --after-ci-fix: scan only after a W5 fix, and only a PR
+    scan = ["--config", github_cfg, "scan-protected-paths", "--repo", "org/repo"]
+    code, out, _ = _invoke([*scan, "--pr", "7", "--after-ci-fix"], client=fake_client)
+    assert (code, json.loads(out)["skipped"]) == (0, True)
+    fake_client.errors["list_issue_comments"] = GitHubAPIError("boom")
+    code, _, _ = _invoke([*scan, "--pr", "7", "--after-ci-fix"], client=fake_client)
+    assert code == 1
+    del fake_client.errors["list_issue_comments"]
+    code, _, err = _invoke([*scan, "--head", "x", "--after-ci-fix"], client=fake_client)
+    assert code == 1 and "requires --pr" in err
 
     # evaluate-checks
     code, out, err = _invoke(
