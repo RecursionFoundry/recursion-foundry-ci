@@ -1,11 +1,55 @@
 # Gitleaks configuration for recursion-foundry-ci.
-# Uses gitleaks' default built-in rules without disabling or weakening detectors.
-# For local-only overrides (never committed), pass a second config file:
-#   gitleaks detect -v --redact --config .gitleaks.toml --config .gitleaks.local.toml --source .
+#
+# All default rules of gitleaks are on. They come from [extend] below. Without
+# it, this file would replace them and the scan would find nothing.
+#
+# CI scans the history of all branches and reads this file from the default
+# branch. A pull request that changes it is still scanned with the old version.
+#
+# To scan before you push:
+#   gitleaks detect -v --redact --config .gitleaks.toml --source .
+#
+# Pass only one --config, because gitleaks ignores all but the last. For local
+# settings (never committed), pass a file that extends this one:
+#   [extend]
+#   path = ".gitleaks.toml"
 
 title = "recursion-foundry-ci gitleaks config"
-description = "Default gitleaks detectors with minimal example-file allowlist."
+description = "All default rules, with exemptions for the example file and three invented test values."
+
+[extend]
+useDefault = true
 
 [[allowlists]]
 description = "Ignore example configuration templates containing placeholder values."
 paths = ['''^\.agentic-ci\.example\.toml$''']
+
+# Three invented values in tests look like secrets. Each one is exempt only from
+# the rule that reports it, only in its file and only with its pattern. Any other
+# finding in these files still fails the scan.
+[[rules]]
+id = "generic-api-key"
+
+[[rules.allowlists]]
+description = "Webhook secret of the test: three words and the digits 0 to 9."
+condition = "AND"
+paths = ['''^deploy/linear-webhook-bridge/test/index\.test\.mjs$''']
+regexes = ['''^[a-z]{4}-[a-z]{7}-[a-z]{6}-\d{10}$''']
+stopwords = ["0123456789"]
+
+[[rules.allowlists]]
+description = "Body of the stand-in for a private key: a few words in base64."
+condition = "AND"
+paths = ['''^tests/test_app_manifest\.py$''']
+regexes = [
+  '''^[a-z]\d[A-Z][a-z]{3}[A-Z]\d[A-Z]{2}[a-z]{3}[A-Z]\d[a-z]{2}[A-Z]\d[a-z][A-Z]{2}\d[a-z][A-Z]{2}$''',
+]
+
+[[rules]]
+id = "atlassian-api-token"
+
+[[rules.allowlists]]
+description = "Jira account ID in which digits and letters alternate."
+condition = "AND"
+paths = ['''^tests/test_config\.py$''']
+regexes = ['''^(\d[a-f]){12}$''']
