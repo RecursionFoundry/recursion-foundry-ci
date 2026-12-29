@@ -28,5 +28,14 @@ def test_average() -> None:
     assert average([1.0, 2.0, 3.0]) == 2.0
 
 
+def test_average_returns_zero_for_no_values() -> None:
+    assert average([]) == 0.0
+
+
 def test_last_items() -> None:
     assert last_items([1, 2, 3], 2) == [2, 3]
+
+
+def test_last_items_returns_empty_for_count_zero() -> None:
+    assert last_items([1, 2, 3], 0) == []
+    assert last_items([1, 2, 3], -1) == []

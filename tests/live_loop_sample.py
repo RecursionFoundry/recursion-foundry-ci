@@ -22,9 +22,11 @@ def chunks(items: Sequence[int], size: int) -> list[list[int]]:
 
 def average(values: Sequence[float]) -> float:
     """Return the mean of ``values``, or ``0.0`` if there are none."""
-    return sum(values) / len(values)
+    return sum(values) / len(values) if values else 0.0
 
 
 def last_items(items: Sequence[int], count: int) -> list[int]:
     """Return the last ``count`` items in order, or an empty list if ``count`` is 0."""
+    if count <= 0:
+        return []
     return list(items[-count:])
