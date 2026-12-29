@@ -3,7 +3,7 @@
 # Defined before submodule imports so client modules can derive shared
 # constants (e.g. the default User-Agent in _http.py) from it without an
 # initialization-order hazard.
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 from recursion_foundry_ci.config import Config, ConfigError, load_config  # noqa: E402
 

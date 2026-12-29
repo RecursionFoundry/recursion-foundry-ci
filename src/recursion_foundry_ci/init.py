@@ -792,7 +792,10 @@ def _plan_settings(
         variables[client_id] = f"Client ID of the {app.role.title()} App"
         secrets[key] = f"Private key of the {app.role.title()} App, the whole .pem file"
     variables["LLM_BASE_URL"] = "Address of your OpenAI-compatible LLM endpoint"
-    model = 'such as litellm/glm-5.3-flash. For another model, see "Choose the model" in the README'
+    model = (
+        "such as litellm/glm-5.3-flash. If it takes less than 200,000 tokens of context or 32,000 "
+        'of output, see "Choose the model" in the README'
+    )
     variables["REVIEWER_MODEL"] = f"Model for reviews, {model}"
     if options.mode != "review-only":
         variables["AGENT_MODEL"] = f"Model for the worker, {model}"
@@ -868,10 +871,16 @@ def _add_notes(
             "above come from your working tree."
         )
     opencode = root / ".opencode"
-    if opencode.exists() and not (opencode / "opencode.ci.template.json").exists():
+    # `run-agent` falls back to the built-in `opencode.ci.template.json`, but not to these.
+    needed = ["agents/reviewer.md", "skills/pr-review/SKILL.md"]
+    if options.mode != "review-only":
+        needed.append("agents/worker.md")
+    lacking = [name for name in needed if not (opencode / name).exists()]
+    if opencode.exists() and lacking:
         notes.append(
-            "The repository has an .opencode folder, which replaces the built-in one. Add the "
-            'missing files as described under "Choose the model" in the README.'
+            "The repository has an .opencode folder, which replaces the built-in one, but lacks "
+            f"{', '.join(lacking)}. Copy what is missing from "
+            f"{UPSTREAM_URL}/tree/v{release.version}/.opencode, or the agent does not work."
         )
     if repo.private:
         poller = "" if options.tracker == "github" else f" and {POLLER} every 15"
@@ -1220,7 +1229,7 @@ def to_text(plan: Plan, written: tuple[str, ...] = (), *, dry_run: bool = True) 
         lines += [f"  {line}".rstrip() for line in config.splitlines()]
 
     lines += ["", *_steps(plan)]
-    # Nothing shows reliably how this was started, and PyPI may have a version without `init`.
+    # Nothing shows reliably how this was started.
     uvx = " (after `uvx --from ...`, if you used it)"
     if plan.notes:
         lines += ["", "Notes", *(f"  - {note}" for note in plan.notes)]

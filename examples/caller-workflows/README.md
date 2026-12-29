@@ -67,10 +67,14 @@ Bump the SHA in both places of every caller to upgrade the whole harness:
 
 - **Dependabot** (`github-actions` ecosystem) updates the `uses:` refs
   automatically but does **not** touch `with: control-plane-ref:` — sync the
-  two in the Dependabot PR (a one-line edit per workflow).
+  two in the Dependabot PR (a one-line edit per workflow). Until both are equal, the
+  engine and the agent step stay at the old release, often without an error.
 - **Renovate** can manage both with a `customManagers` regex matching the
   `reusable-*.yml@<SHA>` / `control-plane-ref: <SHA>` pair.
-- **Upgrading to v0.3.0:** do these three steps in one pull request.
+- **Upgrading from v0.3.0:** set both pins in every file. The callers need no other
+  change. With the `opencode` runtime, v0.4.0 and newer need a model and its provider,
+  see [OpenCode runtime notes](../../README.md#opencode-runtime-notes).
+- **Upgrading from v0.2.1 or older:** do these three steps in one pull request.
   1. Copy the W2, W3 and W4 callers of your set again. Those from v0.2.1 and
      earlier skip every PR without `ai-pr`, whatever `[pr_admission]` says.
   2. Add `actions: read` to the job `permissions:` of your W5 caller

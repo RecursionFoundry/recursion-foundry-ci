@@ -91,11 +91,16 @@ def github(monkeypatch: pytest.MonkeyPatch) -> FakeGitHub:
     for name in ("LINEAR_API_KEY", "JIRA_EMAIL", "JIRA_API_TOKEN", "GITHUB_ACTIONS"):
         monkeypatch.delenv(name, raising=False)
 
-    def no_network(tag: str) -> str:
+    # From the version bump until the templates pin the new release, every plan looks it up.
+    monkeypatch.setattr(init, "_look_up_tag", lambda tag: "c" * 40)
+    return fake
+
+
+def _no_look_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail(tag: str) -> str:
         raise InitError(f"Could not look up {tag}.")
 
-    monkeypatch.setattr(init, "_look_up_tag", no_network)
-    return fake
+    monkeypatch.setattr(init, "_look_up_tag", fail)
 
 
 @pytest.fixture
@@ -199,13 +204,15 @@ def test_development_version_pins_the_last_release_and_says_so(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _template_with_pin(monkeypatch, __version__)
-    plan = _plan(*REVIEWER)  # The look-up would fail.
+    _no_look_up(monkeypatch)
+    plan = _plan(*REVIEWER)
     assert plan["release"]["commit"] in (EXAMPLES / "full" / "pr-approved.yml").read_text()
     assert any("development version" in note for note in plan["notes"])
 
 
 def test_pin_without_a_look_up(monkeypatch: pytest.MonkeyPatch) -> None:
     _template_with_pin(monkeypatch, "0.0.1")
+    _no_look_up(monkeypatch)
     with pytest.raises(InitError, match="--pin"):
         find_release()
     assert find_release("b" * 40).commit == "b" * 40
@@ -1028,14 +1035,25 @@ def test_sparse_checkout(repo: Path) -> None:
 
 
 def test_own_opencode_folder(repo: Path) -> None:
-    def noted() -> bool:
-        return any(".opencode" in note for note in _plan(*REVIEWER)["notes"])
+    """It replaces the built-in one, except for the template, which `run-agent` falls back to."""
+    reviewer, skill, worker = "agents/reviewer.md", "skills/pr-review/SKILL.md", "agents/worker.md"
 
-    assert not noted()
+    def lacking(name: str) -> set[str]:
+        text = "".join(note for note in _plan(*SET_UPS[name])["notes"] if ".opencode" in note)
+        return {file for file in (reviewer, skill, worker, "template") if file in text}
+
+    assert lacking("full-github") == set()
     (repo / ".opencode").mkdir()
-    assert noted()
     (repo / ".opencode" / "opencode.ci.template.json").touch()
-    assert not noted()
+    assert lacking("review-only") == {reviewer, skill}
+    assert lacking("standalone-review") == {reviewer, skill, worker}
+    (repo / ".opencode" / "opencode.ci.template.json").unlink()
+    for file in (reviewer, skill):
+        assert (ROOT / ".opencode" / file).is_file()
+        (repo / ".opencode" / file).parent.mkdir(parents=True)
+        (repo / ".opencode" / file).touch()
+    assert lacking("review-only") == set()
+    assert lacking("full-github") == {worker}
 
 
 # ---------------------------------------------------------------------------
