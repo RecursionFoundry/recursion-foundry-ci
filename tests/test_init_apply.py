@@ -30,7 +30,19 @@ from recursion_foundry_ci.cli import run_cli
 from recursion_foundry_ci.config import load_config
 from recursion_foundry_ci.init import InitError
 from tests.test_app_manifest import _callback_url, _Form, _get
-from tests.test_init import CI, CONFIG, JIRA, MATRIX, REVIEWER, ROOT, WORKFLOWS, _git, _tree
+from tests.test_init import (
+    CI,
+    CONFIG,
+    JIRA,
+    MATRIX,
+    REVIEWER,
+    REVIEWER_FILES,
+    ROOT,
+    WORKER_FILES,
+    WORKFLOWS,
+    _git,
+    _tree,
+)
 
 SECRET = "c2VjcmV0"  # Part of every value that must not show up anywhere.
 APPS = {"reviewer": "acme-widgets-reviewer", "worker": "acme-widgets-worker"}
@@ -1155,7 +1167,8 @@ def test_git_that_does_not_show_new_files(world: World, repo: Path, setting: str
     (step,) = (step for step in data["left"] if step["kind"] == "files")
     assert CONFIG in step["command"]
     ignored = setting.startswith("core")
-    assert ("git add -f " in step["command"]) == ("needs `-f`" in step["text"]) == ignored
+    reason = f"because git ignores {CONFIG}"
+    assert ("git add -f " in step["command"]) == step["text"].endswith(reason) == ignored
     _git(repo, "add", "-f", WORKFLOWS)
     _git(repo, "commit", "-q", "-m", "x")
     for expected in (ADD, PUSH):
@@ -1178,7 +1191,9 @@ OPENCODE = set(init.OPENCODE_FILES)
         ("COPY; echo '*.template.json' > .gitignore", OPENCODE),
         ("COPY; echo node_modules > .opencode/.gitignore", OPENCODE),
         ("COPY; rm .opencode/agents/worker.md", OPENCODE - {".opencode/agents/worker.md"}),
-        # The team uses OpenCode. Our note says which files the folder lacks.
+        # The team uses OpenCode, so init writes what its folder lacks.
+        ("git add .opencode", REVIEWER_FILES),
+        ("git add .opencode; echo .opencode/ > .gitignore", REVIEWER_FILES),
         ("git add .opencode; COPY; rm $0", OPENCODE - {init.OPENCODE_TEMPLATE}),
         # The user's own OpenCode, which has nothing to do with the loop.
         ("", set()),
@@ -1198,11 +1213,12 @@ def test_own_opencode_folder_gets_committed(
     copy = f"cp -r {shlex.quote(str(ROOT / '.opencode'))} ."
     commands = commands.replace("COPY", copy)
     subprocess.run(["bash", "-ec", commands, init.OPENCODE_TEMPLATE], check=True)
-    team = mine if commands.startswith("git add .opencode;") else set()
+    team = mine if commands.startswith("git add .opencode") else set()
     text = _talk(world)
     assert ("The files in .opencode belong to the set-up: on main," in text) == bool(expected)
     ignored = "> .gitignore" in commands and bool(expected)
-    assert ("so the command needs `-f`" in text) == ("git add -f " in text) == ignored
+    reason = "The command needs `-f`, because git ignores .opencode/"
+    assert (reason in text) == ("git add -f " in text) == ignored
     assert "settings of your own" not in text
     _ship(text, origin, "one")
     _merge(origin, "one")
@@ -1242,6 +1258,38 @@ def test_own_opencode_folder_that_changes_later(
         elif number == 3:
             shutil.rmtree(repo / ".opencode")
     assert ".opencode" not in _on_main(origin)
+
+
+def test_team_that_uses_opencode(world: World, repo: Path, origin: Path) -> None:
+    """Without the agents on the default branch, each run ends with "Agent not found"."""
+    (repo / ".opencode" / "agents").mkdir(parents=True)
+    (repo / ".opencode" / "agents" / "docs.md").write_text("mine")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "OpenCode")
+    _git(repo, "push", "-q", "origin", "main")
+    expected = {".opencode/agents/docs.md"}
+    for branch, answers, new in (
+        ("one", {}, REVIEWER_FILES),
+        ("two", STANDALONE, WORKER_FILES),
+    ):
+        if branch == "two":
+            _paste(
+                _agent(world, "--mode", "standalone-review", code=1)[0]["error"], "git rm", origin
+            )
+        text = _talk(world, answers=answers)
+        for path in new:
+            # Once before the consent, and once in the list of what was written.
+            line = f"{path} (the loop needs it in your .opencode folder)"
+            assert text.count(line) == 2 and text.index(line) < text.index(CONSENT)
+        _ship(text, origin, branch)
+        _merge(origin, branch)
+        _pull(repo, origin)
+        expected |= new
+        on_main = _on_main(origin).split()
+        assert {path for path in on_main if path.startswith(".opencode/")} == expected
+        data, _ = _agent(world, "--apply")
+        assert data["written"] == [] and _files_step(world) is None
+    assert _on_main(origin, ".opencode/agents/docs.md") == "mine"
 
 
 def test_git_variables_of_a_hook(world: World, repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -69,14 +69,11 @@ POLLER = "tracker-intake-poll.yml"
 PROVIDER = "litellm"
 DEFAULT_MODEL = f"{PROVIDER}/glm-5.3-flash"
 OPENCODE_TEMPLATE = ".opencode/opencode.ci.template.json"
+# Each agent of the loop, and its skill.
+_REVIEWER_FILES = (".opencode/agents/reviewer.md", ".opencode/skills/pr-review/SKILL.md")
+_WORKER_FILES = (".opencode/agents/worker.md", ".opencode/skills/batch-fix/SKILL.md")
 # What the README lets users copy. Their own folder may have more, such as `node_modules`.
-OPENCODE_FILES = (
-    OPENCODE_TEMPLATE,
-    ".opencode/agents/reviewer.md",
-    ".opencode/agents/worker.md",
-    ".opencode/skills/batch-fix/SKILL.md",
-    ".opencode/skills/pr-review/SKILL.md",
-)
+OPENCODE_FILES = (OPENCODE_TEMPLATE, *_REVIEWER_FILES, *_WORKER_FILES)
 # Goes with a command to run. Nothing shows reliably how this was started.
 UVX_HINT = " (after `uvx --from ...`, if you used it)"
 # The documentation calls the workflows W1 to W6.
@@ -526,6 +523,7 @@ def make_plan(options: Options, repo: Repo, release: Release) -> Plan:
             content = _replace_once(content, "workflows: [CI]", _flow_list(ci_workflows))
         is_open = name == CI_GATE and not ci_workflows
         contents[f"{WORKFLOWS_DIR}/{name}"] = None if is_open else content
+    contents |= _missing_opencode(repo.root, options.mode)
     files = _compare(repo.root, contents)
     if existing := [file.path for file in files if file.action == "exists"]:
         notes.append(
@@ -653,6 +651,29 @@ def _has_own_opencode(root: Path) -> bool:
     """
     in_git = _git(root, "ls-files", "--", ".opencode", problem="Could not list the files")
     return bool(in_git) or (root / OPENCODE_TEMPLATE).is_file()
+
+
+def _missing_opencode(root: Path, mode: str) -> dict[str, str]:
+    """What the loop needs, but the user's .opencode folder lacks, with the content.
+
+    OpenCode stops if it does not find the agent. `run-agent` falls back only for the template.
+    """
+    if not (root / ".opencode").is_dir() or not _has_own_opencode(root):
+        return {}
+    names = list(_REVIEWER_FILES)
+    # A worker of the user's own may do without our skill.
+    if mode != "review-only" and not (root / _WORKER_FILES[0]).exists():
+        names += _WORKER_FILES
+    bundled = resources.files("recursion_foundry_ci") / "opencode"
+    missing = {}
+    for name in names:
+        # git adds nothing behind a symbolic link, so take the path that it leads to.
+        path = (root / name).resolve()
+        if not path.exists():
+            key = path.relative_to(root).as_posix() if path.is_relative_to(root) else name
+            source = bundled / name.removeprefix(".opencode/")
+            missing[key] = source.read_text(encoding="utf-8")
+    return missing
 
 
 def _choose_checks(
@@ -1028,18 +1049,6 @@ def _add_notes(
         )
     if kept := sorted(variable_values(options).keys() & (repo.existing or frozenset())):
         notes.append(f"Set already, so init does not change it: {', '.join(kept)}")
-    opencode = root / ".opencode"
-    # `run-agent` falls back to the built-in `opencode.ci.template.json`, but not to these.
-    needed = ["agents/reviewer.md", "skills/pr-review/SKILL.md"]
-    if options.mode != "review-only":
-        needed.append("agents/worker.md")
-    lacking = [name for name in needed if not (opencode / name).exists()]
-    if opencode.exists() and lacking and _has_own_opencode(root):
-        notes.append(
-            "The repository has an .opencode folder, which replaces the built-in one, but lacks "
-            f"{', '.join(lacking)}. Copy what is missing from "
-            f"{UPSTREAM_URL}/tree/v{release.version}/.opencode, or the agent does not work."
-        )
     if repo.private:
         poller = "" if options.tracker == "github" else f" and {POLLER} every 15"
         notes.append(
@@ -1466,6 +1475,8 @@ def to_text(
 
 
 def describe_file(path: str) -> str:
+    if path.startswith(".opencode/"):
+        return f"{path} (the loop needs it in your .opencode folder)"
     name = path.removeprefix(f"{WORKFLOWS_DIR}/")
     return f"{path} ({WORKFLOWS[name]})" if name in WORKFLOWS else path
 
@@ -1530,12 +1541,10 @@ def steps_left(plan: Plan, installed: frozenset[str] = frozenset()) -> tuple[Ste
         steps.append(Step("repository-setting", item.id, item.text, url=item.url))
 
     planned = [file.path for file in plan.files]
-    opencode: list[str] = []
     if _has_own_opencode(repo.root):
         # Also new ones that git ignores, but none behind a symbolic link.
         args = ("ls-files", "--cached", "--others", "--", *OPENCODE_FILES)
-        opencode = _git(repo.root, *args, problem="No files").splitlines()
-    planned += opencode
+        planned += _git(repo.root, *args, problem="No files").splitlines()
     # Also those that the user has removed.
     paths = (*planned, *(f"{WORKFLOWS_DIR}/{name}" for name in WORKFLOWS))
     args = ("status", "--porcelain", "--untracked-files=normal", "--", *paths)
@@ -1559,7 +1568,7 @@ def steps_left(plan: Plan, installed: frozenset[str] = frozenset()) -> tuple[Ste
                 ". If the old ones had settings of your own, put them back before you commit: after "
                 "this command, `git diff --cached` shows what changed"
             )
-        if opencode:
+        if any(path.startswith(".opencode/") for path in planned):
             text += (
                 f". The files in .opencode belong to the set-up: on {main}, that folder replaces "
                 "the built-in one. If the agents need others of yours there, add them too"
@@ -1570,7 +1579,8 @@ def steps_left(plan: Plan, installed: frozenset[str] = frozenset()) -> tuple[Ste
         args = ("ls-files", "--cached", "--others", "--ignored", "--exclude-standard")
         ignored = _git(repo.root, *args, "--", *listed, problem="No files")
         if ignored:
-            text += ". Git ignores some of these files, so the command needs `-f`"
+            names = ", ".join(ignored.splitlines())
+            text += f". The command needs `-f`, because git ignores {names}"
         force = "-f " if ignored else ""
         command = f"{_in_root(repo.root)}git add {force}{shlex.join(listed)}"
         steps.append(Step("files", "", text, command))

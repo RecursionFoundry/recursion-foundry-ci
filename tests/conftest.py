@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -25,6 +26,19 @@ from recursion_foundry_ci.tracker import (
     TrackerIssue,
     TrackerNotFoundError,
 )
+
+
+@pytest.fixture(autouse=True)
+def _git_as_on_a_runner(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The same git everywhere: without the settings of whoever runs the tests.
+
+    A runner has no identity, and `git commit` fails without one.
+    """
+    for scope in ("GLOBAL", "SYSTEM"):
+        monkeypatch.setenv(f"GIT_CONFIG_{scope}", os.devnull)
+    for role in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{role}_NAME", "t")
+        monkeypatch.setenv(f"GIT_{role}_EMAIL", "t@example.com")
 
 
 @dataclass

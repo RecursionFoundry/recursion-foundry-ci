@@ -1052,29 +1052,70 @@ def test_sparse_checkout(repo: Path) -> None:
     assert _run(*REVIEWER)[0] == 0
 
 
-def test_own_opencode_folder(repo: Path) -> None:
-    """It replaces the built-in one, except for the template, which `run-agent` falls back to."""
-    reviewer, skill, worker = "agents/reviewer.md", "skills/pr-review/SKILL.md", "agents/worker.md"
+REVIEWER_FILES = {".opencode/agents/reviewer.md", ".opencode/skills/pr-review/SKILL.md"}
+WORKER_FILES = {".opencode/agents/worker.md", ".opencode/skills/batch-fix/SKILL.md"}
 
-    def lacking(name: str) -> set[str]:
-        text = "".join(note for note in _plan(*SET_UPS[name])["notes"] if ".opencode" in note)
-        return {file for file in (reviewer, skill, worker, "template") if file in text}
 
-    assert lacking("full-github") == set()
+@pytest.mark.parametrize(
+    ("commands", "review_only", "with_fixes"),
+    [
+        (":", set(), set()),
+        # It is only for the user's own OpenCode, so the loop never sees it.
+        ("mkdir .opencode", set(), set()),
+        ("mkdir .opencode; touch .opencode/x; git add .", REVIEWER_FILES, WORKER_FILES),
+        (
+            'mkdir .opencode; echo \'{"provider": {"litellm": 0}}\' > $0',
+            REVIEWER_FILES,
+            WORKER_FILES,
+        ),
+        ("COPY; git add .", set(), set()),
+        # On the way back to the built-in folder.
+        ("COPY; git add .; rm -r .opencode", set(), set()),
+        # Whatever the user has, it is not in the way.
+        ("COPY; for f in .opencode/*/*.md .opencode/*/*/*.md; do echo > $f; done", set(), set()),
+        ("COPY; rm -r .opencode/skills", {".opencode/skills/pr-review/SKILL.md"}, set()),
+        (
+            "COPY; echo > .opencode/skills/batch-fix/SKILL.md; rm .opencode/agents/worker.md",
+            set(),
+            {".opencode/agents/worker.md"},
+        ),
+        # git adds nothing behind a link, and one that leads out of the repository is not ours.
+        (
+            "mkdir -p .opencode mine; ln -s ../mine .opencode/agents; git add .",
+            {"mine/reviewer.md", ".opencode/skills/pr-review/SKILL.md"},
+            {"mine/worker.md", ".opencode/skills/batch-fix/SKILL.md"},
+        ),
+        ("touch .opencode; git add .", set(), set()),
+    ],
+)
+def test_what_the_opencode_folder_lacks(
+    repo: Path, commands: str, review_only: set[str], with_fixes: set[str]
+) -> None:
+    """It replaces the built-in one as a whole, except for the template."""
+    commands = commands.replace("COPY", f"cp -r {shlex.quote(str(ROOT / '.opencode'))} .")
+    subprocess.run(["bash", "-ec", commands, init.OPENCODE_TEMPLATE], check=True)
+    before = _tree(repo)
+    for name, expected in (
+        ("review-only", review_only),
+        ("standalone-review", review_only | with_fixes),
+    ):
+        files = {file["path"]: file for file in _plan(*SET_UPS[name])["files"]}
+        new = {path for path in files if path != CONFIG and WORKFLOWS not in path}
+        assert new == expected
+        for path in new:
+            source = path.replace("mine/", ".opencode/agents/")
+            content = (ROOT / source).read_text(encoding="utf-8")
+            assert files[path] == {"path": path, "action": "create", "content": content}
+    assert _tree(repo) == before
+
+
+def test_opencode_folder_that_leads_out_of_the_repository(repo: Path) -> None:
+    (repo.parent / "mine").mkdir()
     (repo / ".opencode").mkdir()
-    (repo / ".opencode" / "opencode.ci.template.json").write_text('{"provider": {"x": {}}}')
-    assert lacking("review-only") == {reviewer, skill}
-    assert lacking("standalone-review") == {reviewer, skill, worker}
-    (repo / ".opencode" / "opencode.ci.template.json").unlink()
-    for file in (reviewer, skill):
-        assert (ROOT / ".opencode" / file).is_file()
-        (repo / ".opencode" / file).parent.mkdir(parents=True)
-        (repo / ".opencode" / file).touch()
-    # Without a template, and not in git, it is the user's own. The loop never sees it.
-    assert lacking("full-github") == set()
-    _git(repo, "add", ".opencode")
-    assert lacking("review-only") == set()
-    assert lacking("full-github") == {worker}
+    (repo / ".opencode" / "agents").symlink_to(repo.parent / "mine")
+    _git(repo, "add", ".")
+    assert ".opencode/agents is a symbolic link" in _error(*REVIEWER)
+    assert not list((repo.parent / "mine").iterdir())
 
 
 @pytest.mark.parametrize(
@@ -1105,6 +1146,14 @@ def test_the_built_in_opencode_folder() -> None:
     files = {path.relative_to(ROOT) for path in (ROOT / ".opencode").rglob("*") if path.is_file()}
     own = {path.as_posix() for path in files if "node_modules" not in path.parts}
     assert own == set(init.OPENCODE_FILES)
+    bundled = ROOT / "src" / "recursion_foundry_ci" / "opencode"
+    copies = {path.relative_to(bundled).as_posix(): path for path in bundled.rglob("*.md")}
+    # Without the template, for which `run-agent` falls back to the built-in one.
+    assert {f".opencode/{name}" for name in copies} == own - {init.OPENCODE_TEMPLATE}
+    for name, path in copies.items():
+        assert path.read_bytes() == (ROOT / ".opencode" / name).read_bytes(), (
+            "Edit .opencode/, then copy its agents and skills to src/recursion_foundry_ci/opencode/"
+        )
 
 
 # ---------------------------------------------------------------------------

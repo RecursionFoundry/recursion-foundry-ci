@@ -450,8 +450,9 @@ uvx --from recursion-foundry-ci@latest rf-ci init
 It reads your CI workflows and asks what it cannot know. Then it shows what it will do, and
 changes nothing on GitHub before you agree. It creates the Apps with you in the browser,
 stores their keys, creates missing labels and variables, lets `gh` ask you for the secrets,
-and writes the files. At the end it lists what is left, such as merging the files. It
-replaces nothing that exists. If it is interrupted, run it again: it goes on where it
+and writes the files. If your repository uses OpenCode itself, that includes the agents that
+your `.opencode/` folder lacks. At the end it lists what is left, such as merging the files.
+It replaces nothing that exists. If it is interrupted, run it again: it goes on where it
 stopped. To change the mode later, also run it again: it first gives you the command that
 removes the old files.
 
