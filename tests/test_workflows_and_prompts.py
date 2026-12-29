@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 
+from recursion_foundry_ci.cli import run_cli
 from recursion_foundry_ci.config import (
     DEPENDENCY_BOT_LOGINS,
     ChecksConfig,
@@ -3434,15 +3435,26 @@ def test_w2_refuses_a_mode_that_w3_and_w4_would_ignore(sample_config: Config) ->
     "name",
     ["reusable-address-feedback.yml", "reusable-pr-approved.yml", "reusable-ci-review-gate.yml"],
 )
-@pytest.mark.parametrize("engine_output", ["admitted=false\\nfixes_allowed=false", "proceed=true"])
+@pytest.mark.parametrize("engine", ["current", "f273e0f", "v0.2.1"])
 def test_preflight_step_rejects_an_older_engine(
-    tmp_path: Path, name: str, engine_output: str
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], name: str, engine: str
 ) -> None:
-    """Otherwise W3 and W5 would silently stop fixing, and W4 would not enforce admission."""
+    """Otherwise W3 and W5 would silently stop fixing, and W4 would not enforce admission.
+
+    The examples pinned f273e0f before v0.3.0. It has no `--after-ci-fix`, which argparse
+    reports with exit code 2, as if the scan had found changes. W3 does not need it.
+    """
+    assert run_cli(["scan-protected-paths", "--help"]) == 0
+    usage = capsys.readouterr().out if engine == "current" else "--pr PR"
+    engine_output = "proceed=true" if engine == "v0.2.1" else "admitted=false\\nfixes_allowed=false"
     (step,) = [s for s in _reusable_steps(name) if s.get("id") == "preflight"]
     output = tmp_path / "out"
     stub = tmp_path / "rf-ci"
-    stub.write_text(f'#!/bin/bash\necho -e "{engine_output}" >> "{output}"\n', encoding="utf-8")
+    stub.write_text(
+        f'#!/bin/bash\nif [ "$2" = "--help" ]; then echo "$USAGE"; exit; fi\n'
+        f'echo -e "{engine_output}" >> "{output}"\n',
+        encoding="utf-8",
+    )
     stub.chmod(0o755)
     env = {
         "PATH": f"{tmp_path}:{os.environ['PATH']}",
@@ -3450,9 +3462,12 @@ def test_preflight_step_rejects_an_older_engine(
         "GH_REPO": "org/repo",
         "PR_NUMBER": "1",
         "GITHUB_OUTPUT": str(output),
+        "USAGE": usage,
     }
     result = subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True, text=True)
-    assert (result.returncode == 0) is engine_output.startswith("admitted")
+    needs_flag = name != "reusable-address-feedback.yml"
+    accepted = engine == "current" or (engine == "f273e0f" and not needs_flag)
+    assert (result.returncode == 0) is accepted
     assert ("set control-plane-ref" in result.stderr) is (result.returncode != 0)
 
 
@@ -3723,6 +3738,8 @@ def test_w5_requests_no_review_before_the_safety_net_passed(sample_config: Confi
     # The scan's own `run_fix` switch comes from the budget step.
     (step,) = [s for s in _reusable_steps(name) if s.get("id") == "safety-net"]
     assert step["env"]["RUN_FIX"] == "${{ steps.budget.outputs.run_fix }}"
+    # The flag only counts if github-actions[bot] posted it.
+    assert step["env"]["GH_TOKEN"] == "${{ secrets.GITHUB_TOKEN }}"
     assert "continue-on-error" not in step
 
 
@@ -3735,6 +3752,7 @@ class _FakePr:
         # None makes the files request fail.
         self.files: list[str] | None = ["src/app.py"]
         self.failing = ""
+        self.labels: list[str] = []
         self.clock = 0
 
     def comment(self, body: str, author: str = "github-actions[bot]") -> None:
@@ -3756,6 +3774,7 @@ class _FakePr:
         log = self.dir / "log"
         log.write_text("", encoding="utf-8")
         files = None if self.files is None else [{"filename": f} for f in self.files]
+        payload = {"head": {"sha": "sha-1"}, "labels": [{"name": n} for n in self.labels]}
         stubs = {
             "rf-ci": f"""
 import sys
@@ -3772,10 +3791,11 @@ if command != "evaluate-checks":
     print(command, file=open({str(log)!r}, "a"))
 """,
             "gh": f"""
-import json, sys
+import json, subprocess, sys
 args = " ".join(sys.argv[1:])
-if ".head.sha" in args:
-    print("sha-1")
+if "--jq" in args:
+    print("read-pr", file=open({str(log)!r}, "a"))
+    subprocess.run(["jq", "-r", sys.argv[-1]], input={json.dumps(payload)!r}, text=True, check=True)
 elif "/labels --method POST" in args:
     if {self.failing!r} == "label":
         sys.exit(1)
@@ -3805,6 +3825,8 @@ elif args.startswith("pr comment"):
             kind, _, rest = line.partition(" ")
             if kind == "comment":
                 self.comment(json.loads(rest))
+            if kind == "label":
+                self.labels.append(rest)
             actions.append(line if kind == "label" else kind)
         return result.returncode == 0, actions
 
@@ -3883,17 +3905,23 @@ def test_w4_does_not_approve_an_unscanned_ci_fix(tmp_path: Path) -> None:
         name = "Apply ai-approved label when fresh and CI-green"
         return pr.run("reusable-pr-approved.yml", name, REVIEW_COMMIT_ID="sha-1")
 
-    approved = (True, ["label ai-approved", "comment", "tracker-mirror-outcome"])
+    # The PR is read after the scan: a commit pushed in between must not be approved.
+    approved = (True, ["read-pr", "label ai-approved", "comment", "tracker-mirror-outcome"])
     pr.files = [".opencode/agents/worker.md"]
     assert approve() == approved
     pr.comment(MARKER_TEST_FIX_ATTEMPT)
     assert approve() == (False, ["comment"])
+    assert "W5 has worked on this PR" in pr.comments[-1]["body"]
+    # A failed scan says nothing about W5. The job's failure step comments.
     pr.files = None
-    assert approve() == (False, ["comment"])
+    assert approve() == (False, [])
     pr.files = ["src/app.py"]
     assert approve() == approved
     pr.files = [".opencode/agents/worker.md"]
+    # W5 can flag the PR after W4's preflight.
     assert pr.w5_scan() == (False, FLAGGED)
+    assert approve() == (False, ["read-pr"])
+    pr.labels.remove("needs-human")
     assert approve() == approved
 
 
@@ -4293,7 +4321,7 @@ def test_w4_outdated_approval_without_worker_app(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("name", "worker_text"),
     [
-        ("Auto-dismiss bot approval on job failure", "consistency; W5 will re-request review once"),
+        ("Auto-dismiss bot approval on job failure", "W5 will re-request review after the next"),
         ("Reject approval when CI is not green", "ci_details"),
     ],
 )

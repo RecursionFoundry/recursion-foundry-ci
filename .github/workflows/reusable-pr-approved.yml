@@ -159,8 +159,9 @@ jobs:
           set -euo pipefail
           rf-ci --config "$RF_CI_CONFIG" --github-output "$GITHUB_OUTPUT" \
             preflight-pr --repo "$GH_REPO" --pr "$PR_NUMBER"
-          # An older engine may not enforce admission. Failing here dismisses the approval.
-          if ! grep -q '^admitted=' "$GITHUB_OUTPUT"; then
+          # An older engine lacks the scan below, and may not enforce admission. Failing
+          # here dismisses the approval.
+          if [[ "$(rf-ci scan-protected-paths --help)" != *--after-ci-fix* ]]; then
             echo "::error::rf-ci is older than this workflow: set control-plane-ref to the same SHA as the reusable workflow." >&2
             exit 1
           fi
@@ -328,21 +329,31 @@ jobs:
         run: |
           set -euo pipefail
           # W5 scans its worker's commits before it requests a review, but a review can
-          # also start without W5, or W5's scan can fail. This runs before the head check
-          # below, so the scan covers the approved commit.
-          if ! rf-ci --config "$RF_CI_CONFIG" scan-protected-paths \
-            --repo "$GH_REPO" --pr "$PR_NUMBER" --after-ci-fix; then
-            echo "::error::Protected-path scan after a CI fix failed or found changes that W5 has not reported yet; refusing to apply ai-approved." >&2
-            gh pr comment "$PR_NUMBER" --body "\`ai-approved\` was not added. W5 has worked on this PR, and the protected-path scan failed or found changes that W5 has not reported yet. Re-run CI to make W5 scan again."
+          # also start without W5, or W5's scan can fail. This runs before the PR is
+          # read below, so the scan covers the approved commit.
+          SCAN_EXIT=0
+          rf-ci --config "$RF_CI_CONFIG" scan-protected-paths \
+            --repo "$GH_REPO" --pr "$PR_NUMBER" --after-ci-fix || SCAN_EXIT=$?
+          if [ "$SCAN_EXIT" -eq 2 ]; then
+            gh pr comment "$PR_NUMBER" --body "\`ai-approved\` was not added. W5 has worked on this PR, and the PR has protected-path changes that W5 has not reported yet. Re-run CI to make W5 scan it."
+          fi
+          if [ "$SCAN_EXIT" -ne 0 ]; then
+            echo "::error::Protected-path scan failed or found changes (exit ${SCAN_EXIT}); refusing to apply ai-approved." >&2
             exit 1
           fi
           # Re-verify at apply time: the freshness/CI snapshot was taken earlier in
           # the job; a push or new check-run landing in between must not be stamped
           # with ai-approved (TOCTOU). Fail here on any drift — the failure handler
           # then auto-dismisses the approval.
-          LIVE_HEAD="$(gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}" --jq '.head.sha')"
+          LIVE_PR="$(gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}" --jq '.head.sha, .labels[].name')"
+          LIVE_HEAD="${LIVE_PR%%$'\n'*}"
           if [ "$LIVE_HEAD" != "$REVIEW_COMMIT_ID" ]; then
             echo "::error::PR head moved during verification (${REVIEW_COMMIT_ID} -> ${LIVE_HEAD}); refusing to apply ai-approved." >&2
+            exit 1
+          fi
+          # W5 may have flagged the PR since the preflight. The scan above then passes.
+          if grep -Fxq -- "${{ steps.cfg.outputs.label_needs_human }}" <<< "$LIVE_PR"; then
+            echo "::error::PR was labeled ${{ steps.cfg.outputs.label_needs_human }} during verification; refusing to apply ai-approved." >&2
             exit 1
           fi
           set +e
@@ -421,7 +432,7 @@ jobs:
             "repos/${GH_REPO}/pulls/${PR_NUMBER}/reviews/${REVIEW_ID}/dismissals" \
             -f message="Bot approval auto-dismissed: post-approval verification (W4) failed before checks could be confirmed." \
             --silent; then
-            NEXT="W5 will re-request review once required checks are green."
+            NEXT="W5 will re-request review after the next green CI run, unless \`${{ steps.cfg.outputs.label_needs_human }}\` is on."
             if [ "$HAS_WORKER_APP" != "true" ]; then
               NEXT="add \`${{ steps.cfg.outputs.label_review_requested }}\` to request a new review."
             fi

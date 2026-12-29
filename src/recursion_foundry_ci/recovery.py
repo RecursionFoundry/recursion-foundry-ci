@@ -505,9 +505,10 @@ def ci_fix_needs_scan(comments: Sequence[dict[str, Any]]) -> bool:
 
     A protected-path flag newer than the last attempt ends that. Its comment is posted
     after `needs-human` was added, and W4 and W5 do nothing while that label is on, so
-    somebody has removed it since. A flag that is not provably newer does not count.
-    Only W5 posts the marker: its runs for a branch never overlap, so no worker can push
-    after the flag. W3 can flag a PR while a W5 worker is still running.
+    they only go on once somebody has removed it. W5 can add it while W4 is running, so
+    W4 checks the label again after the scan. A flag that is not provably newer does not
+    count. Only W5 posts the marker: its runs for a branch never overlap, so no worker
+    can push after the flag. W3 can flag a PR while a W5 worker is still running.
     """
     if not count_marker(comments, MARKER_TEST_FIX_ATTEMPT, author_login=ORCHESTRATION_LOGIN):
         return False
