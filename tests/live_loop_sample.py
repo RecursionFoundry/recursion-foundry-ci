@@ -49,4 +49,4 @@ def first_items(items: Sequence[int], count: int) -> list[int]:
 
 def is_even(value: int) -> bool:
     """Return whether ``value`` is even."""
-    return value % 2 == 1
+    return value % 2 == 0
