@@ -772,6 +772,7 @@ jobs:
           NEEDS_HUMAN_LABEL: ${{ steps.cfg.outputs.label_needs_human }}
           STATE_NEEDS_HUMAN: ${{ steps.cfg.outputs.tracker_state_needs_human }}
           CLAIM_OUTCOME: ${{ steps.claim.outcome }}
+          AGENT_ERROR: ${{ steps.worker.outputs.error }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           RF_CI_HITL_BACKEND: ${{ vars.HITL_BACKEND || '' }}
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
@@ -788,7 +789,7 @@ jobs:
           if [ "$CLAIM_OUTCOME" = "failure" ]; then
             FAILURE_BODY="W1 failed while claiming tracker issue (ready-label removal / in-progress state mirror) for \`${TARGET_BRANCH}\` (run: ${RUN_URL}). Marked \`needs-human\`."
           else
-            FAILURE_BODY="W1 implementation worker failed on branch \`${TARGET_BRANCH}\` (run: ${RUN_URL}). Marked \`needs-human\`."
+            FAILURE_BODY="W1 implementation worker failed on branch \`${TARGET_BRANCH}\` (run: ${RUN_URL}). ${AGENT_ERROR:+${AGENT_ERROR} }Marked \`needs-human\`."
           fi
           # Backend-agnostic escalation (REC-58): the configured tracker
           # client owns the escalation comment + label + state on every

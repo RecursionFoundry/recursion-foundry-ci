@@ -4361,6 +4361,7 @@ def test_w2_escalates_a_dead_review_without_worker_app(tmp_path: Path) -> None:
     def run(has_app: str, token: str, code: int, **changes: Any) -> list[str]:
         decision = _decision(has_worker_app=has_app == "true", **changes)
         env = {"HAS_WORKER_APP": has_app, "RETRY_TOKEN": token, "HEAD_SHA": "sha-1"}
+        env["AGENT_ERROR"] = ""
         return _run_step(tmp_path, "reusable-pr-auto-review.yml", FINAL_STEP, decision, code, **env)
 
     calls = run("false", "", 1)
@@ -4386,6 +4387,86 @@ def test_w2_escalates_a_dead_review_without_worker_app(tmp_path: Path) -> None:
     # The key is set but no token could be minted.
     calls = run("true", "", 1)
     assert _added(calls) == [] and _comments(calls) == ""
+
+
+NO_MODEL = "No model is set. Set `AGENT_MODEL` to `litellm/<model>`."
+
+
+@pytest.mark.parametrize("has_app", ["true", "false"])
+def test_w2_escalates_a_missing_model_at_once(tmp_path: Path, has_app: str) -> None:
+    """Another run would fail the same way, and use up a retry."""
+    calls = _run_step(
+        tmp_path,
+        "reusable-pr-auto-review.yml",
+        FINAL_STEP,
+        # What `rf-ci` decides for --no-worker-app.
+        _decision(has_worker_app=False, primary_exit_code=1),
+        code=1,
+        HAS_WORKER_APP=has_app,
+        RETRY_TOKEN="app",
+        HEAD_SHA="sha-1",
+        AGENT_ERROR=NO_MODEL,
+    )
+    assert any("decide-no-verdict" in c and "--no-worker-app" in c for c in calls)
+    assert _added(calls) == ["github needs-human"]
+    assert f"no verdict for `sha-1`. {NO_MODEL} Please review it yourself." in _comments(calls)
+    assert "add `ai-review-requested`" in _comments(calls)
+    assert "ai-review-attempt" not in _comments(calls)
+
+
+@pytest.mark.parametrize(
+    ("workflow", "name", "rf_ci", "before", "after"),
+    [
+        (
+            "reusable-issue-to-pr.yml",
+            "Notify human on worker failure",
+            "{}",
+            "(run: run_url). ",
+            "Marked `needs-human`.",
+        ),
+        (
+            "reusable-address-feedback.yml",
+            "Notify human on worker failure",
+            "{}",
+            "(run: run_url). ",
+            "Marked `needs-human`.",
+        ),
+        (
+            "reusable-ci-review-gate.yml",
+            "Escalate when CI remediation failed or pushed no commits",
+            '{"escalate": true, "already_escalated": false, "marker": "m"}',
+            "on this attempt. ",
+            "Please take over",
+        ),
+    ],
+)
+def test_worker_failures_name_a_missing_model(
+    tmp_path: Path, workflow: str, name: str, rf_ci: str, before: str, after: str
+) -> None:
+    for error, text in ((NO_MODEL, f"{NO_MODEL} "), ("", "")):
+        calls = _run_step(tmp_path, workflow, name, rf_ci, AGENT_ERROR=error)
+        assert any(f"{before}{text}{after}" in c for c in calls if "comment" in c)
+
+
+@pytest.mark.parametrize(
+    ("workflow", "agent", "name"),
+    [
+        ("reusable-pr-auto-review.yml", "reviewer", FINAL_STEP),
+        ("reusable-issue-to-pr.yml", "worker", "Notify human on worker failure"),
+        ("reusable-address-feedback.yml", "worker", "Notify human on worker failure"),
+        (
+            "reusable-ci-review-gate.yml",
+            "worker",
+            "Escalate when CI remediation failed or pushed no commits",
+        ),
+    ],
+)
+def test_escalations_read_the_error_of_the_agent_step(workflow: str, agent: str, name: str) -> None:
+    steps = _reusable_steps(workflow)
+    (escalate,) = [s for s in steps if s.get("name") == name]
+    assert escalate["env"]["AGENT_ERROR"] == f"${{{{ steps.{agent}.outputs.error }}}}"
+    (run,) = [s for s in steps if s.get("id") == agent]
+    assert run["uses"].endswith("/run-agent")
 
 
 def test_w2_push_during_review_without_worker_app_is_no_failure(tmp_path: Path) -> None:

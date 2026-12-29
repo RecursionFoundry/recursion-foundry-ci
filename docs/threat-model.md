@@ -168,6 +168,15 @@ Autonomous coding agents read repository files, issue text, dependency READMEs, 
 
 Any secret injected into the agent process environment (for example, `LITELLM_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or a GitHub App installation token exported to `GH_TOKEN`) **is readable by any shell tool call the agent executes**. Prompt instructions ("do not print secrets") are not a security boundary.
 
+### Which Model Provider Gets Your Code
+
+The agent sends the prompt, the PR or issue text, and the files and command output it reads to its model provider.
+
+- **`opencode`:** only to providers in the trusted template `opencode.ci.template.json`; the built-in one has `LLM_BASE_URL`. `run-agent` stops before the agent starts if no model is set or the template does not have its provider. It also denies OpenCode every other provider (`provider.use` policies), including OpenCode's own hosted models and providers that have a key on the runner. **v0.3.0 has neither check:** without a model, OpenCode chooses one itself, by default a free one hosted at `opencode.ai`.
+- **`claude-code` and `codex`:** to the account that the CLI is signed in to on the runner. Without a model, the CLI uses its own default.
+
+An explicit `allow` policy outranks this if it is in the template, in your trusted `.opencode/opencode.json`, in the OpenCode configuration of a self-hosted runner, or set by the OpenCode Console organization that the runner is signed in to. This is also no egress control: the agent has a shell, and OpenCode offers it web search and web fetch.
+
 ### Concrete Mitigations
 
 1. **Virtual, spend-capped, model-scoped LLM gateway keys (strongly recommended):**

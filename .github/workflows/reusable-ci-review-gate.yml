@@ -679,6 +679,7 @@ jobs:
           PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
           BEFORE_SHA: ${{ steps.preflight.outputs.head_sha }}
           WORKER_OUTCOME: ${{ steps.worker.outcome }}
+          AGENT_ERROR: ${{ steps.worker.outputs.error }}
           RUN_URL: ${{ steps.pr.outputs.run_url }}
           # REC-41 outcome mirroring (see the workflow-changes escalation).
           LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
@@ -711,7 +712,7 @@ jobs:
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_needs_human }}"
           if [ "$ALREADY_ESCALATED" != "true" ]; then
             gh pr comment "$PR_NUMBER" --body "${MARKER}
-          Automated CI remediation could not push a fix on this attempt. Please take over this PR manually.
+          Automated CI remediation could not push a fix on this attempt. ${AGENT_ERROR:+${AGENT_ERROR} }Please take over this PR manually.
 
           Latest CI run: ${RUN_URL}"
           fi

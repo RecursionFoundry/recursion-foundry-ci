@@ -180,6 +180,13 @@ inputs:
     description: Optional comma-separated Tailscale tags for the ephemeral node.
     default: ''
 
+outputs:
+  error:
+    description: >-
+      Why the agent was not started, for a comment to a person. Set when
+      runtime=opencode has no usable model; empty otherwise.
+    value: ${{ steps.opencode-cfg.outputs.error }}
+
 runs:
   using: composite
   steps:
@@ -393,6 +400,7 @@ runs:
         CP_DIR: ${{ steps.paths.outputs.control_plane_dir }}
         AGENT_NAME: ${{ inputs.agent }}
         INPUT_OPENCODE_VERSION: ${{ inputs.opencode-version }}
+        MODEL: ${{ inputs.model }}
       run: |
         set -euo pipefail
         VERSION="$(printf '%s' "$INPUT_OPENCODE_VERSION" | tr -d '[:space:]')"
@@ -419,21 +427,71 @@ runs:
         elif [ -n "$ACTION_TEMPLATE_FILE" ] && [ -f "$ACTION_TEMPLATE_FILE" ]; then
           TEMPLATE_FILE="$ACTION_TEMPLATE_FILE"
         fi
+        # Without any template, no provider is configured, and the check below stops.
+        RENDERED_CFG="{}"
         if [ -n "$TEMPLATE_FILE" ]; then
           RENDERED_CFG="$(rf-ci render-prompt \
             --template "$TEMPLATE_FILE" \
             --allow DEFAULT_AGENT \
             --require DEFAULT_AGENT \
             --var "DEFAULT_AGENT=${AGENT_NAME}")"
-          # Validate strict JSON before exporting
-          COMPACT_CFG="$(python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin), separators=(",", ":")))' <<< "$RENDERED_CFG")"
-          DELIM="RF_CI_OC_CFG_$(python3 -c 'import secrets; print(secrets.token_hex(8))')"
-          {
-            printf 'OPENCODE_CONFIG_CONTENT<<%s\n' "$DELIM"
-            printf '%s\n' "$COMPACT_CFG"
-            printf '%s\n' "$DELIM"
-          } >> "$GITHUB_ENV"
         fi
+        # Validate strict JSON before exporting, and settle the model and its
+        # provider here. Left to itself, OpenCode takes any provider it knows,
+        # such as its own hosted one or one with a key on the runner, and sends
+        # the code there.
+        COMPACT_CFG="$(python3 -c '
+        import json, os, sys
+        config = json.load(sys.stdin)
+
+        # Statements of the template itself come later, so they win.
+        providers = config.get("enabled_providers", [*config.get("provider", {}), *config.get("providers", {})])
+        allowed = [p for p in providers if p not in config.get("disabled_providers", [])]
+        experimental = config.setdefault("experimental", {})
+        experimental["policies"] = [
+            {"action": "provider.use", "resource": "*", "effect": "deny"},
+            *({"action": "provider.use", "resource": p, "effect": "allow"} for p in allowed),
+            *experimental.get("policies", []),
+        ]
+
+        # The reference is <provider>/<model>[#variant]. The model may contain slashes.
+        requested = os.environ.get("MODEL", "") or config.get("model", "")
+        if isinstance(requested, dict):
+            requested = "{providerID}/{model}".format(**requested)
+        provider, _, model = requested.partition("/")
+        model = model.partition("#")[0]
+        if not model or provider not in allowed:
+            variables = "`AGENT_MODEL`"
+            if os.environ["AGENT_NAME"] == "reviewer":
+                variables = "`REVIEWER_MODEL` or `AGENT_MODEL`"
+            example = allowed[0] if allowed else "<provider>"
+            names = ", ".join(allowed) or "none"
+            problem = "No model is set"
+            if requested:
+                problem = (
+                    f"The model {json.dumps(requested)} is not `<provider>/<model>` with a provider"
+                    " from the OpenCode template"
+                )
+            error = (
+                f"{problem}, so the agent was not started. Set the repository variable {variables} to"
+                f" `{example}/<model>`, under Settings > Secrets and variables > Actions > Variables."
+                f" Providers in the template (`.opencode/opencode.ci.template.json`): {names}."
+            )
+            with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                print(f"error={error}", file=output)
+            sys.exit(f"::error::{error}")
+
+        # OpenCode ignores or refuses a model that its provider does not declare.
+        if provider in config.get("providers", {}):
+            config["providers"][provider].setdefault("models", {}).setdefault(model, {})
+        print(json.dumps(config, separators=(",", ":")))
+        ' <<< "$RENDERED_CFG")"
+        DELIM="RF_CI_OC_CFG_$(python3 -c 'import secrets; print(secrets.token_hex(8))')"
+        {
+          printf 'OPENCODE_CONFIG_CONTENT<<%s\n' "$DELIM"
+          printf '%s\n' "$COMPACT_CFG"
+          printf '%s\n' "$DELIM"
+        } >> "$GITHUB_ENV"
 
     # 8. Optional Tailscale join for GitHub-hosted runners (no-op when the
     #    caller did not configure the OAuth inputs). Deliberately placed AFTER

@@ -631,6 +631,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           BRANCH: ${{ github.event.pull_request.head.ref }}
+          AGENT_ERROR: ${{ steps.worker.outputs.error }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           # REC-41 outcome mirroring (see the workflow-changes escalation).
           LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
@@ -647,7 +648,7 @@ jobs:
         run: |
           set -euo pipefail
           gh pr comment "$PR_NUMBER" \
-            --body "W3 worker failed while addressing feedback on branch \`${BRANCH}\` (run: ${RUN_URL}). Marked \`needs-human\`."
+            --body "W3 worker failed while addressing feedback on branch \`${BRANCH}\` (run: ${RUN_URL}). ${AGENT_ERROR:+${AGENT_ERROR} }Marked \`needs-human\`."
           gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels" --method POST -f "labels[]=${{ steps.cfg.outputs.label_needs_human }}"
           rf-ci --config "$RF_CI_CONFIG" tracker-mirror-outcome \
             --issue "$LINKED_ISSUE_ID" --outcome needs-human \

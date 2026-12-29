@@ -133,13 +133,27 @@ uvx --from ../recursion-foundry-ci rf-ci validate-config
 
 Without `uv`: `pip install ../recursion-foundry-ci`, then `rf-ci validate-config`.
 
-**4. Choose the model.** The built-in OpenCode configuration knows one model, `litellm/glm-5.3-flash`. If your endpoint serves it under the name `glm-5.3-flash`, skip this step. For another model, copy the whole folder. This overwrites files of the same name, so do not repeat it after your changes:
+**4. Choose the model.** Skip this step unless one of these is true:
+
+- **Your workflows pin v0.3.0**, as the copied files do today, and your model is not `glm-5.3-flash`. v0.3.0 knows only that model. Newer releases accept any model of your endpoint.
+- **Your model has a context window under 200,000 tokens, or allows fewer than 32,000 output tokens.** OpenCode assumes these limits for every model, and your endpoint may reject its requests.
+- **Your repository already has an `.opencode/` folder.** It replaces the built-in one, including the reviewer's instructions.
+
+In these cases, copy the whole folder. This overwrites files of the same name, so do not repeat it after your changes:
 
 ```bash
 cp -r ../recursion-foundry-ci/.opencode .
 ```
 
-In `.opencode/opencode.ci.template.json`, replace `glm-5.3-flash` under `models` with the model name your endpoint uses. Keep the other files: your folder replaces the built-in one, including the reviewer's instructions. If your repository already has an `.opencode/` folder, you need this step too: add `agents/`, `skills/pr-review/` and the template to it.
+In `.opencode/opencode.ci.template.json`, replace `glm-5.3-flash` under `models` with the model name your endpoint uses. If its limits are lower, add them:
+
+```json
+"models": {
+  "<your model>": { "limit": { "context": 128000, "output": 16384 } }
+}
+```
+
+Keep the other files, because your folder replaces the built-in one as a whole.
 
 **5. Set the secrets, variables and labels.**
 
@@ -353,9 +367,12 @@ The full schema — including `[labels]`, `[bots]`, `[tracker]`/`[linear]`/`[jir
 When using the OpenCode runtime (`AGENT_RUNTIME = "opencode"`, the default), the agent's OpenCode configuration is rendered from the trusted control-plane template `.opencode/opencode.ci.template.json` (`LLM_BASE_URL` / `LLM_API_KEY` supply the gateway endpoint and key). Two constraints learned during production bring-up:
 
 - **Use a non-reserved provider id.** `openai-compatible` is an OpenCode-reserved id and yields an **empty model registry**; register your OpenAI-compatible gateway under a custom id such as `litellm`.
-- **Declare gateway models explicitly.** Runtime `/models` discovery is unreliable in clean CI environments (it only works locally when your maintainer auth state masks the gap), so list every model in the template's `providers.<id>.models` block.
+- **Gateway models must be declared.** Runtime `/models` discovery is unreliable in clean CI environments (it only works locally when your maintainer auth state masks the gap). Releases after v0.3.0 declare the model that `AGENT_MODEL` / `REVIEWER_MODEL` names, if the template has its provider. With v0.3.0, list it in the template's `providers.<id>.models` block. That block is also the place for a model's `limit`: without one, OpenCode assumes 200,000 tokens of context and 32,000 of output.
 
-`AGENT_MODEL` / `REVIEWER_MODEL` must then reference models provider-prefixed, e.g. `litellm/glm-5.3-flash`. Both behaviors are covered by template invariant tests in `tests/`.
+`AGENT_MODEL` / `REVIEWER_MODEL` must reference models provider-prefixed, e.g. `litellm/glm-5.3-flash`. Reviews use `REVIEWER_MODEL`, or `AGENT_MODEL` without it. Fixes and issues use only `AGENT_MODEL`.
+
+- **Releases after v0.3.0** stop before the agent starts if no model is set, or if the template does not have its provider. A `model` in your own template counts as set. OpenCode may use only the providers in the template, also for session titles. To use another one, add it under `providers`, for example `"openai": {}`.
+- **v0.3.0 does not stop.** Without a model, OpenCode chooses one itself. It then sends your code to a free model hosted by OpenCode (`opencode.ai`), or to any provider that has a key on the runner. Set both variables. In the log of the agent step, the line `> reviewer · <model>` or `> worker · <model>` shows which model a run used.
 
 ---
 
@@ -486,7 +503,9 @@ Create and install two dedicated GitHub Apps on your repository. Review-only nee
 | `LLM_BASE_URL` | Variable | ✅ (OpenCode) | OpenAI-compatible LLM gateway |
 | `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_BASE_URL` | Vars/Secrets | — | LLM tracing (Langfuse) |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | Variable | — | OTel tracing export |
-| `AGENT_RUNTIME`, `AGENT_MODEL`, `REVIEWER_MODEL` | Variables | — | Runtime/model selection |
+| `AGENT_MODEL` | Variable | ✅ (OpenCode, not for review-only) | Model for W1, W3 and W5, such as `litellm/glm-5.3-flash`. W2 uses it too if `REVIEWER_MODEL` is not set |
+| `REVIEWER_MODEL` | Variable | ✅ (OpenCode, unless `AGENT_MODEL` is set) | Model for W2 |
+| `AGENT_RUNTIME` | Variable | — | `opencode` (default), `claude-code`, `codex` or `custom-command` |
 | `RF_CI_CONFIG_PATH` | Variable | — | End-to-end config file selection (agent runtime **and** every trusted `rf-ci` orchestration step): names an `.agentic-ci.toml`-schema config inside the trusted control plane — W1–W5 agent runs + orchestration, W4, W6 watchdog, and the tracker intake poller (e.g. `.agentic-ci.qa.toml` for a Jira-backend QA tracker). Unset → `.agentic-ci.toml`. The value must be a **repo-relative path with no leading `/`** (it is joined under `_control_plane/` by control-plane-rooted workflows; an absolute path fails closed at `validate-config`). The file must exist in the **default-branch** checkout (fail-closed error otherwise), so merge the config file to `main` **before** setting the variable. `ci.yml` (this repo's own CI) always validates the shipped default config and is intentionally not switchable |
 | `RF_CI_REVIEW_UNLABELED_PRS` | Variable | — | Set to `true` when `[pr_admission].mode` is `authors` or `same_repo`, so W3 and W4 also run on PRs without `ai-pr`, and `auto-start` reviews them. Read [PR admission](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/docs/architecture.md) first |
 | `RUNNER_LABEL`, `*_TIMEOUT_MINUTES`, `*_SETUP_COMMAND` | Variables | — | Runner and per-workflow tuning |
