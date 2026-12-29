@@ -1,13 +1,16 @@
 # Gitleaks configuration for recursion-foundry-ci.
 #
 # All default rules of gitleaks are on. They come from [extend] below. Without
-# it, this file would replace them and the scan would find nothing.
+# it, this file would replace them.
 #
 # CI scans the history of all branches and reads this file from the default
 # branch. A pull request that changes it is still scanned with the old version.
+# Exemptions are only possible here: CI ignores gitleaks:allow comments and
+# .gitleaksignore files.
 #
-# To scan before you push:
-#   gitleaks detect -v --redact --config .gitleaks.toml --source .
+# To scan before you push, with the same options as CI:
+#   gitleaks detect -v --redact --no-color --ignore-gitleaks-allow \
+#     --log-opts="--all --full-history --text -m" --config .gitleaks.toml
 #
 # Pass only one --config, because gitleaks ignores all but the last. For local
 # settings (never committed), pass a file that extends this one:
@@ -53,3 +56,10 @@ description = "Jira account ID in which digits and letters alternate."
 condition = "AND"
 paths = ['''^tests/test_config\.py$''']
 regexes = ['''^(\d[a-f]){12}$''']
+
+# The default rule finds a Telegram bot token only after a name that contains
+# "telegr". Here, the format of the token is enough.
+[[rules]]
+id = "telegram-bot-api-token"
+regex = '''([0-9]{5,16}:A[A-Za-z0-9_-]{34})(?:[^A-Za-z0-9_-]|$)'''
+keywords = [":a"]

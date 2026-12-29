@@ -355,4 +355,54 @@ jobs:
 
           export PATH="${TOOLS}:${PATH}"
           gitleaks version
-          gitleaks detect -v --redact --config _scanner_config/.gitleaks.toml --source .
+
+          # Only the config on main can exempt a finding. So the scan ignores
+          # gitleaks:allow comments and .gitleaksignore, and --text makes git show
+          # files that .gitattributes would hide. With -m, git also shows what was
+          # changed in merge commits.
+          # --no-color keeps the text around a finding out of the log. It can be a
+          # part of another secret.
+          rm -rf .gitleaksignore
+          scan() { # <config> <repository>
+            gitleaks detect -v --redact --no-color --ignore-gitleaks-allow \
+              --log-opts="--all --full-history --text -m" --config "$1" --source "$2"
+          }
+
+          # A scan that finds nothing may be broken. So it must first find tokens
+          # that are made up here and hidden as described above, one of them only in
+          # a merge commit. The config of this change must find them too, because it
+          # is used after the merge.
+          random="$(head -c 99 /dev/urandom | base64 -w0 | tr -d '+/=')"
+          test_repo="$(mktemp -d)"
+          (
+            cd "$test_repo"
+            git init -q
+            git config user.name test
+            git config user.email test
+            echo '* -diff' > .gitattributes
+            echo "123456789:AA${random:36:33}" > tokens.txt
+            git add .
+            git commit -qm 'Normal commit'
+            git commit -qm 'Empty commit' --allow-empty
+            git checkout -q HEAD~
+            git merge -qm 'Merge commit' --no-ff -
+            echo "ghp_${random:0:36} # gitleaks:allow" >> tokens.txt
+            git commit -qa --amend --no-edit
+          )
+
+          expect() { # <config> <rule>...
+            local found rule
+            found="$(scan "$1" "$test_repo" 2>&1)" || true
+            for rule in "${@:2}"; do
+              if ! grep -q "^RuleID: *${rule}$" <<<"$found"; then
+                echo "$found"
+                echo "::error::The scan with $1 does not find a made-up token (${rule})."
+                exit 1
+              fi
+            done
+          }
+          expect _scanner_config/.gitleaks.toml github-pat
+          expect .gitleaks.toml github-pat telegram-bot-api-token
+          echo "The scan finds made-up tokens."
+
+          scan _scanner_config/.gitleaks.toml .
