@@ -76,6 +76,8 @@ jobs:
     runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
     env:
       GH_REPO: ${{ github.repository }}
+      # Ignore user-site Python packages, which an earlier job can leave on the runner.
+      PYTHONNOUSERSITE: "1"
       # REC-73: switchable config file for every trusted rf-ci step in this
       # job. The repo variable RF_CI_CONFIG_PATH (admin-set only) names the
       # config inside the trusted _control_plane checkout; unset -> the
@@ -105,6 +107,19 @@ jobs:
       actions: read
       checks: read
     steps:
+      # On a persistent runner, files from earlier jobs are left here, such as a PR that
+      # CI checked out. Python and the agents would load code from them.
+      - name: Start with an empty workspace
+        run: |
+          # Deleting would also delete the files behind a mount. The kernel lists real paths,
+          # with \040 for a space.
+          ws="$(realpath "${GITHUB_WORKSPACE:?}")/"
+          WS="${ws// /\\040}" awk 'index($5, ENVIRON["WS"]) == 1 { print "::error::" $5 " is a mount. Mount it outside the workspace."; found = 1 } END { exit found }' /proc/self/mountinfo
+          # Without write permission for a folder, such as one of the Go module cache, rm fails.
+          # Folders of other users cannot be changed. Whether that matters, rm decides.
+          find "${GITHUB_WORKSPACE:?}/" -mindepth 1 -type d ! -perm -700 -exec chmod u+rwx {} \; || true
+          find "${GITHUB_WORKSPACE:?}/" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+
       - name: Checkout trusted control plane (default branch)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -134,7 +149,7 @@ jobs:
         run: |
           set -euo pipefail
           rf-ci --config "$RF_CI_CONFIG" --github-output "$GITHUB_OUTPUT" validate-config >/dev/null
-          CONFIGURED="$(rf-ci --config "$RF_CI_CONFIG" validate-config | python3 -c 'import json,sys; print(json.load(sys.stdin)["config"]["bots"]["reviewer_login"])')"
+          CONFIGURED="$(rf-ci --config "$RF_CI_CONFIG" validate-config | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["config"]["bots"]["reviewer_login"])')"
           if [ "$REVIEWER" = "$CONFIGURED" ]; then
             echo "is_bot_reviewer=true" >> "$GITHUB_OUTPUT"
           else

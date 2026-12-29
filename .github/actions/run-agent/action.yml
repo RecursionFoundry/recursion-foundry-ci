@@ -39,7 +39,8 @@ inputs:
   working-directory:
     description: >-
       Directory where the agent executes (e.g., repository root or isolated PR
-      worktree path).
+      worktree path). For a review, it must be the root of the PR's checkout, and
+      nothing in the folders above it may come from a PR.
     default: '.'
   config-path:
     description: >-
@@ -197,8 +198,9 @@ outputs:
   error:
     description: >-
       Why the agent was not started, for a comment to a person. Set when
-      runtime=opencode has no usable model; empty otherwise.
-    value: ${{ steps.opencode-cfg.outputs.error }}
+      runtime=opencode has no usable model, or the trusted configuration has a
+      symbolic link that cannot be followed safely; empty otherwise.
+    value: ${{ steps.sanitize.outputs.error || steps.opencode-cfg.outputs.error }}
 
 runs:
   using: composite
@@ -254,8 +256,8 @@ runs:
 
         # Resolve commit author defaults from .agentic-ci.toml when not overridden.
         CFG_JSON="$(rf-ci --config "$CFG_PATH" validate-config)"
-        DEFAULT_AUTHOR_NAME="$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["config"]["bots"]["commit_author_name"])' <<< "$CFG_JSON")"
-        DEFAULT_AUTHOR_EMAIL="$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["config"]["bots"]["commit_author_email"])' <<< "$CFG_JSON")"
+        DEFAULT_AUTHOR_NAME="$(python3 -I -c 'import json,sys; d=json.load(sys.stdin); print(d["config"]["bots"]["commit_author_name"])' <<< "$CFG_JSON")"
+        DEFAULT_AUTHOR_EMAIL="$(python3 -I -c 'import json,sys; d=json.load(sys.stdin); print(d["config"]["bots"]["commit_author_email"])' <<< "$CFG_JSON")"
 
         AUTHOR_NAME="${INPUT_COMMIT_NAME:-$DEFAULT_AUTHOR_NAME}"
         AUTHOR_EMAIL="${INPUT_COMMIT_EMAIL:-$DEFAULT_AUTHOR_EMAIL}"
@@ -280,14 +282,50 @@ runs:
     # worktree also cannot trip over untrusted runtime config.
     - name: Sanitize untrusted agent runtime config from worktree
       id: sanitize
-      if: ${{ inputs.runtime == 'opencode' }}
+      # The review prompt points every runtime to the skill in .opencode.
+      if: ${{ inputs.runtime == 'opencode' || inputs.agent == 'reviewer' }}
       shell: bash
       env:
+        AGENT_NAME: ${{ inputs.agent }}
         CP_DIR: ${{ steps.paths.outputs.control_plane_dir }}
         WORK_DIR: ${{ steps.paths.outputs.working_directory }}
       run: |
         set -euo pipefail
         INJECTED_OPENCODE=false
+
+        stop() {
+          echo "::error::$1" >&2
+          echo "error=$1" >> "${GITHUB_OUTPUT:-/dev/null}"
+          exit 1
+        }
+        stop_at_link() { stop "$1 Replace the link on the default branch with the files themselves."; }
+        leave_out() { echo "::warning::$1 The reviewer works without it." >&2; }
+
+        # Copies a folder of a trusted checkout into the worktree, with the files that
+        # its symbolic links lead to. A link itself would lead to the PR's version of
+        # its target. Links must stay inside the checkout: elsewhere on the runner, and
+        # in .git, there can be secrets, which the worker could then commit.
+        # `$2` is called with each problem. If it returns, the link is left out.
+        copy_trusted() {
+          local checkout="${1%/*}" name="${1##*/}" problem="$2" root links link target
+          root="$(realpath "$checkout")"
+          mapfile -d '' -t links < <(find -L "$checkout/$name" -xtype l -print0)
+          wait "$!" || "$problem" "\`$name\` on the default branch cannot be read completely, or a symbolic link in it leads to a folder that contains the link."
+          for link in "${links[@]}"; do
+            if target="$(realpath -e "$link" 2>/dev/null)"; then
+              case "$target" in
+                "$root"/.git | "$root"/.git/*) ;;
+                "$root"/*) continue ;;
+              esac
+              "$problem" "The symbolic link \`${link#"$checkout"/}\` on the default branch leads out of the repository's files."
+            else
+              "$problem" "The symbolic link \`${link#"$checkout"/}\` on the default branch leads nowhere, so a pull request could supply its target."
+            fi
+            rm -f "$link"
+          done
+          [ ! -e "$checkout/$name" ] || cp -aL "$checkout/$name" "$WORK_DIR/$name" \
+            || "$problem" "\`$name\` on the default branch could not be copied completely."
+        }
 
         if [ "$WORK_DIR" != "$CP_DIR" ]; then
           rm -rf "$WORK_DIR/.opencode" "$WORK_DIR/opencode.json" "$WORK_DIR/opencode.jsonc" \
@@ -297,7 +335,7 @@ runs:
           # registry=/script-shell= is a pre-agent code-execution channel for the
           # npx fallback. Remove it; npm config env-var VALUES (set at invocation)
           # outrank any project config as a second layer.
-          rm -f "$WORK_DIR/.npmrc"
+          rm -rf "$WORK_DIR/.npmrc"
         else
           echo "Working directory is the control plane; skipping untrusted config deletion."
         fi
@@ -306,16 +344,51 @@ runs:
         COPIED_FROM=""
         if [ -d "$CP_DIR/.opencode" ]; then
           if [ "$WORK_DIR" != "$CP_DIR" ]; then
-            cp -a "$CP_DIR/.opencode" "$WORK_DIR/.opencode"
+            copy_trusted "$CP_DIR/.opencode" stop_at_link
             COPIED_FROM="control-plane"
             echo "Copied trusted control-plane .opencode into the worktree."
           fi
+        elif [ -L "$CP_DIR/.opencode" ]; then
+          stop "\`.opencode\` on the default branch is a symbolic link that leads to no folder."
         elif [ -n "$ACTION_OPENCODE_DIR" ] && [ -d "$ACTION_OPENCODE_DIR" ]; then
-          cp -a "$ACTION_OPENCODE_DIR" "$WORK_DIR/.opencode"
+          copy_trusted "$ACTION_OPENCODE_DIR" stop_at_link
           COPIED_FROM="action-fallback"
           echo "Copied pinned upstream .opencode from action into the worktree."
         else
           echo "::warning::No .opencode directory found in control plane or action; agent will run with OpenCode defaults in the worktree." >&2
+        fi
+
+        # For a review, what other folders tell an agent also comes from the default
+        # branch: OpenCode loads the skills in .claude and .agents too, and Claude Code
+        # and Codex run hooks and MCP servers. The worker keeps the PR's version, because
+        # it commits what it finds, and it runs the PR's code anyway.
+        if [ "$AGENT_NAME" = "reviewer" ] && [ "$WORK_DIR" != "$CP_DIR" ]; then
+          for name in .claude .agents .codex .mcp.json; do
+            rm -rf "${WORK_DIR:?}/$name"
+            if [ -e "$CP_DIR/$name" ] || [ -L "$CP_DIR/$name" ]; then
+              copy_trusted "$CP_DIR/$name" leave_out
+            fi
+          done
+        fi
+
+        exclude_opencode() {
+          local file
+          file="$(git -C "$WORK_DIR" rev-parse --git-path info/exclude)"
+          [[ "$file" = /* ]] || file="${WORK_DIR}/${file}"
+          mkdir -p "$(dirname "$file")"
+          if ! grep -qxF '.opencode/' "$file" 2>/dev/null; then
+            printf '\n.opencode/\n' >> "$file"
+          fi
+        }
+
+        # Where the PR's branch has a link, the worktree now has files. Hide that from
+        # git, or `git add -A` would commit them in place of the link.
+        if [ -n "$COPIED_FROM" ] && git -C "$WORK_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+          mapfile -d '' -t LINKS < <(git -C "$WORK_DIR" ls-files -s -z -- .opencode | sed -zn 's/^120000 [^\t]*\t//p')
+          if [ "${#LINKS[@]}" -gt 0 ]; then
+            git -C "$WORK_DIR" update-index --skip-worktree -- "${LINKS[@]}"
+            exclude_opencode
+          fi
         fi
 
         # When .opencode/ was injected into a worktree that does not track
@@ -329,16 +402,7 @@ runs:
             if [ -n "$(git -C "$WORK_DIR" ls-files -- .opencode)" ]; then
               IS_TRACKED=true
             else
-              EXCLUDE_REL="$(git -C "$WORK_DIR" rev-parse --git-path info/exclude)"
-              if [[ "$EXCLUDE_REL" = /* ]]; then
-                EXCLUDE_FILE="$EXCLUDE_REL"
-              else
-                EXCLUDE_FILE="${WORK_DIR}/${EXCLUDE_REL}"
-              fi
-              mkdir -p "$(dirname "$EXCLUDE_FILE")"
-              if ! grep -qxF '.opencode/' "$EXCLUDE_FILE" 2>/dev/null; then
-                printf '\n.opencode/\n' >> "$EXCLUDE_FILE"
-              fi
+              exclude_opencode
             fi
           fi
           if [ "$IS_TRACKED" = "false" ]; then
@@ -453,7 +517,7 @@ runs:
         # provider here. Left to itself, OpenCode takes any provider it knows,
         # such as its own hosted one or one with a key on the runner, and sends
         # the code there.
-        COMPACT_CFG="$(python3 -c '
+        COMPACT_CFG="$(python3 -I -c '
         import json, os, sys
         config = json.load(sys.stdin)
 
@@ -499,7 +563,7 @@ runs:
             config["providers"][provider].setdefault("models", {}).setdefault(model, {})
         print(json.dumps(config, separators=(",", ":")))
         ' <<< "$RENDERED_CFG")"
-        DELIM="RF_CI_OC_CFG_$(python3 -c 'import secrets; print(secrets.token_hex(8))')"
+        DELIM="RF_CI_OC_CFG_$(python3 -I -c 'import secrets; print(secrets.token_hex(8))')"
         {
           printf 'OPENCODE_CONFIG_CONTENT<<%s\n' "$DELIM"
           printf '%s\n' "$COMPACT_CFG"
@@ -567,6 +631,9 @@ runs:
         unset GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH GITHUB_STEP_SUMMARY GITHUB_STATE \
           || true
 
+        # This step runs in the PR's checkout. Without -I, Python would import a module
+        # such as `tomllib.py` from there, and run it with the tokens above.
+
         # Resolve the effective HITL backend (step override > .agentic-ci.toml)
         # and strip every HITL credential the agent does not need: a repo that
         # only uses Slack for watchdog notifications must not hand chat:write +
@@ -574,7 +641,7 @@ runs:
         # webhook URLs). The standalone hitl-notify steps keep their own env.
         EFFECTIVE_BACKEND="${RF_CI_HITL_BACKEND}"
         if [ -z "$EFFECTIVE_BACKEND" ] && [ -n "$RF_CI_CONFIG" ]; then
-          EFFECTIVE_BACKEND="$(python3 -c 'import sys, tomllib; cfg = tomllib.load(open(sys.argv[1], "rb")); print(cfg.get("hitl", {}).get("backend", "github_comment"))' "$RF_CI_CONFIG")"
+          EFFECTIVE_BACKEND="$(python3 -I -c 'import sys, tomllib; cfg = tomllib.load(open(sys.argv[1], "rb")); print(cfg.get("hitl", {}).get("backend", "github_comment"))' "$RF_CI_CONFIG")"
         fi
         case "$EFFECTIVE_BACKEND" in
           slack)
@@ -595,6 +662,30 @@ runs:
         fi
 
         PROMPT_CONTENT="$(cat "$RF_CI_PROMPT_FILE")"
+
+        # OpenCode is a Bun program. When it imports something, Bun also looks in the
+        # tsconfig.json, package.json and node_modules of the current folder, and OpenCode
+        # runs what Bun finds there. So a reviewer starts without those of the PR. The two
+        # files need a placeholder: without one, Bun takes jsconfig.json, or the file of a
+        # parent folder.
+        PUT_BACK=""
+        if [ "$RF_CI_AGENT" = "reviewer" ] && ! [ . -ef "$RF_CI_CONTROL_PLANE_DIR" ]; then
+          # Next to the checkout, so that moving a large node_modules takes no time.
+          PR_FILES="$(mktemp -d -p .. 2>/dev/null || mktemp -d)"
+          for name in tsconfig.json package.json node_modules; do
+            if [ -e "$name" ] || [ -L "$name" ]; then
+              # Without write permission for a folder, mv fails.
+              [ -L "$name" ] || [ ! -d "$name" ] || chmod u+w "$name"
+              mv "$name" "$PR_FILES/"
+            fi
+          done
+          # A later step of the job may need them.
+          PUT_BACK='rm -rf tsconfig.json package.json node_modules; { mv "$PR_FILES"/* .; rmdir "$PR_FILES"; } 2>/dev/null || true'
+          trap "$PUT_BACK" EXIT
+          for name in tsconfig.json package.json; do
+            echo "{\"//\": \"Placeholder for this review, not from the PR. If the PR has this file: git show HEAD:$name\"}" > "$name"
+          done
+        fi
 
         # If this fails, for example because the App token has expired after an hour, the
         # agent runs on. Its own pushes fail then too.
@@ -622,7 +713,8 @@ runs:
         }
         if [ -n "$RF_CI_STOP_ON_PUSH_TO_PR" ]; then
           stop_on_push &
-          trap 'kill '"$!"' 2>/dev/null || true' EXIT
+          # This replaces the trap above.
+          trap 'kill '"$!"' 2>/dev/null || true; '"$PUT_BACK" EXIT
         fi
 
         case "$RF_CI_RUNTIME" in
@@ -632,21 +724,20 @@ runs:
               ARGS+=(--model "$RF_CI_MODEL")
             fi
             ARGS+=("$PROMPT_CONTENT")
-            if command -v opencode >/dev/null 2>&1 \
-              && [ "$(opencode --version 2>/dev/null || true)" = "opencode v${OPENCODE_VERSION}" ]; then
-              timeout -k 30s "${RF_CI_TIMEOUT_MINUTES}m" opencode "${ARGS[@]}"
-            else
-              # npx fallback: harden npm config resolution. Only USERCONFIG is
-              # redirected (setting GLOBALCONFIG to the same file makes npm
-              # abort with "double-loading config"). The project-level channel
-              # is closed by deleting the worktree .npmrc in the sanitize step,
-              # and env-var registry values outrank any project config that
-              # might reappear above the worktree.
-              timeout -k 30s "${RF_CI_TIMEOUT_MINUTES}m" env \
+            OPENCODE=opencode
+            if [ "$(opencode --version 2>/dev/null || true)" != "opencode v${OPENCODE_VERSION}" ]; then
+              # npx only installs it and prints its path, in a new folder: in the
+              # worktree, npx prefers a package in the PR's node_modules to the registry.
+              # Without the package.json, npm also uses the folders above, such as /tmp.
+              # Started by npx, OpenCode would also pass npx's settings on to the agent.
+              # Only USERCONFIG is redirected (setting GLOBALCONFIG to the same file
+              # makes npm abort with "double-loading config").
+              OPENCODE="$(cd "$(mktemp -d)" && echo '{}' > package.json && timeout -k 30s "${RF_CI_TIMEOUT_MINUTES}m" env \
                 NPM_CONFIG_USERCONFIG=/dev/null \
                 NPM_CONFIG_REGISTRY="${NPM_REGISTRY_URL}" \
-                npx --yes "@opencode/cli@${OPENCODE_VERSION}" "${ARGS[@]}"
+                npx --yes --package "@opencode/cli@${OPENCODE_VERSION}" -c 'command -v opencode')"
             fi
+            timeout -k 30s "${RF_CI_TIMEOUT_MINUTES}m" "$OPENCODE" "${ARGS[@]}"
             ;;
 
           claude-code)
