@@ -20,6 +20,9 @@ from pathlib import Path
 from recursion_foundry_ci.jira import UrllibJiraClient
 from recursion_foundry_ci.linear import UrllibLinearClient
 
+# How the reason for a workflow with a filter on `pull_request` starts.
+NOT_EVERY_PR = "does not run on every PR"
+
 
 @dataclass(frozen=True)
 class CheckCandidate:
@@ -258,7 +261,7 @@ def _require_every_pr(filters: dict[str, _Node], default_branch: str) -> None:
             matching = {default_branch, "**"} | (set() if "/" in default_branch else {"*"})
             if patterns & matching and not any(p.startswith("!") for p in patterns):
                 continue
-        raise _Unresolved(f"does not run on every PR: `pull_request` has a `{key}` filter")
+        raise _Unresolved(f"{NOT_EVERY_PR}: `pull_request` has a `{key}` filter")
 
 
 def _may_be_skipped(job: dict[str, _Node]) -> bool:

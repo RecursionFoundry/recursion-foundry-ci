@@ -1010,8 +1010,6 @@ def run_cli(
             return 0
 
         if args.command == "init":
-            if args.config or args.github_output:
-                raise InitError("init does not use --config and --github-output")
             if isinstance(out, io.TextIOWrapper):
                 # On Windows, a pipe or file may not take every character of a check's name.
                 out.reconfigure(errors="backslashreplace")

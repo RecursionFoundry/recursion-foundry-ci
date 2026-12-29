@@ -43,6 +43,7 @@ from recursion_foundry_ci.config import (
     parse_config,
 )
 from recursion_foundry_ci.discovery import (
+    NOT_EVERY_PR,
     CiDiscovery,
     TrackerDiscovery,
     discover_ci,
@@ -524,21 +525,30 @@ def _choose_checks(
 ) -> tuple[str, ...]:
     """Return the required checks. Without an answer, only if nothing about them is unclear."""
     found = tuple(check.name for check in ci.checks)
+    # Workflows, with the jobs in question if it is not the whole workflow.
     unclear: dict[str, list[str]] = {}
     for item in ci.unresolved:
         if item.job_id:
             unclear.setdefault(item.workflow_file, []).append(item.job_id)
-    jobs = ", ".join(f"{file} ({', '.join(ids)})" for file, ids in unclear.items())
+        elif item.workflow_file not in {check.workflow_file for check in ci.checks}:
+            unclear.setdefault(item.workflow_file, [])
+    missing = ", ".join(
+        f"{file} ({', '.join(jobs)})" if jobs else file for file, jobs in unclear.items()
+    )
+    filtered = [i.workflow_file for i in ci.unresolved if i.reason.startswith(NOT_EVERY_PR)]
     if options.check:
-        unknown = [name for name in dict.fromkeys(options.check) if name not in found]
-        for name in unknown:
+        unknown = [repr(name) for name in dict.fromkeys(options.check) if name not in found]
+        if unknown:
+            only_some = f" Only some PRs run {', '.join(filtered)}." if filtered else ""
             notes.append(
-                f"No workflow file shows that every PR gets a check named {name!r}. Compare "
-                "the name with a recent PR: reviews wait for it, and never start if it is wrong."
+                f"Could not confirm that every PR gets {', '.join(unknown)}. Compare with recent "
+                f"PRs: a PR that lacks one is never reviewed.{only_some}"
             )
-        if jobs and not unknown:
+        if missing:
+            others = f"Apart from {', '.join(unknown)}, no" if unknown else "No"
             notes.append(
-                f"No check of these jobs is required, so a PR can be approved while they fail: {jobs}"
+                f"{others} check of these is required. Unless a required job waits for them, a PR "
+                f"can be approved while they fail: {missing}"
             )
         return tuple(dict.fromkeys(options.check))
     if found and not ci.unresolved and not any(check.may_be_skipped for check in ci.checks):
@@ -551,10 +561,17 @@ def _choose_checks(
             "No check was found that every PR gets, and the loop needs at least one. Add a CI "
             "workflow that runs on `pull_request`, or name a check."
         )
-    if jobs:
-        text += f" These jobs are not among the checks that were found: {jobs}."
+    if missing:
+        text += f" Not among the checks that were found: {missing}."
     if ci.checks or ci.unresolved:
         text += " A recent pull request shows the exact names."
+    if filtered:
+        # An `if:` on the job is no way out for a matrix: skipped, it has only one check, with
+        # another name.
+        text += (
+            " Do not name a check that only some PRs get, because the others would never be "
+            "reviewed. To require one, remove the filter on `pull_request` and skip steps instead."
+        )
     questions.append(Question("check", text, found))
     return ()
 
@@ -1060,6 +1077,8 @@ def run_init(args: argparse.Namespace, out: TextIO) -> int:
     values = {field.name: getattr(args, field.name) for field in fields(Options)}
     options = Options(**{k: tuple(v) if isinstance(v, list) else v for k, v in values.items()})
     try:
+        if args.config or args.github_output:
+            raise InitError("init does not use --config and --github-output")
         plan = make_plan(options, inspect_repo(options, Path.cwd()), find_release(options.pin))
         written = () if args.dry_run or plan.questions else write_files(plan)
     except (InitError, OSError, ValueError) as exc:

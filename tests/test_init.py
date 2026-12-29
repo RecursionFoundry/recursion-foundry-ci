@@ -509,20 +509,52 @@ def test_checks_are_not_guessed(repo: Path, ci: str | None, candidates: list[str
     assert any("'unit (1)'" in note for note in answered["notes"])
 
 
-def test_jobs_without_a_certain_name_are_named(repo: Path) -> None:
-    """Their checks are no candidates, so nobody would notice that the tests are missing."""
+def _question_and_notes(repo: Path, *checks: str) -> tuple[str, list[str]]:
+    """The question about the checks, and the notes about them once they are chosen."""
+    answers = [arg for name in checks for arg in ("--check", name)]
+    notes = _plan(*REVIEWER, *answers)["notes"]
+    return _plan(*REVIEWER, code=3)["questions"][0]["text"], [
+        n for n in notes if "check of these" in n or "Could not confirm" in n
+    ]
+
+
+def test_what_is_not_among_the_checks_is_named(repo: Path) -> None:
+    """Nobody would notice otherwise that the tests are missing."""
     (repo / WORKFLOWS / "ci.yml").write_text(_with_jobs(MATRIX), encoding="utf-8")
+    question, notes = _question_and_notes(repo, "Tests")
+    assert "found: ci.yml (unit)." in question and "filter" not in question
+    (note,) = notes
+    assert note.startswith("No check of these") and note.endswith(" fail: ci.yml (unit)")
+    # This can be the check of such a job, or not. The note is true for both.
+    _, (unconfirmed, note) = _question_and_notes(repo, "Tests", "unit (1)", "DCO")
+    assert "gets 'unit (1)', 'DCO'." in unconfirmed and "Only some PRs" not in unconfirmed
+    assert note.startswith("Apart from 'unit (1)', 'DCO', no check of these is required")
 
-    def noted(*checks: str) -> bool:
-        plan = _plan(*REVIEWER, *(arg for name in checks for arg in ("--check", name)))
-        return any("ci.yml (unit)" in note for note in plan["notes"])
-
-    assert "ci.yml (unit)" in _plan(*REVIEWER, code=3)["questions"][0]["text"]
-    assert noted("Tests")
-    # This can be the name of such a check.
-    assert not noted("Tests", "unit (1)")
     (repo / WORKFLOWS / "ci.yml").write_text(_with_jobs(SKIPPED), encoding="utf-8")
-    assert not noted("Tests")
+    question, notes = _question_and_notes(repo, "Tests")
+    assert "Not among" not in question and notes == []
+
+
+def test_workflows_that_only_some_prs_run(repo: Path) -> None:
+    """A PR without a required check is never reviewed."""
+    filtered = CI.replace("on: pull_request", "on:\n  pull_request:\n    paths: [src]")
+    files = {
+        "lint.yml": CI.replace("CI", "Lint").replace("Tests", "Lint"),
+        "ci.yml": filtered,
+        "push.yml": CI.replace("on: pull_request", "on: push").replace("Tests", "Push"),
+        # Its checks are found all the same.
+        "unnamed.yml": CI.removeprefix("name: CI\n").replace("Tests", "Unnamed"),
+    }
+    for name, text in files.items():
+        (repo / WORKFLOWS / name).write_text(text, encoding="utf-8")
+    question, (note,) = _question_and_notes(repo, "Lint")
+    assert "found: ci.yml, push.yml." in question
+    assert (
+        "Do not name a check that only some PRs get" in question and "remove the filter" in question
+    )
+    assert note.endswith(" fail: ci.yml, push.yml")
+    _, (unconfirmed, _) = _question_and_notes(repo, "Tests")
+    assert unconfirmed.endswith("never reviewed. Only some PRs run ci.yml.")
 
 
 def test_ci_workflow_names(repo: Path) -> None:
@@ -691,6 +723,9 @@ def test_usage_errors_have_their_own_exit_code(
     assert capsys.readouterr().out == ""
     for option in ("--config", "--github-output"):
         assert run_cli([option, "x", "init"], stdout=io.StringIO(), stderr=io.StringIO()) == 1
+        out = io.StringIO()
+        assert run_cli([option, "x", "init", "--json"], stdout=out) == 1
+        assert json.loads(out.getvalue())["status"] == "error"
 
 
 # ---------------------------------------------------------------------------
