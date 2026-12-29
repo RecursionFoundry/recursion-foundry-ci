@@ -19,3 +19,4 @@ def parse_duration(text: str) -> int:
 def merge_ranges(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
     """Inclusive ranges, sorted, with overlapping and adjacent ones merged."""
     raise NotImplementedError
+# Another try, the gateway is up again.
