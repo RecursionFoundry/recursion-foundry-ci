@@ -703,6 +703,7 @@ def test_run_agent_sanitize_step_opencode_override_and_action_fallback(tmp_path:
     res_fallback = _run_action_step(
         "Sanitize untrusted agent runtime config from worktree",
         env_overrides={
+            "AGENT_NAME": "worker",
             "CP_DIR": str(cp_dir),
             "WORK_DIR": str(work_dir),
             "GITHUB_ACTION_PATH": str(ACTIONS_DIR / "run-agent"),
@@ -723,6 +724,7 @@ def test_run_agent_sanitize_step_opencode_override_and_action_fallback(tmp_path:
     res_override = _run_action_step(
         "Sanitize untrusted agent runtime config from worktree",
         env_overrides={
+            "AGENT_NAME": "worker",
             "CP_DIR": str(cp_dir),
             "WORK_DIR": str(work_dir),
             "GITHUB_ACTION_PATH": str(ACTIONS_DIR / "run-agent"),
@@ -759,6 +761,7 @@ def test_run_agent_injected_opencode_is_git_excluded_and_cleaned_up(tmp_path: Pa
     res = _run_action_step(
         "Sanitize untrusted agent runtime config from worktree",
         env_overrides={
+            "AGENT_NAME": "worker",
             "CP_DIR": str(cp_dir),
             "WORK_DIR": str(work_dir),
             "GITHUB_ACTION_PATH": str(ACTIONS_DIR / "run-agent"),
@@ -808,6 +811,7 @@ def test_run_agent_injected_opencode_is_git_excluded_and_cleaned_up(tmp_path: Pa
     res_standalone = _run_action_step(
         "Sanitize untrusted agent runtime config from worktree",
         env_overrides={
+            "AGENT_NAME": "worker",
             "CP_DIR": str(standalone_dir),
             "WORK_DIR": str(standalone_dir),
             "GITHUB_ACTION_PATH": str(ACTIONS_DIR / "run-agent"),
@@ -841,6 +845,7 @@ def test_run_agent_injected_opencode_is_git_excluded_and_cleaned_up(tmp_path: Pa
     res_tracked = _run_action_step(
         "Sanitize untrusted agent runtime config from worktree",
         env_overrides={
+            "AGENT_NAME": "worker",
             "CP_DIR": str(cp_dir),
             "WORK_DIR": str(tracked_dir),
             "GITHUB_ACTION_PATH": str(ACTIONS_DIR / "run-agent"),
@@ -1549,3 +1554,102 @@ def test_run_agent_reports_why_the_agent_was_not_started() -> None:
     assert "continue-on-error" not in steps[sanitize]
     # Before anything can run code of the PR or use the copied files.
     assert sanitize < names.index("Run caller setup hook") < names.index("Execute agent runtime")
+
+
+AGENT_FILES = (
+    ".claude/settings.json",
+    ".agents/skills/x/SKILL.md",
+    ".codex/config.toml",
+    ".mcp.json",
+)
+
+
+@pytest.mark.parametrize("on_main", [True, False])
+def test_run_agent_gives_the_reviewer_no_agent_files_of_the_pr(
+    tmp_path: Path, on_main: bool
+) -> None:
+    trusted = dict.fromkeys(AGENT_FILES, "trusted") if on_main else {"a": "a"}
+    added = [".claude/skills/new/SKILL.md", ".agents/skills/new/SKILL.md"]
+    checkouts = _checkouts(
+        tmp_path, {}, trusted, dict.fromkeys([*AGENT_FILES, *added], "from the PR")
+    )
+
+    result = _sanitize(*checkouts, AGENT_NAME="reviewer")
+
+    assert result.returncode == 0, result.stderr
+    _, worktree = checkouts
+    found = {name: (worktree / name).read_text() for name in AGENT_FILES if on_main}
+    assert found == (trusted if on_main else {})
+    for name in added if on_main else [".claude", ".agents", ".codex", ".mcp.json"]:
+        assert not (worktree / name).exists()
+
+
+def test_run_agent_follows_links_in_the_other_agent_folders(tmp_path: Path) -> None:
+    links = {".claude/skills": "../.agents/skills", ".agents/skills/x": "../../ai/x"}
+    files = {"ai/x/SKILL.md": "trusted", ".claude/settings.json": "{}"}
+    checkouts = _checkouts(tmp_path, links, files, {"ai/x/SKILL.md": "from the PR"})
+
+    result = _sanitize(*checkouts, AGENT_NAME="reviewer")
+
+    assert result.returncode == 0, result.stderr
+    for folder in (".claude", ".agents"):
+        skill = checkouts[1] / folder / "skills/x/SKILL.md"
+        assert skill.read_text(encoding="utf-8") == "trusted"
+
+
+LEFT_OUT = {
+    "leads nowhere": ({".claude/x": "../gone"}, "`.claude/x`"),
+    "outside": ({".claude/x": "../../secret"}, "`.claude/x`"),
+    "git folder": ({".claude/x": "../.git"}, "`.claude/x`"),
+    "behind another link": ({".claude/more": "../ai", "ai/x": "gone"}, "`.claude/more/x`"),
+    "loop": ({".claude/x": "../.claude"}, "`.claude`"),
+    "a file": ({".mcp.json": "gone"}, "`.mcp.json`"),
+    "a folder": ({".codex": "../secret-folder"}, "`.codex`"),
+}
+
+
+@pytest.mark.parametrize(("links", "name"), LEFT_OUT.values(), ids=LEFT_OUT)
+def test_run_agent_leaves_unsafe_links_to_other_agent_files_out(
+    tmp_path: Path, links: dict[str, str], name: str
+) -> None:
+    _write_files(tmp_path, {"secret": "s", "secret-folder/a": "s"})
+    main = {".claude/settings.json": "trusted", "ai/a": "a"}
+    checkouts = _checkouts(tmp_path, links, main, {"gone": "from the PR"})
+
+    result = _sanitize(*checkouts, AGENT_NAME="reviewer")
+
+    assert result.returncode == 0, result.stderr
+    assert f"::warning::{name}" in result.stderr.replace("The symbolic link ", "")
+    if links != {".claude/x": "../.claude"}:
+        assert result.stderr.count("::warning::") == 1
+    _, worktree = checkouts
+    assert (worktree / ".claude/settings.json").read_text(encoding="utf-8") == "trusted"
+    for link in (".claude/x", ".claude/more/x", ".mcp.json", ".codex"):
+        assert not os.path.lexists(worktree / link)
+
+
+def test_run_agent_leaves_the_other_agent_files_to_the_worker(tmp_path: Path) -> None:
+    checkouts = _checkouts(tmp_path, {}, {"a": "a"}, dict.fromkeys(AGENT_FILES, "from the PR"))
+
+    result = _sanitize(*checkouts)
+
+    assert result.returncode == 0, result.stderr
+    assert (checkouts[1] / ".claude/settings.json").read_text(encoding="utf-8") == "from the PR"
+    assert _git(checkouts[1], "status", "--porcelain") == ""
+
+
+def test_run_agent_keeps_the_agent_files_of_the_control_plane(tmp_path: Path) -> None:
+    files = {**dict.fromkeys(AGENT_FILES, "trusted"), ".opencode/opencode.json": "{}"}
+    control_plane, _ = _checkouts(tmp_path, {}, files, {})
+
+    result = _sanitize(control_plane, control_plane, AGENT_NAME="reviewer")
+
+    assert result.returncode == 0, result.stderr
+    assert _git(control_plane, "status", "--porcelain") == ""
+
+
+def test_run_agent_sanitizes_every_review_whatever_the_runtime() -> None:
+    doc = _load_action(RUN_AGENT_ACTION_PATH)
+    step = _get_step(doc, "Sanitize untrusted agent runtime config from worktree")
+    assert step["if"] == "${{ inputs.runtime == 'opencode' || inputs.agent == 'reviewer' }}"
+    assert step["env"]["AGENT_NAME"] == "${{ inputs.agent }}"

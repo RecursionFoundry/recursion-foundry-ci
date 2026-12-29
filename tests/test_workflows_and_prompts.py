@@ -781,6 +781,18 @@ def test_reviewer_security_rules_cover_description_as_requirements(read_text: An
     assert text.index("**Submit the verdict**") < text.index("thread-hygiene actions")
 
 
+@pytest.mark.parametrize(
+    "folder", [PROMPTS_DIR, REPO_ROOT / "src/recursion_foundry_ci/prompt_templates"]
+)
+def test_reviewer_knows_which_files_are_not_from_the_pr(folder: Path) -> None:
+    """run-agent replaces or removes them: they are no changes of the PR."""
+    names = [".opencode/", ".claude/", ".agents/", ".codex/", ".mcp.json", ".npmrc"]
+    names += ["opencode.json", "tsconfig.json"]
+    text = (folder / "w2-review.md").read_text(encoding="utf-8")
+    rule = ["are not the PR's", "`git show HEAD:<path>`", "do not report the difference"]
+    assert _lines_with(text, *(f"`{name}`" for name in names), *rule)
+
+
 def test_reviewer_treats_bot_pr_author_like_configured_worker() -> None:
     """REC-99: bot PR authors share the worker's thread rules; humans never do."""
     skill = _pr_review_skill_text()

@@ -268,9 +268,11 @@ runs:
     # worktree also cannot trip over untrusted runtime config.
     - name: Sanitize untrusted agent runtime config from worktree
       id: sanitize
-      if: ${{ inputs.runtime == 'opencode' }}
+      # The review prompt points every runtime to the skill in .opencode.
+      if: ${{ inputs.runtime == 'opencode' || inputs.agent == 'reviewer' }}
       shell: bash
       env:
+        AGENT_NAME: ${{ inputs.agent }}
         CP_DIR: ${{ steps.paths.outputs.control_plane_dir }}
         WORK_DIR: ${{ steps.paths.outputs.working_directory }}
       run: |
@@ -282,27 +284,33 @@ runs:
           echo "error=$1" >> "${GITHUB_OUTPUT:-/dev/null}"
           exit 1
         }
+        stop_at_link() { stop "$1 Replace the link on the default branch with the files themselves."; }
+        leave_out() { echo "::warning::$1 The reviewer works without it." >&2; }
 
         # Copies a folder of a trusted checkout into the worktree, with the files that
         # its symbolic links lead to. A link itself would lead to the PR's version of
         # its target. Links must stay inside the checkout: elsewhere on the runner, and
         # in .git, there can be secrets, which the worker could then commit.
+        # `$2` is called with each problem. If it returns, the link is left out.
         copy_trusted() {
-          local checkout="${1%/*}" name="${1##*/}" root links link target
-          local fix="Replace the link on the default branch with the files themselves."
+          local checkout="${1%/*}" name="${1##*/}" problem="$2" root links link target
           root="$(realpath "$checkout")"
           mapfile -d '' -t links < <(find -L "$checkout/$name" -xtype l -print0)
-          wait "$!" || stop "\`$name\` on the default branch cannot be read completely, or a symbolic link in it leads to a folder that contains the link. ${fix}"
+          wait "$!" || "$problem" "\`$name\` on the default branch cannot be read completely, or a symbolic link in it leads to a folder that contains the link."
           for link in "${links[@]}"; do
-            target="$(realpath -e "$link" 2>/dev/null)" \
-              || stop "The symbolic link \`${link#"$checkout"/}\` on the default branch leads nowhere, so a pull request could supply its target. ${fix}"
-            case "$target" in
-              "$root"/.git | "$root"/.git/*) ;;
-              "$root"/*) continue ;;
-            esac
-            stop "The symbolic link \`${link#"$checkout"/}\` on the default branch leads out of the repository's files. ${fix}"
+            if target="$(realpath -e "$link" 2>/dev/null)"; then
+              case "$target" in
+                "$root"/.git | "$root"/.git/*) ;;
+                "$root"/*) continue ;;
+              esac
+              "$problem" "The symbolic link \`${link#"$checkout"/}\` on the default branch leads out of the repository's files."
+            else
+              "$problem" "The symbolic link \`${link#"$checkout"/}\` on the default branch leads nowhere, so a pull request could supply its target."
+            fi
+            rm -f "$link"
           done
-          cp -aL "$checkout/$name" "$WORK_DIR/$name"
+          [ ! -e "$checkout/$name" ] || cp -aL "$checkout/$name" "$WORK_DIR/$name" \
+            || "$problem" "\`$name\` on the default branch could not be copied completely."
         }
 
         if [ "$WORK_DIR" != "$CP_DIR" ]; then
@@ -322,18 +330,31 @@ runs:
         COPIED_FROM=""
         if [ -d "$CP_DIR/.opencode" ]; then
           if [ "$WORK_DIR" != "$CP_DIR" ]; then
-            copy_trusted "$CP_DIR/.opencode"
+            copy_trusted "$CP_DIR/.opencode" stop_at_link
             COPIED_FROM="control-plane"
             echo "Copied trusted control-plane .opencode into the worktree."
           fi
         elif [ -L "$CP_DIR/.opencode" ]; then
           stop "\`.opencode\` on the default branch is a symbolic link that leads to no folder."
         elif [ -n "$ACTION_OPENCODE_DIR" ] && [ -d "$ACTION_OPENCODE_DIR" ]; then
-          copy_trusted "$ACTION_OPENCODE_DIR"
+          copy_trusted "$ACTION_OPENCODE_DIR" stop_at_link
           COPIED_FROM="action-fallback"
           echo "Copied pinned upstream .opencode from action into the worktree."
         else
           echo "::warning::No .opencode directory found in control plane or action; agent will run with OpenCode defaults in the worktree." >&2
+        fi
+
+        # For a review, what other folders tell an agent also comes from the default
+        # branch: OpenCode loads the skills in .claude and .agents too, and Claude Code
+        # and Codex run hooks and MCP servers. The worker keeps the PR's version, because
+        # it commits what it finds, and it runs the PR's code anyway.
+        if [ "$AGENT_NAME" = "reviewer" ] && [ "$WORK_DIR" != "$CP_DIR" ]; then
+          for name in .claude .agents .codex .mcp.json; do
+            rm -rf "${WORK_DIR:?}/$name"
+            if [ -e "$CP_DIR/$name" ] || [ -L "$CP_DIR/$name" ]; then
+              copy_trusted "$CP_DIR/$name" leave_out
+            fi
+          done
         fi
 
         exclude_opencode() {
