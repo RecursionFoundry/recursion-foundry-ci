@@ -21,3 +21,4 @@ def merge_ranges(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
     raise NotImplementedError
 # Another try, the gateway is up again.
 # A person's push during the fix.
+# Then CI is run again and turns green.
