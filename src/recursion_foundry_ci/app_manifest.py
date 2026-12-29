@@ -141,6 +141,8 @@ def run_gh(args: list[str], stdin: str) -> subprocess.CompletedProcess[str]:
     """Run `gh`. There is no timeout: killing it while it refreshes a token can lose the login."""
     return subprocess.run(
         ["gh", *args],
+        # Either of these can make `gh` color its JSON.
+        env={**os.environ, "CLICOLOR_FORCE": "", "GH_FORCE_TTY": ""},
         input=stdin,
         capture_output=True,
         encoding="utf-8",
@@ -210,12 +212,16 @@ def create_app(
     Pass the result to `store_app` at once. Ctrl-C while waiting raises
     `KeyboardInterrupt`, with the local server closed.
     """
-    present = sorted(repo.existing & set(_setting_names(role)))
+    client_id_name, key_name = _setting_names(role)
+    present = sorted(repo.existing & {client_id_name, key_name})
     if present:
         raise AppManifestError(
             f"{repo.full_name} already has {' and '.join(present)}. To replace the "
-            f"{role.title()} App, delete what is set first. To finish a set-up, add what is missing."
+            f"{role.title()} App, delete what is set first. To finish a set-up, add what is missing: "
+            f"the variable {client_id_name} is the App's client ID, and the secret {key_name} is "
+            f"a private key of the App. {repo.apps_url} lists your Apps."
         )
+    _check_api(urlopen)
     with _CallbackServer(repo, role, permissions) as server:
         say(f"To create the {role.title()} App, open {server.url} in your browser.")
         if os.environ.get("SSH_CONNECTION"):
@@ -256,10 +262,10 @@ def store_app(repo: TargetRepo, app: CreatedApp, *, run_gh: RunGh = run_gh) -> N
             f"The App {app.slug} exists, but storing {key_name} in {repo.full_name} failed: "
             f"{problem}\n"
             "GitHub shows the key only once. If you cannot try again now, generate a new one "
-            f"at {repo.apps_url}/{app.slug} and run:\n"
+            f"in the App's settings at {repo.apps_url}/{app.slug} and run:\n"
             f"  gh {' '.join(set_key)} < path/to/private-key.pem\n"
             f"  gh {' '.join(set_client_id)}\n"
-            "Then delete the file, and the first key on that page."
+            "Then delete the file, and the App's older key in its settings."
         )
     if problem := _store(run_gh, set_client_id, ""):
         raise StoreError(
@@ -307,6 +313,21 @@ def _store(run_gh: RunGh, args: list[str], stdin: str) -> str:
     if any(line in problem for line in stdin.splitlines()):
         problem = "gh failed"
     return problem
+
+
+def _check_api(urlopen: Callable[..., Any]) -> None:
+    """Fail before the App exists if this Python cannot reach the API. `gh` may still reach it."""
+    request = urllib.request.Request(
+        "https://api.github.com/", headers={"User-Agent": DEFAULT_USER_AGENT}
+    )
+    try:
+        with urlopen(request, timeout=DEFAULT_TIMEOUT_S):
+            pass
+    except (OSError, http.client.HTTPException) as exc:
+        raise AppManifestError(
+            f"Python cannot use https://api.github.com ({str(exc) or type(exc).__name__}). "
+            "No App was created. Fix this first, for example Python's certificates or the proxy."
+        ) from exc
 
 
 def _convert(repo: TargetRepo, role: str, code: str, urlopen: Callable[..., Any]) -> CreatedApp:

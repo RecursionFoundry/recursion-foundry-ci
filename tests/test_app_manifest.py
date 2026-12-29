@@ -105,6 +105,12 @@ def _requested_permissions(mode: str, poller: bool) -> dict[str, dict[str, str]]
     """Collect the `permission-*` inputs of every App token in a template set."""
     action = yaml.safe_load((ROOT / ".github/actions/run-agent/action.yml").read_text())
     defaults = {name: spec.get("default", "") for name, spec in action["inputs"].items()}
+    token_step = next(s for s in action["runs"]["steps"] if s.get("id") == "app-token")
+    hard_coded = [
+        name
+        for name, value in token_step["with"].items()
+        if name.startswith("permission-") and f"inputs.{name}" not in value
+    ]
     apps: dict[str, dict[str, str]] = {}
     for caller in sorted((ROOT / "examples/caller-workflows" / mode).glob("*.yml")):
         if caller.name == "tracker-intake-poll.yml" and not poller:
@@ -115,6 +121,7 @@ def _requested_permissions(mode: str, poller: bool) -> dict[str, dict[str, str]]
                 for step in job.get("steps", []):
                     inputs = step.get("with", {})
                     if step.get("uses", "").endswith("/run-agent"):
+                        assert not hard_coded
                         inputs = defaults | inputs
                     elif "create-github-app-token@" not in step.get("uses", ""):
                         continue
@@ -126,6 +133,7 @@ def _requested_permissions(mode: str, poller: bool) -> dict[str, dict[str, str]]
                     granted = apps.setdefault(role, {})
                     for name, level in inputs.items():
                         if name.startswith("permission-") and level:
+                            assert level in ("read", "write")
                             name = name.removeprefix("permission-").replace("-", "_")
                             granted[name] = max(level, granted.get(name, ""))  # read < write
     return apps
@@ -265,6 +273,8 @@ class GitHub:
         self.requests: list[urllib.request.Request] = []
 
     def __call__(self, request: urllib.request.Request, timeout: float) -> Any:
+        if request.get_method() == "GET":  # The check before the App is created.
+            return io.BytesIO(b"{}")
         self.requests.append(request)
         answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
         if isinstance(answer, int):
@@ -559,6 +569,24 @@ def test_conversion_errors(
     _assert_no_secrets(_everything_in(info.value), *capfd.readouterr())
 
 
+@pytest.mark.parametrize(
+    ("error", "problem"),
+    [
+        (urllib.error.URLError("CERTIFICATE_VERIFY_FAILED"), "CERTIFICATE_VERIFY_FAILED"),
+        (urllib.error.HTTPError("", 403, "rate limit exceeded", None, None), "403"),
+        (TimeoutError(), "TimeoutError"),
+    ],
+)
+def test_unreachable_api_stops_before_the_browser(error: Exception, problem: str) -> None:
+    def urlopen(request: urllib.request.Request, timeout: float) -> Any:
+        raise error
+
+    browser = Browser()
+    with pytest.raises(AppManifestError, match=problem):
+        _create(open_browser=browser, urlopen=urlopen)
+    assert browser.url == ""
+
+
 def test_conversion_is_retried() -> None:
     assert _create(urlopen=GitHub(502, TimeoutError(), _conversion())).private_key == KEY
 
@@ -589,6 +617,8 @@ def test_conversion_over_http() -> None:
         thread.start()
 
         def urlopen(request: urllib.request.Request, timeout: float) -> Any:
+            if request.get_method() == "GET":
+                return io.BytesIO(b"{}")
             local = f"http://127.0.0.1:{api.server_port}"
             request.full_url = request.full_url.replace("https://api.github.com", local)
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -757,7 +787,9 @@ def test_run_gh_passes_the_key_on_stdin(monkeypatch: pytest.MonkeyPatch, tmp_pat
     """Run a real process in place of `gh`."""
     monkeypatch.undo()
     fake = tmp_path / "gh"
-    fake.write_text('#!/bin/sh\necho "$@"\ncat >&2\nexit 3\n')
+    fake.write_text('#!/bin/sh\necho "$@$CLICOLOR_FORCE$GH_FORCE_TTY"\ncat >&2\nexit 3\n')
+    monkeypatch.setenv("CLICOLOR_FORCE", "1")
+    monkeypatch.setenv("GH_FORCE_TTY", "1")
     fake.chmod(0o755)
     monkeypatch.setenv("PATH", str(tmp_path), prepend=":")
     result = app_manifest.run_gh(["secret", "set"], KEY)
