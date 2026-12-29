@@ -175,12 +175,14 @@ def _read_workflow(
                 reporters[name].append(file)
     if "pull_request" not in triggers:
         if reports_on_prs and "push" in triggers:
-            raise _Unresolved("runs on `push`, but W5 needs CI that runs on `pull_request`")
+            raise _Unresolved(
+                "runs on `push`, but not on `pull_request`, as ci-review-gate.yml needs it"
+            )
         return
 
     try:
         if "name" not in workflow:
-            raise _Unresolved("has no `name`, which W5 needs to find the workflow")
+            raise _Unresolved("has no `name`, which ci-review-gate.yml needs to find it")
         _static_name(workflow["name"])
     except _Unresolved as exc:
         unresolved.append(UnresolvedItem(file, "", str(exc)))
@@ -267,7 +269,7 @@ def _require_every_pr(filters: dict[str, _Node], default_branch: str) -> None:
 def _may_be_skipped(job: dict[str, _Node]) -> bool:
     if "if" not in job:
         return "needs" in job
-    condition = "\n".join([job["if"].inline, *_content(job["if"].children)])
+    condition = "\n".join([_COMMENT_RE.sub("", job["if"].inline), *_content(job["if"].children)])
     return condition not in ("always()", "${{ always() }}")
 
 

@@ -57,7 +57,7 @@ from recursion_foundry_ci.tracker import TrackerAPIError
 MODES = {
     "review-only": "reviews pull requests",
     "standalone-review": "reviews pull requests, and fixes failing CI and review comments",
-    "full": "also turns issues into pull requests",
+    "full": "turns issues into pull requests, reviews and fixes them",
 }
 TRACKERS = {"github": "GitHub Issues", "linear": "Linear", "jira": "Jira"}
 UPSTREAM = "RecursionFoundry/recursion-foundry-ci"
@@ -86,7 +86,7 @@ _UNSAFE_CHARS_RE = re.compile(
 # Color and description of each label, by field of `LabelsConfig`.
 _LABELS = {
     "ready_for_work": ("0E8A16", "Issue is queued for the autonomous loop"),
-    "ai_pr": ("1D76DB", "PR opened by the worker agent"),
+    "ai_pr": ("1D76DB", "PR is handled by the loop"),
     "review_requested": ("0F766E", "Automated review requested (triggers W2)"),
     "review_pending": ("5B616A", "Automated review in progress"),
     "approved": ("15803D", "Bot approval verified against live head SHA"),
@@ -397,12 +397,16 @@ def make_plan(options: Options, repo: Repo, release: Release) -> Plan:
     poller = options.mode == "full" and options.tracker != "github"
     questions: list[Question] = []
     notes = list(repo.notes)
+    if repo.private is not True:
+        # Before any work is done: open-source projects get most of their PRs from forks.
+        text = f"PRs from forks are never reviewed, only those from branches of {repo.full_name}."
+        notes.insert(0, text)
 
     ci = discover_ci(
         repo.root, default_branch=repo.default_branch, disabled=repo.disabled_workflows
     )
     # `answers` adds what was looked up to what the user decided.
-    answers = replace(options, check=_choose_checks(options, ci, questions, notes))
+    answers = replace(options, check=_choose_checks(options, repo, ci, questions, notes))
     ci_workflows: tuple[str, ...] = ()
     if has_worker:
         ci_workflows = options.ci_workflow or _find_ci_workflows(ci, answers.check)
@@ -521,7 +525,7 @@ def _check_options(options: Options) -> None:
 
 
 def _choose_checks(
-    options: Options, ci: CiDiscovery, questions: list[Question], notes: list[str]
+    options: Options, repo: Repo, ci: CiDiscovery, questions: list[Question], notes: list[str]
 ) -> tuple[str, ...]:
     """Return the required checks. Without an answer, only if nothing about them is unclear."""
     found = tuple(check.name for check in ci.checks)
@@ -536,13 +540,20 @@ def _choose_checks(
         f"{file} ({', '.join(jobs)})" if jobs else file for file, jobs in unclear.items()
     )
     filtered = [i.workflow_file for i in ci.unresolved if i.reason.startswith(NOT_EVERY_PR)]
+    # The engine reads only check runs. The merge box also shows commit statuses, and check runs
+    # as `workflow / name (event)`.
+    listing = (
+        "Not every name on a PR's page counts: commit statuses do not. This lists those of a "
+        f"recent PR that do: gh api --paginate 'repos/{repo.full_name}/commits/pull/<PR number>/head/check-runs' "
+        "--jq '.check_runs[].name'"
+    )
     if options.check:
         unknown = [repr(name) for name in dict.fromkeys(options.check) if name not in found]
         if unknown:
             only_some = f" Only some PRs run {', '.join(filtered)}." if filtered else ""
             notes.append(
-                f"Could not confirm that every PR gets {', '.join(unknown)}. Compare with recent "
-                f"PRs: a PR that lacks one is never reviewed.{only_some}"
+                f"Could not confirm that every PR gets {', '.join(unknown)}. A PR that lacks one is "
+                f"never reviewed.{only_some} {listing}"
             )
         if missing:
             others = f"Apart from {', '.join(unknown)}, no" if unknown else "No"
@@ -563,8 +574,6 @@ def _choose_checks(
         )
     if missing:
         text += f" Not among the checks that were found: {missing}."
-    if ci.checks or ci.unresolved:
-        text += " A recent pull request shows the exact names."
     if filtered:
         # An `if:` on the job is no way out for a matrix: skipped, it has only one check, with
         # another name.
@@ -572,7 +581,7 @@ def _choose_checks(
             " Do not name a check that only some PRs get, because the others would never be "
             "reviewed. To require one, remove the filter on `pull_request` and skip steps instead."
         )
-    questions.append(Question("check", text, found))
+    questions.append(Question("check", f"{text} {listing}", found))
     return ()
 
 
@@ -759,7 +768,11 @@ def _after_merge(options: Options) -> str:
         f"`{labels.review_requested}`."
     )
     if options.mode == "full":
-        place = "" if options.tracker == "github" else f" in {TRACKERS[options.tracker]}"
+        place = (
+            ""
+            if options.tracker == "github"
+            else f" in {TRACKERS[options.tracker]} that is not started"
+        )
         text = f"add the label `{_ready_label(options)}` to an issue{place}, or {text}"
     return text
 
@@ -1247,7 +1260,8 @@ def _steps(plan: Plan) -> list[str]:
     if elsewhere := [label.name for label in plan.labels if label.where != "github"]:
         lines.append(f"    In {TRACKERS[plan.options.tracker]}: {', '.join(elsewhere)}")
     for kind, settings in (("variable", plan.variables), ("secret", plan.secrets)):
-        lines.append(f"  - {kind.title()}s. The commands ask for the value")
+        unless = ", unless they read a file" if kind == "secret" else ""
+        lines.append(f"  - {kind.title()}s. The commands ask for the value{unless}")
         for setting in settings:
             if setting.is_set:
                 lines.append(f"    {setting.name} is set already")

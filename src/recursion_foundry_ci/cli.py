@@ -404,7 +404,8 @@ def _build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="NAME",
-        help="Name of a CI workflow that starts W5 (default: those with the required checks).",
+        help="Name of a CI workflow after which ci-review-gate.yml starts (default: those with "
+        "the required checks). Repeat it for more.",
     )
     p_init.add_argument(
         "--hitl",

@@ -43,7 +43,7 @@
 
 `recursion-foundry-ci` is a **fail-closed foundry harness**: GitHub Actions workflows (`W1`–`W6`) and a small engine (`rf-ci`) that run in your own repository. It is not a hosted service and not another coding agent.
 
-It checks pull requests from **any agent**, and from people: Copilot, Claude Code, Codex, Devin, agents started from Linear or Jira (Rovo), or its own worker (`W1`).
+It checks pull requests from **any agent**, and from people: Copilot, Claude Code, Codex, Devin, agents started from Linear or Jira (Rovo), or its own worker (`W1`). PRs from forks are skipped.
 
 - It waits until your required CI checks are green.
 - A separate reviewer agent reads the diff and approves or requests changes.
@@ -504,7 +504,7 @@ Create the labels configured under `[labels]` in `.agentic-ci.toml`:
 
 ```bash
 gh label create "Ready for work"             --force --color 0E8A16 --description "Issue is queued for the autonomous loop"
-gh label create "ai-pr"                      --force --color 1D76DB --description "PR opened by the worker agent"
+gh label create "ai-pr"                      --force --color 1D76DB --description "PR is handled by the loop"
 gh label create "ai-review-requested"        --force --color 0F766E --description "Automated review requested (triggers W2)"
 gh label create "ai-review-pending"          --force --color 5B616A --description "Automated review in progress"
 gh label create "ai-approved"                --force --color 15803D --description "Bot approval verified against live head SHA"

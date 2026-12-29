@@ -357,6 +357,9 @@ def test_the_last_step_starts_the_loop(name: str, repo: Path) -> None:
         expected.add("ai-review-requested")
     assert set(re.findall("`(.+?)`", plan["after_merge"])) == expected
     assert expected <= {label["name"] for label in plan["labels"]}
+    # The poller skips an issue that is in progress.
+    has_poller = name in ("full-linear", "full-jira")
+    assert ("that is not started" in plan["after_merge"]) == has_poller
     code, out, _ = _run(*SET_UPS[name])
     assert code == 0
     last_step = out[out.index("After the files are merged") :].splitlines()[0]
@@ -499,6 +502,8 @@ def test_checks_are_not_guessed(repo: Path, ci: str | None, candidates: list[str
     assert plan["questions"][0]["candidates"] == candidates
     assert plan["checks"]["required"] == []
     assert all(item["reason"] for item in plan["checks"]["unresolved"])
+    # Names from elsewhere, such as commit statuses, would block every review.
+    assert plan["questions"][0]["text"].endswith(LISTING)
     # A suggestion never contains a check that may be skipped, and never works as it is.
     command = shlex.split(plan["next_command"])
     assert "deploy" not in command
@@ -506,7 +511,14 @@ def test_checks_are_not_guessed(repo: Path, ci: str | None, candidates: list[str
 
     answered = _plan(*REVIEWER, "--check", "Tests", "--check", "unit (1)", "--check", "Tests")
     assert answered["checks"]["required"] == ["Tests", "unit (1)"]
-    assert any("'unit (1)'" in note for note in answered["notes"])
+    assert any("'unit (1)'" in n and n.endswith(LISTING) for n in answered["notes"])
+
+
+LISTING = (
+    " Not every name on a PR's page counts: commit statuses do not. This lists those of a "
+    "recent PR that do: gh api --paginate 'repos/acme/widgets/commits/pull/<PR number>/head/check-runs' "
+    "--jq '.check_runs[].name'"
+)
 
 
 def _question_and_notes(repo: Path, *checks: str) -> tuple[str, list[str]]:
@@ -514,7 +526,7 @@ def _question_and_notes(repo: Path, *checks: str) -> tuple[str, list[str]]:
     answers = [arg for name in checks for arg in ("--check", name)]
     notes = _plan(*REVIEWER, *answers)["notes"]
     return _plan(*REVIEWER, code=3)["questions"][0]["text"], [
-        n for n in notes if "check of these" in n or "Could not confirm" in n
+        n.replace(LISTING, "") for n in notes if "check of these" in n or "Could not confirm" in n
     ]
 
 
@@ -833,7 +845,9 @@ def test_what_github_knows(repo: Path, github: FakeGitHub) -> None:
     assert "REVIEWER_APP_PRIVATE_KEY is set already" in out
     assert "gh secret set LLM_API_KEY" in out and "set REVIEWER_APP" not in out
 
+    assert plan["notes"][0].startswith("PRs from forks are never reviewed")
     github.repo["private"] = True
+    assert not any("PRs from forks" in note for note in _plan(*REVIEWER)["notes"])
     ids = [setting["id"] for setting in _plan(*REVIEWER)["repository_settings"]]
     assert ids == ["actions-policy", "branch-protection"]
 
@@ -845,7 +859,7 @@ def test_what_github_knows(repo: Path, github: FakeGitHub) -> None:
 
 def test_fork(repo: Path, github: FakeGitHub) -> None:
     def notes() -> list[str]:
-        return [note for note in _plan(*REVIEWER)["notes"] if "fork" in note]
+        return [note for note in _plan(*REVIEWER)["notes"] if "is a fork" in note]
 
     assert notes() == []
     github.repo |= {"fork": True, "parent": {"full_name": "upstream/widgets"}}
@@ -855,6 +869,8 @@ def test_fork(repo: Path, github: FakeGitHub) -> None:
 
 def test_each_app_has_its_own_key_file(repo: Path) -> None:
     out = _run("--dry-run", *SET_UPS["standalone-review"])[1]
+    assert "Variables. The commands ask for the value\n" in out
+    assert "Secrets. The commands ask for the value, unless they read a file\n" in out
     files = dict(re.findall(r"gh secret set (\w+)_APP_PRIVATE_KEY .* < (\S+)", out))
     assert files == {
         "REVIEWER": "path/to/reviewer.private-key.pem",
@@ -880,6 +896,8 @@ def test_without_github(
     assert (plan["default_branch"], plan["secrets"][0]["is_set"]) == ("main", None)
     (note,) = (note for note in plan["notes"] if "Could not ask GitHub" in note)
     assert "disabled" in note and "public" in note
+    # It may be public, so this comes first here too.
+    assert plan["notes"][0].startswith("PRs from forks are never reviewed")
     # The text escapes line breaks that names bring along, but not those of `gh`.
     assert "u000a" not in _run("--dry-run", *REVIEWER, "--default-branch", "main")[1]
     assert plan["repository_settings"][0]["text"].startswith("If the repository is public")

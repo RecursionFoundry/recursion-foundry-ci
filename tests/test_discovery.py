@@ -355,6 +355,8 @@ def test_unusual_whitespace_is_not_interpreted(tmp_path: Path, char: str) -> Non
         ("    runs-on: x\n", False),
         ("    needs: lint\n", True),
         ("    needs: lint\n    if: always()\n", False),
+        ("    needs: lint\n    if: always() # also after a failure\n", False),
+        ("    needs: lint\n    if: success() # not always()\n", True),
         ("    needs: lint\n    if: ${{ always() }}\n", False),
         ("    if: github.event_name == 'push'\n", True),
         ("    if: always()\n      && github.event_name == 'push'\n", True),
