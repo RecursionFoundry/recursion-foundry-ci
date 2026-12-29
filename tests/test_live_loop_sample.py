@@ -1,4 +1,4 @@
-from tests.live_loop_sample import chunks, clamp
+from tests.live_loop_sample import average, chunks, clamp, last_items
 
 
 def test_clamp_keeps_values_in_range() -> None:
@@ -22,3 +22,11 @@ def test_chunks_rejects_non_positive_sizes() -> None:
         chunks([1], 0)
     with pytest.raises(ValueError):
         chunks([1], -1)
+
+
+def test_average() -> None:
+    assert average([1.0, 2.0, 3.0]) == 2.0
+
+
+def test_last_items() -> None:
+    assert last_items([1, 2, 3], 2) == [2, 3]

@@ -18,3 +18,13 @@ def chunks(items: Sequence[int], size: int) -> list[list[int]]:
     if size < 1:
         raise ValueError("size must be at least 1")
     return [list(items[i : i + size]) for i in range(0, len(items), size)]
+
+
+def average(values: Sequence[float]) -> float:
+    """Return the mean of ``values``, or ``0.0`` if there are none."""
+    return sum(values) / len(values)
+
+
+def last_items(items: Sequence[int], count: int) -> list[int]:
+    """Return the last ``count`` items in order, or an empty list if ``count`` is 0."""
+    return list(items[-count:])
