@@ -57,8 +57,9 @@ where = ["src"]
 # REC-89: ship the default prompt templates inside the wheel so adopting
 # repositories never copy .github/prompts/ (caller overrides in the trusted
 # control plane still win; see recursion_foundry_ci.prompts.resolve_prompt_template).
+# `rf-ci init` writes the caller templates, a copy of examples/caller-workflows/.
 [tool.setuptools.package-data]
-recursion_foundry_ci = ["prompt_templates/*.md"]
+recursion_foundry_ci = ["prompt_templates/*.md", "caller_templates/*/*.yml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

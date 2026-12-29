@@ -419,7 +419,20 @@ per file — which run the workflows **from this upstream repository** via
 .agentic-ci.toml             # your trusted control-plane config (default branch)
 ```
 
-Copy the set you chose: `standalone-review/` (W2–W6, for PRs from any agent or
+From a clone of this repository, `rf-ci init` can write these files and
+`.agentic-ci.toml` for you. It reads your CI workflows, asks about what it cannot
+know, and lists the labels, variables, secrets and Apps you still have to set up. It
+changes nothing on GitHub and never replaces a file. Start with the plan, in your own
+repository:
+
+```bash
+uvx --from ../recursion-foundry-ci rf-ci init --mode standalone-review --dry-run
+```
+
+The other modes are `review-only` and `full`. The plan ends with the options that
+answer its questions. Without `--dry-run`, the same command writes the files.
+
+To do it by hand, copy the set you chose: `standalone-review/` (W2–W6, for PRs from any agent or
 person) or `full/` (also W1 and the poller for Linear or Jira). If you started
 with `review-only/`, replace its files: here W5 requests the reviews, not W2
 itself. In `ci-review-gate.yml`, change `workflows: [CI]` to the `name:` of your
