@@ -387,6 +387,21 @@ def test_all_external_uses_are_sha_pinned() -> None:
             )
 
 
+def test_each_external_action_has_one_version() -> None:
+    """Dependabot can update the workflows and miss a composite action, or the reverse."""
+    refs: dict[str, dict[str, list[str]]] = {}
+    for path in _iter_yaml_files():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            match = EXTERNAL_USES_RE.match(line)
+            if line.lstrip().startswith("#") or not match or "@" not in match.group(1):
+                continue
+            action, ref = match.group(1).split("@", 1)
+            refs.setdefault(action, {}).setdefault(ref, []).append(path.name)
+    assert "actions/create-github-app-token" in refs
+    mixed = {action: versions for action, versions in refs.items() if len(versions) > 1}
+    assert not mixed, f"Actions pinned to more than one version: {mixed}"
+
+
 def test_every_checkout_sets_persist_credentials_false() -> None:
     for path in _iter_yaml_files():
         text = path.read_text(encoding="utf-8")
