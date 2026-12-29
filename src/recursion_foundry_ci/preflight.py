@@ -7,7 +7,12 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from recursion_foundry_ci.config import DEPENDENCY_BOT_LOGINS, VALID_TRACKER_BACKENDS, Config
+from recursion_foundry_ci.config import (
+    DEPENDENCY_BOT_LOGINS,
+    VALID_TRACKER_BACKENDS,
+    Config,
+    LabelsConfig,
+)
 from recursion_foundry_ci.github import GitHubAPIError, GitHubClient
 from recursion_foundry_ci.tracker import (
     DECIMAL_ISSUE_ID_RE,
@@ -91,8 +96,8 @@ class PrAdmission:
     fixes_allowed: bool = False
 
 
-def extract_label_names(obj: dict[str, Any]) -> tuple[str, ...]:
-    """Extract label names from a GitHub issue or PR payload."""
+def extract_label_names(obj: dict[str, Any], labels: LabelsConfig) -> tuple[str, ...]:
+    """Extract label names from a GitHub issue or PR payload, spelled as in `labels`."""
     raw = obj.get("labels") or []
     names: list[str] = []
     for item in raw:
@@ -100,7 +105,7 @@ def extract_label_names(obj: dict[str, Any]) -> tuple[str, ...]:
             names.append(item)
         elif isinstance(item, dict) and isinstance(item.get("name"), str):
             names.append(item["name"])
-    return tuple(names)
+    return labels.spell(names)
 
 
 def extract_linked_issue_id(
@@ -230,7 +235,7 @@ def is_pr_admitted(
     those branches: only the `ai_pr` label allows them.
     """
     policy = config.pr_admission
-    labels = extract_label_names(pr)
+    labels = extract_label_names(pr, config.labels)
     user = pr.get("user")
     login = user.get("login") if isinstance(user, dict) else None
     author = login.strip() if isinstance(login, str) else ""
@@ -268,7 +273,7 @@ def _label_added_by(events: Sequence[dict[str, Any]], label: str) -> str:
         added = event.get("label")
         if event.get("event") != "labeled" or not isinstance(added, dict):
             continue
-        if added.get("name") == label:
+        if str(added.get("name") or "").lower() == label.lower():
             actor = event.get("actor")
             login = str(actor.get("login") or "") if isinstance(actor, dict) else ""
     return login
@@ -343,7 +348,7 @@ def check_issue_preflight(
             is_open=state == "open",
             state_name=state,
             state_type="",
-            labels=extract_label_names(raw_issue),
+            labels=extract_label_names(raw_issue, config.labels),
         ),
         config,
         issue_number=issue_number,
@@ -444,7 +449,7 @@ def check_pr_preflight(
     it is never silently skipped as a deleted linked issue.
     """
     pr = client.get_pull_request(repo, pr_number)
-    labels = extract_label_names(pr)
+    labels = extract_label_names(pr, config.labels)
     label_set = set(labels)
 
     pr_state = str(pr.get("state") or "").strip().lower()
@@ -588,7 +593,7 @@ def check_pr_preflight(
                 else:
                     raise
             else:
-                linked_issue_labels = extract_label_names(linked_issue_raw)
+                linked_issue_labels = extract_label_names(linked_issue_raw, config.labels)
                 linked_issue_label_set = set(linked_issue_labels)
                 if config.labels.workflow_changes in linked_issue_label_set:
                     return PrPreflightResult(

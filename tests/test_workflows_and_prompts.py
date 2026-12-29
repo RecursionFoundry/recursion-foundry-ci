@@ -3923,6 +3923,10 @@ def test_w4_does_not_approve_an_unscanned_ci_fix(tmp_path: Path) -> None:
     assert pr.w5_scan() == (False, FLAGGED)
     assert approve() == (False, ["read-pr"])
     pr.labels.remove("needs-human")
+    # GitHub keeps the name of a label that existed in another case.
+    pr.labels.append("Needs-Human")
+    assert approve() == (False, ["read-pr"])
+    pr.labels.remove("Needs-Human")
     assert approve() == approved
 
 

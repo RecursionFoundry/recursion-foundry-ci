@@ -7,6 +7,7 @@ import re
 import tomllib
 import unicodedata
 import urllib.parse
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -91,6 +92,21 @@ class LabelsConfig:
         `review_pending` when W3 or W4 never runs, `review_requested` when W2 dies early.
         """
         return (self.needs_human,)
+
+    def spell(self, names: Iterable[str]) -> tuple[str, ...]:
+        """Spell label names from GitHub as they are configured here.
+
+        GitHub ignores case in label names: `Needs-Human` is the label `needs-human`.
+        Not for Jira, where those are two labels.
+        """
+        configured = (
+            self.ready_for_work,
+            self.workflow_changes,
+            *self.loop_labels,
+            *self.container_labels,
+        )
+        known = {name.lower(): name for name in configured}
+        return tuple(known.get(name.lower(), name) for name in names)
 
 
 @dataclass(frozen=True)
