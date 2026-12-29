@@ -91,11 +91,16 @@ def github(monkeypatch: pytest.MonkeyPatch) -> FakeGitHub:
     for name in ("LINEAR_API_KEY", "JIRA_EMAIL", "JIRA_API_TOKEN", "GITHUB_ACTIONS"):
         monkeypatch.delenv(name, raising=False)
 
-    def no_network(tag: str) -> str:
+    # From the version bump until the templates pin the new release, every plan looks it up.
+    monkeypatch.setattr(init, "_look_up_tag", lambda tag: "c" * 40)
+    return fake
+
+
+def _no_look_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail(tag: str) -> str:
         raise InitError(f"Could not look up {tag}.")
 
-    monkeypatch.setattr(init, "_look_up_tag", no_network)
-    return fake
+    monkeypatch.setattr(init, "_look_up_tag", fail)
 
 
 @pytest.fixture
@@ -199,13 +204,15 @@ def test_development_version_pins_the_last_release_and_says_so(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _template_with_pin(monkeypatch, __version__)
-    plan = _plan(*REVIEWER)  # The look-up would fail.
+    _no_look_up(monkeypatch)
+    plan = _plan(*REVIEWER)
     assert plan["release"]["commit"] in (EXAMPLES / "full" / "pr-approved.yml").read_text()
     assert any("development version" in note for note in plan["notes"])
 
 
 def test_pin_without_a_look_up(monkeypatch: pytest.MonkeyPatch) -> None:
     _template_with_pin(monkeypatch, "0.0.1")
+    _no_look_up(monkeypatch)
     with pytest.raises(InitError, match="--pin"):
         find_release()
     assert find_release("b" * 40).commit == "b" * 40
