@@ -1150,7 +1150,9 @@ def test_run_agent_stops_without_any_template(tmp_path: Path) -> None:
 
 def test_run_agent_checks_the_model_before_the_agent_starts() -> None:
     doc = _load_action(RUN_AGENT_ACTION_PATH)
-    assert doc["outputs"]["error"]["value"] == "${{ steps.opencode-cfg.outputs.error }}"
+    assert doc["outputs"]["error"]["value"] == (
+        "${{ steps.sanitize.outputs.error || steps.opencode-cfg.outputs.error }}"
+    )
     steps = doc["runs"]["steps"]
     names = [step["name"] for step in steps]
     prepare = names.index("Prepare OpenCode runtime config")
@@ -1353,3 +1355,197 @@ def test_run_agent_keeps_the_tsconfig_of_the_worker_and_the_control_plane(
     result = _execute_agent(tmp_path, worktree, RF_CI_CUSTOM_COMMAND="cat tsconfig.json", **env)
 
     assert result.stdout == "own", result.stderr
+
+
+def _git(repo: Path, *args: str) -> str:
+    config = ["user.name=t", "user.email=t@example.com", "commit.gpgsign=false"]
+    options = [part for value in config for part in ("-c", value)]
+    return subprocess.run(
+        ["git", *options, *args], cwd=repo, check=True, capture_output=True, text=True
+    ).stdout
+
+
+def _checkouts(
+    tmp_path: Path, links: dict[str, str], main: dict[str, str], pull_request: dict[str, str]
+) -> tuple[Path, Path]:
+    """The checkouts of the default branch and of a PR that starts from it."""
+    origin = tmp_path / "origin"
+    _init_git_repo(origin)
+    _write_files(origin, main)
+    for name, target in links.items():
+        (origin / name).parent.mkdir(parents=True, exist_ok=True)
+        (origin / name).symlink_to(target)
+    _git(origin, "add", "-A")
+    _git(origin, "commit", "-q", "-m", "main")
+    for name in ("control_plane", "worktree"):
+        _git(tmp_path, "clone", "-q", str(origin), name)
+    _write_files(tmp_path / "worktree", pull_request)
+    _git(tmp_path / "worktree", "add", "-A")
+    _git(tmp_path / "worktree", "commit", "-q", "--allow-empty", "-m", "PR")
+    return tmp_path / "control_plane", tmp_path / "worktree"
+
+
+def _sanitize(
+    control_plane: Path, worktree: Path, **env_overrides: str
+) -> subprocess.CompletedProcess[str]:
+    (control_plane.parent / "output").touch()
+    return _run_action_step(
+        "Sanitize untrusted agent runtime config from worktree",
+        env_overrides={
+            "CP_DIR": str(control_plane),
+            "WORK_DIR": str(worktree),
+            "AGENT_NAME": "worker",
+            "GITHUB_ACTION_PATH": str(ACTIONS_DIR / "run-agent"),
+            "GITHUB_OUTPUT": str(control_plane.parent / "output"),
+            **env_overrides,
+        },
+        cwd=control_plane.parent,
+    )
+
+
+LINKED_CONFIG = {
+    "the folder itself": ({".opencode": "ai"}, "ai/agents/reviewer.md"),
+    "a folder in it": ({".opencode/agents": "../ai"}, "ai/reviewer.md"),
+    "a file": ({".opencode/agents/reviewer.md": "../../ai/r.md"}, "ai/r.md"),
+    "a link to a link": (
+        {".opencode/agents": "../ai", "ai/reviewer.md": "../docs/r.md"},
+        "docs/r.md",
+    ),
+}
+
+
+@pytest.mark.parametrize(("links", "source"), LINKED_CONFIG.values(), ids=LINKED_CONFIG)
+def test_run_agent_follows_links_in_opencode_on_the_default_branch(
+    tmp_path: Path, links: dict[str, str], source: str
+) -> None:
+    checkouts = _checkouts(tmp_path, links, {source: "trusted"}, {source: "from the PR"})
+    _, worktree = checkouts
+
+    result = _sanitize(*checkouts)
+
+    assert result.returncode == 0, result.stderr
+    assert (worktree / ".opencode/agents/reviewer.md").read_text(encoding="utf-8") == "trusted"
+    assert (worktree / source).read_text(encoding="utf-8") == "from the PR"
+    folder = worktree / ".opencode"
+    assert not [path for path in (folder, *folder.rglob("*")) if path.is_symlink()]
+
+    # The worker commits its own work, and neither the copied files nor a removed link.
+    assert _git(worktree, "status", "--porcelain") == ""
+    (worktree / "new.txt").write_text("work", encoding="utf-8")
+    _git(worktree, "add", "-A")
+    _git(worktree, "commit", "-q", "-a", "-m", "work")
+    assert _git(worktree, "show", "--name-only", "--format=", "HEAD") == "new.txt\n"
+
+
+UNSAFE_LINKS = {
+    "leads nowhere": ({".opencode/x": "../tools/x"}, "`.opencode/x`", "leads nowhere"),
+    "absolute": ({".opencode/x": "/etc/hostname"}, "`.opencode/x`", "leads out of"),
+    "next to the checkout": ({".opencode/x": "../../secret"}, "`.opencode/x`", "leads out of"),
+    # Its path starts with that of the checkout.
+    "similar name": ({".opencode/x": "../../control_plane2"}, "`.opencode/x`", "leads out of"),
+    "git folder": ({".opencode/x": "../.git"}, "`.opencode/x`", "leads out of"),
+    "file in the git folder": ({".opencode/x": "../.git/config"}, "`.opencode/x`", "leads out of"),
+    "behind another link": (
+        {".opencode/x": "../ai", "ai/y": "../../secret"},
+        "`.opencode/x/y`",
+        "leads out of",
+    ),
+    "loop": ({".opencode/x": "../.opencode"}, "`.opencode`", "contains the link"),
+    "link to itself": ({".opencode/x": "x"}, "`.opencode`", "cannot be read completely"),
+    "the folder, nowhere": ({".opencode": "gone"}, "`.opencode`", "leads to no folder"),
+    "the folder, outside": ({".opencode": "../secret-folder"}, "`.opencode`", "leads out of"),
+}
+
+
+@pytest.mark.parametrize(("links", "name", "problem"), UNSAFE_LINKS.values(), ids=UNSAFE_LINKS)
+def test_run_agent_stops_at_links_that_it_cannot_follow_safely(
+    tmp_path: Path, links: dict[str, str], name: str, problem: str
+) -> None:
+    _write_files(tmp_path, {"secret": "s", "secret-folder/a": "s", "control_plane2": "s"})
+    main = {"ai/a.md": "a"} | ({} if ".opencode" in links else {".opencode/opencode.json": "{}"})
+    control_plane, worktree = _checkouts(tmp_path, links, main, {"tools/x": "from the PR"})
+
+    result = _sanitize(control_plane, worktree)
+
+    assert result.returncode != 0
+    assert not (worktree / ".opencode").exists()
+    [error] = (tmp_path / "output").read_text(encoding="utf-8").splitlines()
+    assert error.startswith("error=") and name in error and problem in error
+    assert f"::error::{error.removeprefix('error=')}" in result.stderr
+
+
+def test_run_agent_leaves_links_alone_when_it_works_in_the_control_plane(tmp_path: Path) -> None:
+    links = {".opencode/agents": "../ai"}
+    control_plane, _ = _checkouts(tmp_path, links, {"ai/reviewer.md": "trusted"}, {})
+
+    result = _sanitize(control_plane, control_plane)
+
+    assert result.returncode == 0, result.stderr
+    assert (control_plane / ".opencode/agents").is_symlink()
+    assert _git(control_plane, "status", "--porcelain") == ""
+
+
+def test_run_agent_follows_links_in_the_folder_of_the_action(tmp_path: Path) -> None:
+    # `control-plane-repository` can be a fork that has some.
+    action = tmp_path / "fork/.github/actions/run-agent"
+    _write_files(
+        tmp_path / "fork", {"ai/reviewer.md": "trusted", ".github/actions/run-agent/a": ""}
+    )
+    (tmp_path / "fork/.opencode").mkdir()
+    (tmp_path / "fork/.opencode/agents").symlink_to("../ai")
+    checkouts = _checkouts(tmp_path, {}, {"a": "a"}, {"ai/reviewer.md": "from the PR"})
+
+    result = _sanitize(*checkouts, GITHUB_ACTION_PATH=str(action))
+
+    assert result.returncode == 0, result.stderr
+    agent = checkouts[1] / ".opencode/agents/reviewer.md"
+    assert agent.read_text(encoding="utf-8") == "trusted"
+    assert "injected_opencode=true" in (tmp_path / "output").read_text(encoding="utf-8")
+
+
+def test_run_agent_stops_at_an_unsafe_link_in_the_folder_of_the_action(tmp_path: Path) -> None:
+    _write_files(tmp_path / "fork", {".github/actions/run-agent/a": "", ".opencode/a": ""})
+    (tmp_path / "fork/.opencode/agents").symlink_to("../gone")
+    checkouts = _checkouts(tmp_path, {}, {"a": "a"}, {})
+
+    action = tmp_path / "fork/.github/actions/run-agent"
+    result = _sanitize(*checkouts, GITHUB_ACTION_PATH=str(action))
+
+    assert result.returncode != 0
+    assert "`.opencode/agents`" in result.stderr
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read every file")
+def test_run_agent_stops_if_it_cannot_copy_all_of_opencode(tmp_path: Path) -> None:
+    checkouts = _checkouts(tmp_path, {}, {".opencode/agents/reviewer.md": "trusted"}, {})
+    (checkouts[0] / ".opencode/agents/reviewer.md").chmod(0)
+
+    assert _sanitize(*checkouts).returncode != 0
+
+
+def test_run_agent_does_not_write_through_links_of_the_pr(tmp_path: Path) -> None:
+    main = {".opencode/agents/reviewer.md": "trusted"}
+    control_plane, worktree = _checkouts(tmp_path, {}, main, {})
+    _write_files(tmp_path, {"outside/agents/reviewer.md": "outside"})
+    shutil.rmtree(worktree / ".opencode")
+    (worktree / ".opencode").symlink_to("../outside")
+    for name in ("opencode.json", ".npmrc"):
+        (worktree / name).symlink_to("../outside/agents/reviewer.md")
+
+    result = _sanitize(control_plane, worktree)
+
+    assert result.returncode == 0, result.stderr
+    assert not (worktree / ".opencode").is_symlink()
+    assert not (worktree / "opencode.json").is_symlink()
+    assert [path.name for path in (tmp_path / "outside").rglob("*")] == ["agents", "reviewer.md"]
+    outside = tmp_path / "outside/agents/reviewer.md"
+    assert outside.read_text(encoding="utf-8") == "outside"
+
+
+def test_run_agent_reports_why_the_agent_was_not_started() -> None:
+    steps = _load_action(RUN_AGENT_ACTION_PATH)["runs"]["steps"]
+    names = [step["name"] for step in steps]
+    sanitize = names.index("Sanitize untrusted agent runtime config from worktree")
+    assert "continue-on-error" not in steps[sanitize]
+    # Before anything can run code of the PR or use the copied files.
+    assert sanitize < names.index("Run caller setup hook") < names.index("Execute agent runtime")

@@ -184,8 +184,9 @@ outputs:
   error:
     description: >-
       Why the agent was not started, for a comment to a person. Set when
-      runtime=opencode has no usable model; empty otherwise.
-    value: ${{ steps.opencode-cfg.outputs.error }}
+      runtime=opencode has no usable model, or the trusted configuration has a
+      symbolic link that cannot be followed safely; empty otherwise.
+    value: ${{ steps.sanitize.outputs.error || steps.opencode-cfg.outputs.error }}
 
 runs:
   using: composite
@@ -276,6 +277,34 @@ runs:
         set -euo pipefail
         INJECTED_OPENCODE=false
 
+        stop() {
+          echo "::error::$1" >&2
+          echo "error=$1" >> "${GITHUB_OUTPUT:-/dev/null}"
+          exit 1
+        }
+
+        # Copies a folder of a trusted checkout into the worktree, with the files that
+        # its symbolic links lead to. A link itself would lead to the PR's version of
+        # its target. Links must stay inside the checkout: elsewhere on the runner, and
+        # in .git, there can be secrets, which the worker could then commit.
+        copy_trusted() {
+          local checkout="${1%/*}" name="${1##*/}" root links link target
+          local fix="Replace the link on the default branch with the files themselves."
+          root="$(realpath "$checkout")"
+          mapfile -d '' -t links < <(find -L "$checkout/$name" -xtype l -print0)
+          wait "$!" || stop "\`$name\` on the default branch cannot be read completely, or a symbolic link in it leads to a folder that contains the link. ${fix}"
+          for link in "${links[@]}"; do
+            target="$(realpath -e "$link" 2>/dev/null)" \
+              || stop "The symbolic link \`${link#"$checkout"/}\` on the default branch leads nowhere, so a pull request could supply its target. ${fix}"
+            case "$target" in
+              "$root"/.git | "$root"/.git/*) ;;
+              "$root"/*) continue ;;
+            esac
+            stop "The symbolic link \`${link#"$checkout"/}\` on the default branch leads out of the repository's files. ${fix}"
+          done
+          cp -aL "$checkout/$name" "$WORK_DIR/$name"
+        }
+
         if [ "$WORK_DIR" != "$CP_DIR" ]; then
           rm -rf "$WORK_DIR/.opencode" "$WORK_DIR/opencode.json" "$WORK_DIR/opencode.jsonc" \
             "$WORK_DIR/.opencode.json" "$WORK_DIR/.opencode.jsonc"
@@ -293,16 +322,38 @@ runs:
         COPIED_FROM=""
         if [ -d "$CP_DIR/.opencode" ]; then
           if [ "$WORK_DIR" != "$CP_DIR" ]; then
-            cp -a "$CP_DIR/.opencode" "$WORK_DIR/.opencode"
+            copy_trusted "$CP_DIR/.opencode"
             COPIED_FROM="control-plane"
             echo "Copied trusted control-plane .opencode into the worktree."
           fi
+        elif [ -L "$CP_DIR/.opencode" ]; then
+          stop "\`.opencode\` on the default branch is a symbolic link that leads to no folder."
         elif [ -n "$ACTION_OPENCODE_DIR" ] && [ -d "$ACTION_OPENCODE_DIR" ]; then
-          cp -a "$ACTION_OPENCODE_DIR" "$WORK_DIR/.opencode"
+          copy_trusted "$ACTION_OPENCODE_DIR"
           COPIED_FROM="action-fallback"
           echo "Copied pinned upstream .opencode from action into the worktree."
         else
           echo "::warning::No .opencode directory found in control plane or action; agent will run with OpenCode defaults in the worktree." >&2
+        fi
+
+        exclude_opencode() {
+          local file
+          file="$(git -C "$WORK_DIR" rev-parse --git-path info/exclude)"
+          [[ "$file" = /* ]] || file="${WORK_DIR}/${file}"
+          mkdir -p "$(dirname "$file")"
+          if ! grep -qxF '.opencode/' "$file" 2>/dev/null; then
+            printf '\n.opencode/\n' >> "$file"
+          fi
+        }
+
+        # Where the PR's branch has a link, the worktree now has files. Hide that from
+        # git, or `git add -A` would commit them in place of the link.
+        if [ -n "$COPIED_FROM" ] && git -C "$WORK_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+          mapfile -d '' -t LINKS < <(git -C "$WORK_DIR" ls-files -s -z -- .opencode | sed -zn 's/^120000 [^\t]*\t//p')
+          if [ "${#LINKS[@]}" -gt 0 ]; then
+            git -C "$WORK_DIR" update-index --skip-worktree -- "${LINKS[@]}"
+            exclude_opencode
+          fi
         fi
 
         # When .opencode/ was injected into a worktree that does not track
@@ -316,16 +367,7 @@ runs:
             if [ -n "$(git -C "$WORK_DIR" ls-files -- .opencode)" ]; then
               IS_TRACKED=true
             else
-              EXCLUDE_REL="$(git -C "$WORK_DIR" rev-parse --git-path info/exclude)"
-              if [[ "$EXCLUDE_REL" = /* ]]; then
-                EXCLUDE_FILE="$EXCLUDE_REL"
-              else
-                EXCLUDE_FILE="${WORK_DIR}/${EXCLUDE_REL}"
-              fi
-              mkdir -p "$(dirname "$EXCLUDE_FILE")"
-              if ! grep -qxF '.opencode/' "$EXCLUDE_FILE" 2>/dev/null; then
-                printf '\n.opencode/\n' >> "$EXCLUDE_FILE"
-              fi
+              exclude_opencode
             fi
           fi
           if [ "$IS_TRACKED" = "false" ]; then
