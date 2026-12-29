@@ -13,6 +13,7 @@ from recursion_foundry_ci.markers import (
     MARKER_DEFERRED_WORKFLOWS,
     MARKER_NOOP_ROUND_RECOVERY,
     MARKER_NOOP_ROUND_STALLED,
+    MARKER_PROTECTED_PATHS_FLAGGED,
     MARKER_REVIEW_ATTEMPT,
     MARKER_REVIEW_ESCALATED,
     MARKER_TEST_FIX_ATTEMPT,
@@ -21,7 +22,9 @@ from recursion_foundry_ci.markers import (
     count_marker,
     extract_post_marker_section,
     latest_marker_comment,
+    latest_marker_timestamp,
 )
+from recursion_foundry_ci.reviews import parse_iso8601_utc
 
 # Canonical Linear issue identifier: uppercase team key (Linear team keys match
 # ^[A-Z][A-Z0-9_-]*$ per config validation) + positive canonical number.
@@ -490,6 +493,31 @@ def decide_ci_remediation_budget(
         already_escalated=already_escalated,
         marker=MARKER_TEST_FIX_ATTEMPT,
     )
+
+
+def ci_fix_needs_scan(comments: Sequence[dict[str, Any]]) -> bool:
+    """Whether a W5 fix may have pushed protected-path changes that nobody has looked at.
+
+    The scan at the end of a fix run is lost if that run is cancelled, times out or
+    crashes, so this relies only on the attempt marker, which is posted before the worker
+    starts. A clean scan leaves no trace: from the first attempt on, the PR is scanned
+    each time.
+
+    A protected-path flag newer than the last attempt ends that. Its comment is posted
+    after `needs-human` was added, and W4 and W5 do nothing while that label is on, so
+    somebody has removed it since. A flag that is not provably newer does not count.
+    Only W5 posts the marker: its runs for a branch never overlap, so no worker can push
+    after the flag. W3 can flag a PR while a W5 worker is still running.
+    """
+    if not count_marker(comments, MARKER_TEST_FIX_ATTEMPT, author_login=ORCHESTRATION_LOGIN):
+        return False
+    attempted_at, flagged_at = (
+        parse_iso8601_utc(
+            latest_marker_timestamp(comments, marker, author_login=ORCHESTRATION_LOGIN)
+        )
+        for marker in (MARKER_TEST_FIX_ATTEMPT, MARKER_PROTECTED_PATHS_FLAGGED)
+    )
+    return attempted_at is None or flagged_at is None or flagged_at <= attempted_at
 
 
 def decide_ci_remediation_post_run(

@@ -25,6 +25,7 @@ from recursion_foundry_ci.github import GitHubAPIError, GitHubClient, UrllibGitH
 from recursion_foundry_ci.hitl import HitlContext, HitlError, create_hitl_backend
 from recursion_foundry_ci.jira import JiraAPIError
 from recursion_foundry_ci.linear import LinearAPIError
+from recursion_foundry_ci.markers import MARKER_PROTECTED_PATHS_FLAGGED
 from recursion_foundry_ci.mirroring import (
     MIRROR_OUTCOMES,
     MirrorOutcomeResult,
@@ -49,6 +50,7 @@ from recursion_foundry_ci.protected_paths import (
 from recursion_foundry_ci.recovery import (
     JIRA_ISSUE_ID_RE,
     LINEAR_ISSUE_ID_RE,
+    ci_fix_needs_scan,
     decide_ci_remediation_budget,
     decide_ci_remediation_post_run,
     decide_no_verdict_recovery,
@@ -362,6 +364,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_scan.add_argument("--pr", type=int, default=None, help="Pull request number to scan.")
     p_scan.add_argument("--base", default=None, help="Base branch/SHA for compare scan.")
     p_scan.add_argument("--head", default=None, help="Head branch/SHA for compare scan.")
+    p_scan.add_argument(
+        "--after-ci-fix",
+        action="store_true",
+        help=(
+            "With --pr: scan only if W5 has started a CI fix and no protected-path flag "
+            "was posted since; otherwise exit 0."
+        ),
+    )
 
     # 5. evaluate-checks
     p_checks = sub.add_parser(
@@ -1042,6 +1052,16 @@ def run_cli(
         if args.command == "scan-protected-paths":
             repo = _resolve_repo(args.repo)
             gh = get_client()
+            if args.after_ci_fix:
+                if args.pr is None:
+                    raise ValueError("--after-ci-fix requires --pr <N>")
+                if not ci_fix_needs_scan(gh.list_issue_comments(repo, args.pr)):
+                    _emit_json(
+                        {"skipped": True, "reason": "no_unscanned_ci_fix"},
+                        stdout=out,
+                        github_output=args.github_output,
+                    )
+                    return 0
             if args.pr is not None:
                 scan_res = scan_pr_protected_paths(
                     gh, repo, args.pr, config.security.protected_paths
@@ -1053,7 +1073,11 @@ def run_cli(
                 )
             else:
                 raise ValueError("Provide either --pr <N> or --head <branch/sha>")
-            _emit_json(scan_res.to_dict(), stdout=out, github_output=args.github_output)
+            scan_payload = scan_res.to_dict()
+            if args.pr is not None:
+                # For W5's comment about the violations (see `ci_fix_needs_scan`).
+                scan_payload["marker"] = MARKER_PROTECTED_PATHS_FLAGGED
+            _emit_json(scan_payload, stdout=out, github_output=args.github_output)
             return 0 if scan_res.clean else 2
 
         if args.command == "evaluate-checks":

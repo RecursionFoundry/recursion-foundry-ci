@@ -327,6 +327,15 @@ jobs:
           PR_URL: ${{ github.event.pull_request.html_url }}
         run: |
           set -euo pipefail
+          # W5 scans its worker's commits before it requests a review, but a review can
+          # also start without W5, or W5's scan can fail. This runs before the head check
+          # below, so the scan covers the approved commit.
+          if ! rf-ci --config "$RF_CI_CONFIG" scan-protected-paths \
+            --repo "$GH_REPO" --pr "$PR_NUMBER" --after-ci-fix; then
+            echo "::error::Protected-path scan after a CI fix failed or found changes that W5 has not reported yet; refusing to apply ai-approved." >&2
+            gh pr comment "$PR_NUMBER" --body "\`ai-approved\` was not added. W5 has worked on this PR, and the protected-path scan failed or found changes that W5 has not reported yet. Re-run CI to make W5 scan again."
+            exit 1
+          fi
           # Re-verify at apply time: the freshness/CI snapshot was taken earlier in
           # the job; a push or new check-run landing in between must not be stamped
           # with ai-approved (TOCTOU). Fail here on any drift — the failure handler

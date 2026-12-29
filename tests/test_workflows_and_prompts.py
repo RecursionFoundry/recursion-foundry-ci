@@ -24,6 +24,7 @@ from recursion_foundry_ci.config import (
     load_config,
     parse_config,
 )
+from recursion_foundry_ci.markers import MARKER_TEST_FIX_ATTEMPT
 from recursion_foundry_ci.preflight import check_pr_preflight
 from recursion_foundry_ci.prompts import PromptRenderError, render_prompt
 from recursion_foundry_ci.recovery import decide_no_verdict_recovery
@@ -3272,6 +3273,10 @@ def test_linear_webhook_bridge_ships_safe_defaults() -> None:
 # ---------------------------------------------------------------------------
 
 
+SAFETY_NET = "Safety net — scan live PR files for protected-path violations"
+REQUEST_REVIEW = "Request automated review when required checks are green"
+
+
 def _eval_if(expression: str, values: dict[str, Any]) -> bool:
     """Evaluate the subset of GitHub `if:` expressions used by W2-W5.
 
@@ -3572,13 +3577,11 @@ def test_admitted_pr_is_reviewed_and_approved_in_every_mode(
         "steps.gate-state.outputs.process_ci": "true",
         "steps.ci.outputs.all_green": "true",
         "steps.wait-ci.outcome": "success",
+        "steps.safety-net.outcome": "success",
         "steps.review-state.outputs.approval_fresh": "true",
     }
     w5 = _steps_that_run("reusable-ci-review-gate.yml", {**values, **green})
-    request, explain = (
-        "Request automated review when required checks are green",
-        "Explain why this commit gets no second review",
-    )
+    request, explain = REQUEST_REVIEW, "Explain why this commit gets no second review"
     assert request in w5 and explain not in w5
     green["steps.gate-state.outputs.awaiting_fix"] = "true"
     w5 = _steps_that_run("reusable-ci-review-gate.yml", {**values, **green})
@@ -3685,6 +3688,7 @@ def test_w5_only_fixes_a_check_that_failed(sample_config: Config) -> None:
     evaluate = names.index("Evaluate required CI checks at head SHA")
     values = _preflight_values(sample_config, "label", "ai-pr")
     values["steps.gate-state.outputs.process_ci"] = "true"
+    values["steps.safety-net.outcome"] = "success"
 
     def ran(all_green: str, any_failed: str) -> set[str]:
         ci = {
@@ -3696,7 +3700,201 @@ def test_w5_only_fixes_a_check_that_failed(sample_config: Config) -> None:
     explain = "Explain why unfinished checks get no CI fix"
     assert ran("false", "false") == {explain}
     assert ran("false", "true") == {"Decide CI remediation budget when a check failed"}
-    assert ran("true", "false") == {"Request automated review when required checks are green"}
+    assert ran("true", "false") == {SAFETY_NET, REQUEST_REVIEW}
+
+
+def test_w5_requests_no_review_before_the_safety_net_passed(sample_config: Config) -> None:
+    name = "reusable-ci-review-gate.yml"
+    names = [s.get("name") for s in _reusable_steps(name)]
+    assert names.index(SAFETY_NET) < names.index(REQUEST_REVIEW)
+    values = {
+        **_preflight_values(sample_config, "label", "ai-pr"),
+        "steps.gate-state.outputs.process_ci": "true",
+        "steps.ci.outputs.all_green": "true",
+    }
+    for outcome in ("failure", "cancelled", "skipped", ""):
+        ran = _steps_that_run(name, {**values, "steps.safety-net.outcome": outcome})
+        assert SAFETY_NET in ran and REQUEST_REVIEW not in ran
+    # A review that something else requested does not make the scan unnecessary.
+    values["steps.safety-net.outcome"] = "success"
+    for label in ("has_pending", "has_requested"):
+        ran = _steps_that_run(name, {**values, f"steps.gate-state.outputs.{label}": "true"})
+        assert SAFETY_NET in ran and REQUEST_REVIEW not in ran
+    # The scan's own `run_fix` switch comes from the budget step.
+    (step,) = [s for s in _reusable_steps(name) if s.get("id") == "safety-net"]
+    assert step["env"]["RUN_FIX"] == "${{ steps.budget.outputs.run_fix }}"
+    assert "continue-on-error" not in step
+
+
+class _FakePr:
+    """PR #1 for a step's real script: real `rf-ci` decisions, and a `gh` that keeps state."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.dir = tmp_path
+        self.comments: list[dict[str, Any]] = []
+        # None makes the files request fail.
+        self.files: list[str] | None = ["src/app.py"]
+        self.failing = ""
+        self.clock = 0
+
+    def comment(self, body: str, author: str = "github-actions[bot]") -> None:
+        self.clock += 1
+        self.comments.append(
+            {
+                "body": body,
+                "user": {"login": author},
+                "created_at": f"2026-12-29T03:00:{self.clock:02}Z",
+            }
+        )
+
+    def run(self, workflow: str, name: str, **env: str) -> tuple[bool, list[str]]:
+        """Returns whether the step passed, and what it did to the PR, in order."""
+        (step,) = [s for s in _reusable_steps(workflow) if s.get("name") == name]
+        script = re.sub(
+            r"\$\{\{ steps\.cfg\.outputs\.(\w+) \}\}", lambda m: LABELS[m.group(1)], step["run"]
+        )
+        log = self.dir / "log"
+        log.write_text("", encoding="utf-8")
+        files = None if self.files is None else [{"filename": f} for f in self.files]
+        stubs = {
+            "rf-ci": f"""
+import sys
+sys.path[:0] = [{str(REPO_ROOT)!r}, {str(REPO_ROOT / "src")!r}]
+from recursion_foundry_ci.cli import run_cli
+from tests.conftest import FakeGitHubClient
+command = sys.argv[5 if sys.argv[3] == "--github-output" else 3]
+if command == "scan-protected-paths":
+    client = FakeGitHubClient(comments={{1: {self.comments!r}}})
+    if {files!r} is not None:
+        client.pr_files[1] = {files!r}
+    sys.exit(run_cli(sys.argv[1:], client=client))
+if command != "evaluate-checks":
+    print(command, file=open({str(log)!r}, "a"))
+""",
+            "gh": f"""
+import json, sys
+args = " ".join(sys.argv[1:])
+if ".head.sha" in args:
+    print("sha-1")
+elif "/labels --method POST" in args:
+    if {self.failing!r} == "label":
+        sys.exit(1)
+    print("label", args.rsplit("labels[]=", 1)[1], file=open({str(log)!r}, "a"))
+elif args.startswith("pr comment"):
+    body = sys.stdin.read() if "--body-file -" in args else sys.argv[-1]
+    print("comment", json.dumps(body), file=open({str(log)!r}, "a"))
+""",
+        }
+        for tool, text in stubs.items():
+            (self.dir / tool).write_text(f"#!{sys.executable}{text}", encoding="utf-8")
+            (self.dir / tool).chmod(0o755)
+        full_env = {
+            **{key: key.lower() for key in step["env"]},
+            "PATH": f"{self.dir}:{os.environ['PATH']}",
+            "RF_CI_CONFIG": str(REPO_ROOT / ".agentic-ci.toml"),
+            "GH_REPO": "org/repo",
+            "GITHUB_OUTPUT": str(self.dir / "out"),
+            "PR_NUMBER": "1",
+            **env,
+        }
+        result = subprocess.run(
+            ["bash", "-c", script], env=full_env, capture_output=True, text=True
+        )
+        actions = []
+        for line in log.read_text(encoding="utf-8").splitlines():
+            kind, _, rest = line.partition(" ")
+            if kind == "comment":
+                self.comment(json.loads(rest))
+            actions.append(line if kind == "label" else kind)
+        return result.returncode == 0, actions
+
+    def w5_scan(self, run_fix: str = "") -> tuple[bool, list[str]]:
+        return self.run("reusable-ci-review-gate.yml", SAFETY_NET, RUN_FIX=run_fix)
+
+
+FLAGGED = ["label needs-human", "comment", "tracker-mirror-outcome", "hitl-notify"]
+
+
+def test_w5_scans_a_fix_whose_own_run_was_cancelled(tmp_path: Path) -> None:
+    """REC-126: the worker's commit turned green first, and the next run cancelled its run."""
+    pr = _FakePr(tmp_path)
+    pr.comment(f"{MARKER_TEST_FIX_ATTEMPT}\nStarting automated CI remediation")
+    pr.files = ["src/app.py", ".opencode/agents/worker.md"]
+    assert pr.w5_scan() == (False, FLAGGED)
+    text = pr.comments[-1]["body"]
+    assert (
+        "during CI remediation:\n```\n.opencode/agents/worker.md\n```\nMarked `needs-human`" in text
+    )
+    # Somebody looked and removed needs-human: every later green CI run goes on.
+    assert pr.w5_scan() == (True, [])
+    assert pr.w5_scan() == (True, [])
+    # The next fix may have changed more.
+    pr.comment(f"{MARKER_TEST_FIX_ATTEMPT}\nStarting automated CI remediation")
+    assert pr.w5_scan() == (False, FLAGGED)
+    assert pr.w5_scan() == (True, [])
+
+
+def test_w5_keeps_scanning_after_a_clean_scan(tmp_path: Path) -> None:
+    pr = _FakePr(tmp_path)
+    pr.comment(MARKER_TEST_FIX_ATTEMPT)
+    assert pr.w5_scan() == (True, [])
+    pr.files = [".agentic-ci.toml"]
+    assert pr.w5_scan() == (False, FLAGGED)
+
+
+def test_w5_scan_fails_closed(tmp_path: Path) -> None:
+    pr = _FakePr(tmp_path)
+    pr.comment(MARKER_TEST_FIX_ATTEMPT)
+    pr.files = None
+    assert pr.w5_scan() == (False, [])
+    # Without the label, no comment may claim that a person was asked.
+    pr.files, pr.failing = [".agentic-ci.toml"], "label"
+    assert pr.w5_scan() == (False, [])
+    pr.failing = ""
+    assert pr.w5_scan() == (False, FLAGGED)
+
+
+def test_w5_does_not_scan_a_pr_without_a_fix(tmp_path: Path) -> None:
+    pr = _FakePr(tmp_path)
+    # Listing the files would fail.
+    pr.files = None
+    assert pr.w5_scan() == (True, [])
+    # The run that made the fix scans, whatever the comments say.
+    pr.files = [".github/workflows/ci.yml"]
+    assert pr.w5_scan() == (True, [])
+    assert pr.w5_scan(run_fix="true") == (False, FLAGGED)
+
+
+def test_w5_does_not_rely_on_a_flag_from_w3(tmp_path: Path) -> None:
+    """W3 can flag the PR while a W5 worker is running, which may push more after that."""
+    pr = _FakePr(tmp_path)
+    pr.comment(MARKER_TEST_FIX_ATTEMPT)
+    pr.files = [".opencode/agents/worker.md"]
+    passed, actions = pr.run("reusable-address-feedback.yml", SAFETY_NET)
+    assert not passed and "label needs-human" in actions
+    assert pr.w5_scan() == (False, FLAGGED)
+    assert pr.w5_scan() == (True, [])
+
+
+def test_w4_does_not_approve_an_unscanned_ci_fix(tmp_path: Path) -> None:
+    pr = _FakePr(tmp_path)
+
+    def approve() -> tuple[bool, list[str]]:
+        name = "Apply ai-approved label when fresh and CI-green"
+        return pr.run("reusable-pr-approved.yml", name, REVIEW_COMMIT_ID="sha-1")
+
+    approved = (True, ["label ai-approved", "comment", "tracker-mirror-outcome"])
+    pr.files = [".opencode/agents/worker.md"]
+    assert approve() == approved
+    pr.comment(MARKER_TEST_FIX_ATTEMPT)
+    assert approve() == (False, ["comment"])
+    pr.files = None
+    assert approve() == (False, ["comment"])
+    pr.files = ["src/app.py"]
+    assert approve() == approved
+    pr.files = [".opencode/agents/worker.md"]
+    assert pr.w5_scan() == (False, FLAGGED)
+    assert approve() == approved
 
 
 def _checks_json(all_green: bool, any_failed: bool) -> str:
