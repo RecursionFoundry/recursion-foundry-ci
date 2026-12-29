@@ -135,7 +135,7 @@ Without `uv`: `pip install ../recursion-foundry-ci`, then `rf-ci validate-config
 
 **4. Choose the model.** Skip this step unless one of these is true:
 
-- **Your workflows pin v0.3.0**, as the copied files do today, and your model is not `glm-5.3-flash`. v0.3.0 knows only that model. Newer releases accept any model of your endpoint.
+- **Your workflows pin v0.3.0 or older** (see the comment after `uses:`), and your model is not `glm-5.3-flash`. Those releases know only that model. v0.4.0 and newer accept any model of your endpoint.
 - **Your model has a context window under 200,000 tokens, or allows fewer than 32,000 output tokens.** OpenCode assumes these limits for every model, and your endpoint may reject its requests.
 - **Your repository already has an `.opencode/` folder.** It replaces the built-in one, including the reviewer's instructions.
 
@@ -367,12 +367,12 @@ The full schema — including `[labels]`, `[bots]`, `[tracker]`/`[linear]`/`[jir
 When using the OpenCode runtime (`AGENT_RUNTIME = "opencode"`, the default), the agent's OpenCode configuration is rendered from the trusted control-plane template `.opencode/opencode.ci.template.json` (`LLM_BASE_URL` / `LLM_API_KEY` supply the gateway endpoint and key). Two constraints learned during production bring-up:
 
 - **Use a non-reserved provider id.** `openai-compatible` is an OpenCode-reserved id and yields an **empty model registry**; register your OpenAI-compatible gateway under a custom id such as `litellm`.
-- **Gateway models must be declared.** Runtime `/models` discovery is unreliable in clean CI environments (it only works locally when your maintainer auth state masks the gap). Releases after v0.3.0 declare the model that `AGENT_MODEL` / `REVIEWER_MODEL` names, if the template has its provider. With v0.3.0, list it in the template's `providers.<id>.models` block. That block is also the place for a model's `limit`: without one, OpenCode assumes 200,000 tokens of context and 32,000 of output.
+- **Gateway models must be declared.** Runtime `/models` discovery is unreliable in clean CI environments (it only works locally when your maintainer auth state masks the gap). v0.4.0 and newer declare the model that `AGENT_MODEL` / `REVIEWER_MODEL` names, if the template has its provider. With older releases, list it in the template's `providers.<id>.models` block. That block is also the place for a model's `limit`: without one, OpenCode assumes 200,000 tokens of context and 32,000 of output.
 
 `AGENT_MODEL` / `REVIEWER_MODEL` must reference models provider-prefixed, e.g. `litellm/glm-5.3-flash`. Reviews use `REVIEWER_MODEL`, or `AGENT_MODEL` without it. Fixes and issues use only `AGENT_MODEL`.
 
-- **Releases after v0.3.0** stop before the agent starts if no model is set, or if the template does not have its provider. A `model` in your own template counts as set. OpenCode may use only the providers in the template, also for session titles. To use another one, add it under `providers`, for example `"openai": {}`.
-- **v0.3.0 does not stop.** Without a model, OpenCode chooses one itself. It then sends your code to a free model hosted by OpenCode (`opencode.ai`), or to any provider that has a key on the runner. Set both variables. In the log of the agent step, the line `> reviewer · <model>` or `> worker · <model>` shows which model a run used.
+- **v0.4.0 and newer** stop before the agent starts if no model is set, or if the template does not have its provider. A `model` in your own template counts as set. OpenCode may use only the providers in the template, also for session titles. To use another one, add it under `providers`, for example `"openai": {}`.
+- **v0.3.0 and older do not stop.** Without a model, OpenCode chooses one itself. It then sends your code to a free model hosted by OpenCode (`opencode.ai`), or to any provider that has a key on the runner. Set both variables. In the log of the agent step, the line `> reviewer · <model>` or `> worker · <model>` shows which model a run used.
 
 ---
 
@@ -436,18 +436,19 @@ per file — which run the workflows **from this upstream repository** via
 .agentic-ci.toml             # your trusted control-plane config (default branch)
 ```
 
-From a clone of this repository, `rf-ci init` can write these files and
-`.agentic-ci.toml` for you. It reads your CI workflows, asks about what it cannot
-know, and lists the labels, variables, secrets and Apps you still have to set up. It
+From v0.4.0 on, `rf-ci init` can write these files and `.agentic-ci.toml` for you. It
+is a preview: it reads your CI workflows, asks about what it cannot know, and lists the
+labels, variables, secrets and Apps, which you still have to set up yourself. It
 changes nothing on GitHub and never replaces a file. Start with the plan, in your own
 repository:
 
 ```bash
-uvx --from ../recursion-foundry-ci rf-ci init --mode standalone-review --dry-run
+uvx --from recursion-foundry-ci@latest rf-ci init --mode standalone-review --dry-run
 ```
 
 The other modes are `review-only` and `full`. The plan ends with the options that
-answer its questions. Without `--dry-run`, the same command writes the files.
+answer its questions. Without `--dry-run`, the same command writes the files, pinned to
+the release of `rf-ci` that you run.
 
 To do it by hand, copy the set you chose: `standalone-review/` (W2–W6, for PRs from any agent or
 person) or `full/` (also W1 and the poller for Linear or Jira). If you started
@@ -721,8 +722,12 @@ reusable workflow** form: every workflow now also ships as a
 - **Dependabot** (`github-actions` ecosystem) bumps the `uses:` refs
   automatically but does **not** update `with: control-plane-ref:` — sync the
   two in the Dependabot PR (one line per workflow), or use a Renovate
-  `customManagers` regex that manages the pair together.
-- **Upgrading to v0.3.0:** do these three steps in one pull request.
+  `customManagers` regex that manages the pair together. Until both are equal, the
+  engine and the agent step stay at the old release, often without an error.
+- **Upgrading from v0.3.0:** set both pins in every file. The callers need no other
+  change. With the `opencode` runtime, v0.4.0 and newer need a model and its provider,
+  see [OpenCode runtime notes](#opencode-runtime-notes).
+- **Upgrading from v0.2.1 or older:** do these three steps in one pull request.
   1. Copy the W2, W3 and W4 callers of your set again. Those from v0.2.1 and
      earlier skip every PR without `ai-pr`, whatever `[pr_admission]` says.
   2. Add `actions: read` to the job `permissions:` of your W5 caller

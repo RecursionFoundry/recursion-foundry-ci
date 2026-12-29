@@ -1035,14 +1035,25 @@ def test_sparse_checkout(repo: Path) -> None:
 
 
 def test_own_opencode_folder(repo: Path) -> None:
-    def noted() -> bool:
-        return any(".opencode" in note for note in _plan(*REVIEWER)["notes"])
+    """It replaces the built-in one, except for the template, which `run-agent` falls back to."""
+    reviewer, skill, worker = "agents/reviewer.md", "skills/pr-review/SKILL.md", "agents/worker.md"
 
-    assert not noted()
+    def lacking(name: str) -> set[str]:
+        text = "".join(note for note in _plan(*SET_UPS[name])["notes"] if ".opencode" in note)
+        return {file for file in (reviewer, skill, worker, "template") if file in text}
+
+    assert lacking("full-github") == set()
     (repo / ".opencode").mkdir()
-    assert noted()
     (repo / ".opencode" / "opencode.ci.template.json").touch()
-    assert not noted()
+    assert lacking("review-only") == {reviewer, skill}
+    assert lacking("standalone-review") == {reviewer, skill, worker}
+    (repo / ".opencode" / "opencode.ci.template.json").unlink()
+    for file in (reviewer, skill):
+        assert (ROOT / ".opencode" / file).is_file()
+        (repo / ".opencode" / file).parent.mkdir(parents=True)
+        (repo / ".opencode" / file).touch()
+    assert lacking("review-only") == set()
+    assert lacking("full-github") == {worker}
 
 
 # ---------------------------------------------------------------------------
