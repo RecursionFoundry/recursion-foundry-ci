@@ -7,12 +7,14 @@ options that do not exist, a skill in a place where the wrong agent loads it, de
 from __future__ import annotations
 
 import re
+from dataclasses import fields
 from pathlib import Path
 
 import pytest
 
 from recursion_foundry_ci.cli import _build_parser
-from recursion_foundry_ci.init import MODES, TRACKERS
+from recursion_foundry_ci.init import MODES, OPENCODE_TEMPLATE, TRACKERS, Setting
+from recursion_foundry_ci.init_apply import QUESTIONS_OPEN
 
 yaml = pytest.importorskip("yaml")
 
@@ -77,7 +79,23 @@ def test_skill_reads_fields_that_the_json_has() -> None:
         assert f'"{status}"' in source
     for kind in ("app", "label", "variable", "secret", "repository-setting", "files"):
         assert f"`{kind}`" in text and f'Step("{kind}"' in source
+    # Advice that is nowhere else in the JSON after `--apply`.
+    assert "`purpose`" in text and "purpose" in {field.name for field in fields(Setting)}
+    assert f"`{OPENCODE_TEMPLATE}`" in text
+    (code,) = re.findall(r"`questions`.*?exit code (\d+)", text)
+    assert int(code) == QUESTIONS_OPEN
     assert "`allow-pull-request-target`" in text and '"allow-pull-request-target"' in source
+
+
+def test_secrets_stay_with_the_person() -> None:
+    text = SKILL.read_text(encoding="utf-8")
+    # The rule is there, whatever its words.
+    rules = _section(text, "## Rules").lower()
+    assert "secret" in rules and "`.pem`" in rules
+    # And no command for the agent goes near one.
+    commands = "".join(re.findall(r"```bash\n(.*?)```", text, re.S))
+    assert commands
+    assert not re.search(r"secret|\.pem|_KEY|TOKEN|auth token|--show-token|printenv", commands)
 
 
 def test_no_agent_of_the_loop_gets_the_skill() -> None:
@@ -163,6 +181,9 @@ def test_sections_that_others_link_to_are_there() -> None:
         "5-set-secrets-and-variables",
     }
     assert ours | published | earlier <= anchors
-    # `init` sends people with a small model there, by name.
-    assert 'see "Choose the Model" in the README' in source
-    assert any(anchor.endswith("choose-the-model") for anchor in anchors)
+
+
+def test_readme_gets_the_template_that_init_looks_for() -> None:
+    section = _section(README.read_text(encoding="utf-8"), "### 4. Choose the Model")
+    assert f"/recursion-foundry-ci/main/{OPENCODE_TEMPLATE}\n" in section
+    assert f"-o {OPENCODE_TEMPLATE} " in section and f"test -e {OPENCODE_TEMPLATE} ||" in section

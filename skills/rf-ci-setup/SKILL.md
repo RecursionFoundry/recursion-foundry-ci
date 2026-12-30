@@ -39,7 +39,7 @@ Ask all of this at once:
    - `review-only`: an agent reviews pull requests. It cannot push. Good to start with.
    - `standalone-review`: a second agent also fixes failing CI and review comments. It gets write access to the code.
    - `full`: that agent also turns issues into pull requests. Are the issues in GitHub, Linear or Jira?
-2. **Which model, at which OpenAI-compatible endpoint?** You need the URL and the model's name there, not the key. The key should have a spending limit: [what a set-up costs](https://github.com/RecursionFoundry/recursion-foundry-ci#choose-a-set-up).
+2. **Which model, at which OpenAI-compatible endpoint?** You need the URL, the model's name there, and how many tokens of context and of output it allows. You do not need the key, but it should have a spending limit: [what a set-up costs](https://github.com/RecursionFoundry/recursion-foundry-ci#choose-a-set-up).
 3. **Are there GitHub Apps for this already?** Usually not. Then `init` creates them.
 
 ## 3. Plan
@@ -56,6 +56,7 @@ Except for `review-only`, add `--variable AGENT_MODEL=litellm/<model>`. For `ful
 - **A question mentions `LINEAR_API_KEY` or `JIRA_API_TOKEN`:** do not ask for them. Ask the person for the account ID and the state.
 - **`notes`:** read all. If one of them, or `error`, says that GitHub could not be asked, or that the account is not an admin, stop until the person has solved it. Do not work around it with other options.
 - **`error` says that files are in the way:** show the person which, and what they do. They decide.
+- **`purpose`** of each entry in `variables` and `secrets`: read it now, and tell the person what concerns them, because `--apply` does not repeat it. If the model's limits are too low, declare them in `.opencode/opencode.ci.template.json`, as the linked section shows. Then run this again: `init` adds the agents that the folder needs.
 - **`left`:** ignore it for now. It also lists what `--apply` will do.
 
 Then show the person the plan in short: mode, required checks, variables, labels, Apps with their permissions, files, and the notes. Ask whether you may change GitHub now.
@@ -90,7 +91,7 @@ It has ended when `result.json` has content, or the process is gone. Do not stop
 `left` in `result.json` has the open steps, with commands and links. Give the person theirs in one list, with the text of each step:
 
 - **`app`:** install the App, on this repository only.
-- **`secret`:** they run the command in their own terminal, not through you. `gh` asks for the value there.
+- **`secret`:** they run the command in their own terminal, not through you. For the key of an App, it reads the `.pem` file from GitHub, which they delete afterwards. For all others, `gh` asks for the value. Pressing only Enter there can store an empty value, and step 6 would not notice.
 - **`repository-setting`:** they check it on GitHub. Without `allow-pull-request-target`, no review starts in a public repository.
 
 You can do `variable`, `files`, and `label` if it has a command. Labels in Linear or Jira are for the person. For `files`, commit on a new branch and open a pull request if the person agrees. **They merge it.** If `.opencode/` has plugins, their packages must be in `.opencode/node_modules/`.

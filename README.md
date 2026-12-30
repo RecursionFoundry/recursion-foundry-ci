@@ -109,13 +109,13 @@ To see the plan first, add `--dry-run`. To change the set-up later, run `init` a
 
 ### With a Coding Agent
 
-Your agent can run `init` for you. This installs the [instructions for it](https://github.com/RecursionFoundry/recursion-foundry-ci/tree/main/skills/rf-ci-setup), with `gh` 2.90 or newer:
+Your agent can run `init` for you. This installs the [instructions for it](https://github.com/RecursionFoundry/recursion-foundry-ci/tree/main/skills/rf-ci-setup), with `gh` 2.91 or newer:
 
 ```bash
 gh skill install RecursionFoundry/recursion-foundry-ci rf-ci-setup --scope user --agent claude-code
 ```
 
-For OpenCode, write `--agent opencode`, for Copilot `--agent github-copilot`. `gh skill install --help` lists the others. `--scope user` keeps the skill out of your repository, where the agents of the loop would see it too.
+For OpenCode, write `--agent opencode`, for Copilot `--agent github-copilot`. `gh skill install --help` lists the others. `--scope user` keeps the skill out of your repository, where the agents of the loop would see it too. Or, without installing anything, tell your agent to read and follow [this file](https://raw.githubusercontent.com/RecursionFoundry/recursion-foundry-ci/main/skills/rf-ci-setup/SKILL.md).
 
 Then start the agent in your repository, on your own computer, and say: **"Set up recursion-foundry-ci here."**
 
@@ -133,7 +133,7 @@ For your own scripts:
 - **`init` says that files are in the way:** it does not update an existing set-up, see [Upgrade flow](#upgrade-flow-single-sha). If your workflows pin v0.4.0 or older, [update them now](https://github.com/RecursionFoundry/recursion-foundry-ci/releases/tag/v0.4.1), because these versions have a security hole.
 - **No run appears, or it ends without any job:** [allow the workflows to run](#7-allow-the-workflows-to-run). GitHub may call a blocked run "a workflow file issue".
 - **The run waits for a long time:** it waits for your checks. In a private repository, it may also wait for one of GitHub's runners, or your account has no Actions minutes left.
-- **The PR gets `needs-human` and a comment about "no verdict":** open the linked run and look for the first error in **Run reviewer agent**. Usual causes are the App's key, permissions or installation, the model name or its endpoint, or a `reviewer_login` that is not the App's. Fix it, remove `needs-human`, then add `ai-review-requested`.
+- **The PR gets `needs-human` and a comment about "no verdict":** open the linked run and look for the first error in **Run reviewer agent**. Usual causes are the App's key, permissions or installation, the model name or its endpoint, a model with lower limits that are [not declared](#4-choose-the-model), or a `reviewer_login` that is not the App's. Fix it, remove `needs-human`, then add `ai-review-requested`.
 - **The PR gets a comment that checks are not green:** they failed, took too long, or a name in `required` matches no check.
 
 ### Review PRs Without a Label
@@ -413,7 +413,7 @@ required = ["Tests", "Lint"] # your own CI checks
 gh api --paginate "repos/{owner}/{repo}/commits/$(gh pr view <PR number> --json headRefOid --jq .headRefOid)/check-runs" --jq '.check_runs[].name' | sort -u
 ```
 
-Name only checks that run on every PR. If your CI skips drafts, start it on `ready_for_review` too, because a skipped check counts as green. For Linear or Jira, also add the [tracker's settings](#optional-linear-issue-tracker-intake). Then check the file:
+Name only checks that run on every PR. If your CI skips drafts, start it on `ready_for_review` too, because a skipped check counts as green. For Linear or Jira, also add the [tracker's settings](#optional-linear-issue-tracker-intake), and under `[hitl]` a `backend`: `slack`, `telegram`, `webhook`, or `noop` for no notices. The default, `github_comment`, does not work with them. Then check the file:
 
 ```bash
 uvx --refresh --from ../recursion-foundry-ci rf-ci validate-config
@@ -430,7 +430,16 @@ You set the model in step 5. Skip this step unless one of these is true:
 - **Your model has a context window under 200,000 tokens, or allows fewer than 32,000 output tokens.** OpenCode assumes these limits for every model, and your endpoint may reject its requests.
 - **Your repository already has an `.opencode/` folder.** It replaces the built-in one, including the reviewer's instructions. `rf-ci init` adds the agents that it lacks. A plugin in it must bring its packages along, in `.opencode/node_modules/`.
 
-In these cases, copy the whole folder from the clone of step 2. This overwrites files of the same name, so do not repeat it after your changes:
+**With `rf-ci init`,** you only need the template, and only for the limits. This gets it, unless you have one:
+
+```bash
+test -e .opencode/opencode.ci.template.json || curl -fsSL --create-dirs -o .opencode/opencode.ci.template.json \
+  https://raw.githubusercontent.com/RecursionFoundry/recursion-foundry-ci/main/.opencode/opencode.ci.template.json
+```
+
+Change it as shown below, then run `init`, also if you have run it before: it adds the agents that the folder lacks. The limits apply once the folder is on your default branch.
+
+**By hand,** copy the whole folder from the clone of step 2. This overwrites files of the same name, so do not repeat it after your changes:
 
 ```bash
 cp -r ../recursion-foundry-ci/.opencode .

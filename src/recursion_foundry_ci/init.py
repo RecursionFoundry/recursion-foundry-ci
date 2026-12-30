@@ -972,7 +972,7 @@ def _plan_settings(
     names = [f"{name}/<its name at your endpoint>" for name in model_providers(repo.root)]
     model = (
         f"as {' or '.join(names)}. If it takes less than 200,000 tokens of context or 32,000 of "
-        'output, see "Choose the Model" in the README'
+        f"output, declare its limits, or the agent fails: {UPSTREAM_URL}#4-choose-the-model"
     )
     variables["REVIEWER_MODEL"] = f"Model for reviews, {model}"
     if options.mode != "review-only":
