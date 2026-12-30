@@ -1080,6 +1080,10 @@ WORKER_FILES = {".opencode/agents/worker.md", ".opencode/skills/batch-fix/SKILL.
             {".opencode/agents/worker.md"},
         ),
         ("touch .opencode; git add .", set(), set()),
+        # `run-agent` follows links to files of the repository.
+        ("COPY; mv .opencode/skills mine; ln -s ../mine .opencode/skills", set(), set()),
+        ("COPY; mv .opencode mine; ln -s mine .opencode", set(), set()),
+        ("COPY; cd .opencode/agents; mv reviewer.md ..; ln -s ../reviewer.md .", set(), set()),
     ],
 )
 def test_what_the_opencode_folder_lacks(
@@ -1106,27 +1110,23 @@ def test_what_the_opencode_folder_lacks(
     ("commands", "blocks"),
     [
         ("mkdir -p .opencode mine; ln -s ../mine .opencode/agents", ".opencode/agents"),
-        ("COPY; mv .opencode/skills mine; ln -s ../mine .opencode/skills", ".opencode/skills"),
-        ("COPY; mv .opencode mine; ln -s mine .opencode", ".opencode"),
         (
-            "COPY; mv .opencode/agents/reviewer.md mine; ln -s ../../mine .opencode/agents/reviewer.md",
-            ".opencode/agents/reviewer.md",
+            "COPY; mv .opencode/agents ../mine; ln -s ../../mine .opencode/agents",
+            ".opencode/agents",
         ),
-        ("mkdir -p .opencode ../mine; ln -s ../../mine .opencode/agents", ".opencode/agents"),
+        ("mkdir -p .opencode; ln -s ../nowhere .opencode/agents", ".opencode/agents"),
         ("mkdir -p .opencode; touch .opencode/agents", ".opencode/agents"),
     ],
 )
 def test_opencode_folder_with_a_link(repo: Path, commands: str, blocks: str) -> None:
-    """The loop needs the files themselves, not a link to them."""
+    """Init writes nothing behind a link, and `run-agent` stops at one to elsewhere."""
     commands = commands.replace("COPY", f"cp -r {shlex.quote(str(ROOT / '.opencode'))} .")
     subprocess.run(["bash", "-ec", commands], check=True)
     _git(repo, "add", ".")
     _git(repo, "commit", "-q", "-m", "one")
     before = _tree(repo.parent)
     error = _error(*REVIEWER)
-    reason = (
-        "a file, not a folder" if "touch" in commands else "a symbolic link, but the loop needs"
-    )
+    reason = "a file, not a folder" if "touch" in commands else "a symbolic link, and init writes"
     assert f"\n  {blocks}: is {reason}" in error and _tree(repo.parent) == before
     (command,) = (line for line in error.splitlines() if "git rm" in line)
     assert command.endswith(f"git rm {blocks}")
@@ -1197,6 +1197,18 @@ def test_missing_files_are_added(repo: Path) -> None:
     caller.write_bytes(caller.read_bytes().replace(b"\n", b"\r\n"))
     assert json.loads(_run("--json", *REVIEWER)[1])["written"] == [CONFIG]
     assert _tree(repo)[CONFIG] == complete[CONFIG]
+
+
+@pytest.mark.parametrize("before", ["@", "control-plane-ref: "])
+def test_callers_of_an_older_release_are_not_up_to_date(repo: Path, before: str) -> None:
+    assert _run(*REVIEWER)[0] == 0
+    callers = sorted((repo / WORKFLOWS).glob("*pr-*.yml"))
+    for caller in callers:
+        text, count = re.subn(f"{before}[0-9a-f]{{40}}", before + "0" * 40, caller.read_text())
+        assert count == 1
+        caller.write_text(text)
+    error = _error(*REVIEWER)
+    assert callers and all(f"{path.name}: exists, with other content" in error for path in callers)
 
 
 @pytest.mark.parametrize(

@@ -1195,6 +1195,16 @@ OPENCODE = set(init.OPENCODE_FILES)
         ("git add .opencode", REVIEWER_FILES),
         ("git add .opencode; echo .opencode/ > .gitignore", REVIEWER_FILES),
         ("git add .opencode; COPY; rm $0", OPENCODE - {init.OPENCODE_TEMPLATE}),
+        (
+            "COPY; mv .opencode/agents mine; git add mine; ln -s ../mine .opencode/agents",
+            {path for path in OPENCODE if "/agents/" not in path} | {".opencode/agents"},
+        ),
+        # Behind two links, git takes only the first.
+        (
+            "COPY; mv .opencode ours; mkdir mine; (cd mine; ln -s ../ours/* .); "
+            "ln -s mine .opencode; git add mine ours",
+            {".opencode"},
+        ),
         # The user's own OpenCode, which has nothing to do with the loop.
         ("", set()),
         ("echo .opencode > .gitignore", set()),

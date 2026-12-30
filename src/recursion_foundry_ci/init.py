@@ -524,9 +524,9 @@ def make_plan(options: Options, repo: Repo, release: Release) -> Plan:
         is_open = name == CI_GATE and not ci_workflows
         contents[f"{WORKFLOWS_DIR}/{name}"] = None if is_open else content
     for path, text in _needed_opencode(repo.root, options.mode).items():
-        parts = _with_parents(repo.root, repo.root / path)
-        # The loop needs the files themselves, so a link is in the way.
-        if not parts[0].exists() or any(part.is_symlink() for part in parts):
+        file = repo.root / path
+        # `run-agent` follows a link only to files of the repository.
+        if not file.exists() or not file.resolve().is_relative_to(repo.root):
             contents[path] = text
     files = _compare(repo.root, contents)
     if existing := [file.path for file in files if file.action == "exists"]:
@@ -1241,7 +1241,7 @@ def _compare(root: Path, contents: dict[str, str | None]) -> tuple[PlannedFile, 
         action = "create"
         parts = _with_parents(root, target)
         if link := next((p for p in parts if p.is_symlink()), None):
-            reason = "is a symbolic link, but the loop needs the files themselves"
+            reason = "is a symbolic link, and init writes nothing behind one"
             conflicts[link.relative_to(root).as_posix()] = reason
         elif file := next((p for p in parts[1:] if p.exists() and not p.is_dir()), None):
             conflicts[file.relative_to(root).as_posix()] = "is a file, not a folder"
@@ -1544,8 +1544,10 @@ def steps_left(plan: Plan, installed: frozenset[str] = frozenset()) -> tuple[Ste
 
     planned = [file.path for file in plan.files]
     if _has_own_opencode(repo.root):
-        # Also new ones that git ignores, but none behind a symbolic link.
-        args = ("ls-files", "--cached", "--others", "--", *OPENCODE_FILES)
+        # Also new ones that git ignores. In place of a file behind a link, git has the link.
+        parts = [_with_parents(repo.root, repo.root / path) for path in OPENCODE_FILES]
+        paths = [next((p for p in reversed(x) if p.is_symlink()), x[0]) for x in parts]
+        args = ("ls-files", "--cached", "--others", "--", *map(str, paths))
         planned += _git(repo.root, *args, problem="No files").splitlines()
     # Also those that the user has removed.
     paths = (*planned, *(f"{WORKFLOWS_DIR}/{name}" for name in WORKFLOWS))
@@ -1570,7 +1572,7 @@ def steps_left(plan: Plan, installed: frozenset[str] = frozenset()) -> tuple[Ste
                 ". If the old ones had settings of your own, put them back before you commit: after "
                 "this command, `git diff --cached` shows what changed"
             )
-        if any(path.startswith(".opencode/") for path in planned):
+        if any(path.startswith(".opencode") for path in planned):
             text += (
                 f". The files in .opencode belong to the set-up: on {main}, that folder replaces "
                 "the built-in one. If the agents need others of yours there, add them too"
