@@ -742,6 +742,7 @@ def _init_git_repo(repo_dir: Path) -> None:
     subprocess.run(["git", "init", "-q"], cwd=repo_dir, check=True)
     subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_dir, check=True)
     subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "config", "commit.gpgsign", "false"], cwd=repo_dir, check=True)
     (repo_dir / "README.md").write_text("# adopter\n", encoding="utf-8")
     subprocess.run(["git", "add", "README.md"], cwd=repo_dir, check=True)
     subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo_dir, check=True)
@@ -1325,6 +1326,7 @@ PR_FILES: dict[str, tuple[dict[str, str], dict[str, str]]] = {
     "folders": ({"tsconfig.json/a": "from the PR", "package.json/a": "from the PR"}, {}),
     "links": ({}, dict.fromkeys(["tsconfig.json", "package.json", "node_modules"], "../outside")),
     "links to nothing": ({}, dict.fromkeys(["tsconfig.json", "node_modules"], "../gone")),
+    "a link to a folder of root": ({}, {"node_modules": "/"}),
     "a file as node_modules": ({"node_modules": "from the PR"}, {}),
     "nothing": ({}, {}),
 }
@@ -1352,6 +1354,9 @@ def test_run_agent_starts_the_reviewer_without_what_bun_would_load(
     _write_files(tmp_path, {"outside": "outside"})
     for name, target in links.items():
         (worktree / name).symlink_to(target)
+    if case == "files":
+        (worktree / "node_modules").chmod(0o555)
+        (worktree / "package.json").chmod(0o444)
     before = _contents(worktree)
     show = "cat tsconfig.json package.json; ls -d node_modules 2>/dev/null || exit 7"
     cli = f'#!/bin/sh\n[ "$1" = --version ] && echo opencode v1 && exit\n{show}\n'
@@ -1375,6 +1380,8 @@ def test_run_agent_starts_the_reviewer_without_what_bun_would_load(
         assert placeholder["//"].endswith(f"git show HEAD:{name}")
     # Afterwards the PR's files are back, and nothing else is left.
     assert _contents(worktree) == before
+    if case == "files":
+        assert (worktree / "package.json").stat().st_mode & 0o777 == 0o444
     assert (tmp_path / "outside").read_text(encoding="utf-8") == "outside"
     assert set(tmp_path.iterdir()) == folders
 

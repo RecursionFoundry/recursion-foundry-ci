@@ -657,6 +657,8 @@ runs:
           PR_FILES="$(mktemp -d -p .. 2>/dev/null || mktemp -d)"
           for name in tsconfig.json package.json node_modules; do
             if [ -e "$name" ] || [ -L "$name" ]; then
+              # Without write permission for a folder, mv fails.
+              [ -L "$name" ] || [ ! -d "$name" ] || chmod u+w "$name"
               mv "$name" "$PR_FILES/"
             fi
           done

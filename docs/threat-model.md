@@ -207,7 +207,8 @@ The reviewer works in the PR's checkout. Before it starts, `run-agent` replaces 
 
 - `.opencode/`, `.claude/`, `.agents/`, `.codex/` and `.mcp.json` come from the default branch.
 - `opencode.json` and `.npmrc` are removed.
-- `tsconfig.json` and `package.json` are placeholders, and `node_modules/` is moved away, also if your `REVIEWER_SETUP_COMMAND` made it. OpenCode would find code of the PR through them, because it imports optional packages that it does not contain. They are back after the review. A plugin in `.opencode/` must therefore bring its packages along in `.opencode/node_modules/`, or as one bundled file.
+- `tsconfig.json` and `package.json` are placeholders, and `node_modules/` is moved away, also if your `REVIEWER_SETUP_COMMAND` made it. OpenCode would find code of the PR through them, because it imports optional packages that it does not contain. They are back after the review.
+- **A plugin in `.opencode/` must bring its packages along,** in `.opencode/node_modules/` or as one bundled file.
 
 **This protection is tested, not guaranteed, for each OpenCode version.** OpenCode can start to load other files. `tests/check_opencode_inputs.py` runs a real OpenCode in a checkout full of such files. It passed for the pinned version, 2.0.26, and for 2.6.6, both on Linux. If you set another `opencode-version`, run it with that one first.
 

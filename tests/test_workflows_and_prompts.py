@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -2342,29 +2343,80 @@ def test_reusable_workflows_start_with_an_empty_workspace(tmp_path: Path) -> Non
 
 def test_reusable_workflows_delete_nothing_if_the_workspace_has_a_mount(tmp_path: Path) -> None:
     """`rm` would delete the files behind the mount, and then fail."""
-    workspace, mounts = tmp_path / "ws", tmp_path / "mountinfo"
+    workspace, mounts, link = (tmp_path / name for name in ("w s", "mountinfo", "link"))
     workspace.mkdir()
-    env = {**os.environ, "GITHUB_WORKSPACE": str(workspace)}
+    link.symlink_to(workspace)
+    env = {**os.environ, "GITHUB_WORKSPACE": str(link)}
     line = "36 35 98:0 {} {} rw,noatime master:1 - ext3 /dev/root rw\n"
     # The workspace itself may be a mount, and a folder in it may be mounted elsewhere.
     pairs = [("/", workspace), (workspace / "a", "/elsewhere"), ("/", f"{workspace}-2/a")]
-    harmless = "".join(line.format(*pair) for pair in pairs)
+    harmless = "".join(line.format(*(str(p).replace(" ", r"\040") for p in x)) for x in pairs)
+    path = str(workspace / "b/cache").replace(" ", r"\040")
     for name, steps in _steps_by_reusable_workflow().items():
         run = steps[0]["run"]
         assert run.count("/proc/self/mountinfo") == 1, name
         command = ["bash", "-e", "-c", run.replace("/proc/self/mountinfo", str(mounts))]
         (workspace / "a").touch()
 
-        mounts.write_text(harmless + line.format("/", workspace / "b/cache"))
+        mounts.write_text(harmless + line.format("/", path))
         result = subprocess.run(command, env=env, capture_output=True, text=True)
-        assert (
-            result.returncode != 0 and f"::error::{workspace}/b/cache is a mount" in result.stdout
-        )
+        assert result.returncode != 0 and f"::error::{path} is a mount" in result.stdout, name
         assert (workspace / "a").exists(), name
 
         mounts.write_text(harmless)
         subprocess.run(command, env=env, check=True)
         assert not (workspace / "a").exists(), name
+
+
+def test_reusable_workflows_stop_if_they_cannot_find_out_the_real_workspace(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "ws").mkdir()
+    (tmp_path / "ws/a").touch()
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin/realpath").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    (tmp_path / "bin/realpath").chmod(0o755)
+    path = f"{tmp_path}/bin:{os.environ['PATH']}"
+    env = {**os.environ, "GITHUB_WORKSPACE": str(tmp_path / "ws"), "PATH": path}
+    for name, steps in _steps_by_reusable_workflow().items():
+        command = ["bash", "-e", "-c", steps[0]["run"]]
+        result = subprocess.run(command, env=env, capture_output=True, text=True)
+        assert result.returncode != 0 and "is a mount" not in result.stdout, name
+        assert (tmp_path / "ws/a").exists(), name
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can open every folder")
+def test_cleanups_delete_what_they_can_despite_a_folder_of_another_user(tmp_path: Path) -> None:
+    """Such as the data folder of a database container in the worktree."""
+    workspace, chmod = tmp_path / "ws", tmp_path / "bin/chmod"
+    chmod.parent.mkdir()
+    chmod.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    chmod.chmod(0o755)
+    path = f"{chmod.parent}:{os.environ['PATH']}"
+    env = {**os.environ, "GITHUB_WORKSPACE": str(workspace), "HOME": str(tmp_path), "PATH": path}
+    cleanups = 0
+    for name, steps in _steps_by_reusable_workflow().items():
+        for run in (step["run"] for step in steps if "-exec rm -rf" in str(step.get("run"))):
+            cleanups += 1
+            kept = re.findall(r"! -name (\S+)", run)
+            worktree = kept[0] if kept else "_pr_worktree"
+            for folder in (worktree, "_rf_ci"):
+                foreign = workspace / folder / "db"
+                foreign.mkdir(parents=True)
+                (foreign / "data").touch()
+                for other in ("_control_plane", worktree):
+                    (workspace / other).mkdir(exist_ok=True)
+                foreign.chmod(0)
+
+                result = subprocess.run(["bash", "-e", "-c", run], env=env, capture_output=True)
+
+                foreign.chmod(0o700)
+                left = {path.name for path in workspace.iterdir()}
+                assert left == {folder, *kept} and (foreign / "data").exists(), name
+                # If the folder had to go, this is an error.
+                assert (result.returncode == 0) == (folder in kept), name
+                shutil.rmtree(workspace)
+    assert cleanups == 12
 
 
 def test_reusable_workflows_keep_python_from_loading_modules_of_the_runner() -> None:
