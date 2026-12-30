@@ -57,7 +57,7 @@ RED = {CI: (10, "failure"), EXTRA: (10, "success")}
 RED_THEN_EXTRA = {CI: (10, "failure"), EXTRA: (20, "success")}
 
 # `cancel-in-progress: false`, as in this repository's own caller, and `true`, as in the examples
-# up to v0.4.0.
+# up to v0.4.1.
 NEW, OLD = "new caller", "old caller"
 RANDOM_SEQUENCES = 25
 
