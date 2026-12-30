@@ -56,8 +56,7 @@ GREEN = {CI: (10, "success"), EXTRA: (10, "success")}
 RED = {CI: (10, "failure"), EXTRA: (10, "success")}
 RED_THEN_EXTRA = {CI: (10, "failure"), EXTRA: (20, "success")}
 
-# `cancel-in-progress: false`, as in this repository's own caller, and `true`, as in the examples
-# up to v0.4.1.
+# `cancel-in-progress: false`, as in all callers here, and `true`, as in the examples up to v0.4.1.
 NEW, OLD = "new caller", "old caller"
 RANDOM_SEQUENCES = 25
 
@@ -565,20 +564,16 @@ def model(caller: str, *fixes: Fix, **options: Any) -> Model:
 
 
 @pytest.mark.parametrize("path", CALLERS, ids=lambda p: "/".join(p.parts[-3:-1]))
-def test_every_caller_has_a_setting_that_the_model_plays(path: Any) -> None:
+def test_every_caller_lets_a_running_fix_end(path: Any) -> None:
     (job,) = _load_yaml_if_available(path)["jobs"].values()
-    cancel = job["concurrency"].pop("cancel-in-progress")
     # Not `queue: max`: actionlint and older GitHub Enterprise Servers do not know it.
     branches = ["github.event.workflow_run.head_branch", "github.event.pull_request.head.ref"]
     if path.parent != WORKFLOWS_DIR:
         # The examples follow with the release that their pins can point to.
         branches.pop()
-        assert cancel in (True, False)
-    else:
-        assert cancel is False
     # A draft that is marked ready waits for the same branch as the end of CI.
     group = f"ci-review-gate-${{{{ {' || '.join(branches)} }}}}"
-    assert job["concurrency"] == {"group": group}
+    assert job["concurrency"] == {"group": group, "cancel-in-progress": False}
 
 
 def test_the_model_knows_every_step_it_acts_on() -> None:

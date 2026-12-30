@@ -67,10 +67,10 @@ The [Quickstart](#quickstart) sets up any of these. Start with review-only. You 
 | **Variables** | `REVIEWER_APP_CLIENT_ID`, `LLM_BASE_URL`, `REVIEWER_MODEL` | Also `WORKER_APP_CLIENT_ID`, `AGENT_MODEL` | Same |
 | **Labels** | `ai-pr`, `ai-review-requested`, `ai-review-pending`, `ai-approved`, `needs-human` | Also `workflow-changes` | Also `Ready for work` |
 | **Config** | Reviewer login, required checks | Also the worker login, and the name of your CI workflow in the W5 file | Also `[tracker]` for Linear or Jira |
-| **LLM cost** | One review per push to a PR it covers, two if the first gives no verdict | One review per push with green CI, up to six if none gives a verdict. Also fixes: by default, at most 2 for CI and 6 for the reviewer's comments per PR, and one each time a person requests changes | Also one worker run per issue |
+| **LLM cost** | One review per push to a PR it covers, two if the first gives no verdict | One review per push with green CI, up to six if none gives a verdict. Also fixes: by default, at most 2 for CI (plus 2 that were stopped early) and 6 for the reviewer's comments per PR, and one each time a person requests changes | Also one worker run per issue |
 | **Name in `rf-ci init`** | `review-only` | `standalone-review` | `full` |
 
-**Runner time:** W2, and W5 if you use it, hold a runner while they wait for your CI, for up to 30 minutes by default. W6 runs every 30 minutes, about 1,440 times a month. In a private repository, GitHub bills each run on its own runners as at least one minute; change the `cron` in `ai-review-watchdog.yml` if that is too much. Standard GitHub-hosted runners are free in public repositories.
+**Runner time:** W2, and W5 if you use it, hold a runner while they wait for your CI, for up to 30 minutes by default. While a W5 run is busy with a PR, further ones for that PR wait without a runner. W6 runs every 30 minutes, about 1,440 times a month. In a private repository, GitHub bills each run on its own runners as at least one minute; change the `cron` in `ai-review-watchdog.yml` if that is too much. Standard GitHub-hosted runners are free in public repositories.
 
 **What you give up with one App:** nothing can push fixes, and the `ai-approved` label cannot start a merge workflow, because GitHub starts no workflow for labels added with `GITHUB_TOKEN`.
 
@@ -749,9 +749,12 @@ reusable workflow** form: every workflow now also ships as a
 - **If your repository has an `.opencode/` folder,** its agents and skills stay as they are.
   Compare them with those of the new release. From v0.4.1, a plugin there must bring its
   packages along, in `.opencode/node_modules/`.
-- **Upgrading from v0.4.0 or v0.3.0:** set both pins in every file. The callers need no other
-  change. With the `opencode` runtime, v0.4.0 and newer need a model and its provider,
-  see [OpenCode runtime notes](#opencode-runtime-notes).
+- **Upgrading from v0.4.1, v0.4.0 or v0.3.0:** set both pins in every file. Then set
+  `cancel-in-progress: false` in your W5 caller (`ci-review-gate.yml`): with `true`, each
+  further CI event still cancels a CI fix ([why](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/docs/architecture.md#overlapping-ci-events-w5)).
+  Do not set it while your pins are at v0.4.1 or older, or W5 can lose runs. With the
+  `opencode` runtime, v0.4.0 and newer need a model and its provider, see
+  [OpenCode runtime notes](#opencode-runtime-notes).
 - **Upgrading from v0.2.1 or older:** do these three steps in one pull request.
   1. Copy the W2, W3 and W4 callers of your set again. Those from v0.2.1 and
      earlier skip every PR without `ai-pr`, whatever `[pr_admission]` says.
@@ -759,7 +762,8 @@ reusable workflow** form: every workflow now also ships as a
      (`ci-review-gate.yml`), and of any W2–W4 caller you did not copy. From v0.3.0
      the reusable workflows request it ([what it exposes](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/docs/threat-model.md#what-actions-read-exposes)).
      GitHub does not start a run whose caller grants less: it ends as
-     `startup_failure`, without any job. Dependabot does not add the line.
+     `startup_failure`, without any job. Dependabot does not add the line. In that
+     W5 caller, also set `cancel-in-progress: false`.
   3. Set both pins to the same release commit in every file, also in those you
      just copied.
 - Pin **release SHAs** (tagged `vX.Y.Z`), never branches — refs must be

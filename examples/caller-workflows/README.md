@@ -76,9 +76,12 @@ Bump the SHA in both places of every caller to upgrade the whole harness:
   [security hole](https://github.com/RecursionFoundry/recursion-foundry-ci/security/advisories/GHSA-rp94-63v8-7fhj).
   Its [notes](https://github.com/RecursionFoundry/recursion-foundry-ci/releases/tag/v0.4.1) have a
   command that sets both pins, a check, and what you may notice.
-- **Upgrading from v0.4.0 or v0.3.0:** set both pins in every file. The callers need no other
-  change. With the `opencode` runtime, v0.4.0 and newer need a model and its provider,
-  see [OpenCode runtime notes](../../README.md#opencode-runtime-notes).
+- **Upgrading from v0.4.1, v0.4.0 or v0.3.0:** set both pins in every file. Then set
+  `cancel-in-progress: false` in your W5 caller (`ci-review-gate.yml`): with `true`, each
+  further CI event still cancels a CI fix ([why](../../docs/architecture.md#overlapping-ci-events-w5)).
+  Do not set it while your pins are at v0.4.1 or older, or W5 can lose runs. With the
+  `opencode` runtime, v0.4.0 and newer need a model and its provider, see
+  [OpenCode runtime notes](../../README.md#opencode-runtime-notes).
 - **Upgrading from v0.2.1 or older:** do these three steps in one pull request.
   1. Copy the W2, W3 and W4 callers of your set again. Those from v0.2.1 and
      earlier skip every PR without `ai-pr`, whatever `[pr_admission]` says.
@@ -86,7 +89,8 @@ Bump the SHA in both places of every caller to upgrade the whole harness:
      (`ci-review-gate.yml`), and of any W2–W4 caller you did not copy. From v0.3.0
      the reusable workflows request it ([what it exposes](../../docs/threat-model.md#what-actions-read-exposes)).
      GitHub does not start a run whose caller grants less: it ends as
-     `startup_failure`, without any job. Dependabot does not add the line.
+     `startup_failure`, without any job. Dependabot does not add the line. In that
+     W5 caller, also set `cancel-in-progress: false`.
   3. Set both pins to the same release commit in every file, also in those you
      just copied.
 - Re-pin to a **release SHA** (tagged `vX.Y.Z`), never a branch — refs must be
