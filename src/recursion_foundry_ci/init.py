@@ -18,7 +18,9 @@ import re
 import shlex
 import subprocess
 import tomllib
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, fields, replace
+from dataclasses import field as dataclass_field
 from importlib import resources
 from pathlib import Path
 from typing import Any
@@ -29,6 +31,7 @@ from recursion_foundry_ci.app_manifest import (
     TargetRepo,
     app_permissions,
     check_repo,
+    default_app_name,
     run_gh,
     setting_names,
 )
@@ -97,6 +100,9 @@ _GITHUB_URL_RE = re.compile(
     r"(?P<repo>[\w-]+/[\w.-]+?)(?:\.git)?/?",
     re.ASCII | re.IGNORECASE,
 )
+_CRON_RE = re.compile(r"- cron: *['\"]?([^'\"#\n]*[^'\"#\s])")
+# Those of the templates.
+_INTERVALS = {"*/30 * * * *": "every 30 minutes", "7,22,37,52 * * * *": "every 15 minutes"}
 # Control characters, the line breaks that YAML and Python know besides "\n", and characters
 # that change the direction of text.
 _UNSAFE_CHARS_RE = re.compile(
@@ -168,6 +174,9 @@ class Repo:
     disabled_workflows: frozenset[str] = frozenset()
     # Names of its Actions variables and secrets, with those that its organization shares.
     existing: frozenset[str] | None = None
+    # Of the variables among them that were given as an option: the value on GitHub, or None if
+    # it is unknown.
+    values: Mapping[str, str | None] = dataclass_field(default_factory=dict)
     # Names of its labels in lower case, because GitHub ignores the case.
     labels: frozenset[str] | None = None
     apps_url: str | None = None
@@ -213,6 +222,7 @@ class App:
     permissions: dict[str, str]
     has_settings: bool | None  # Whether its variable and its secret are set.
     can_create: bool  # Whether `--apply` creates it.
+    suggested_name: str  # For a new App. The person can change it while creating the App.
 
 
 @dataclass(frozen=True)
@@ -328,8 +338,14 @@ def inspect_repo(options: Options, cwd: Path) -> Repo:
         )
     except AppManifestError as exc:
         missing = "" if "private" in facts else "whether the repository is public, "
+        # GitHub does not say that a private repository exists.
+        account = (
+            " Perhaps the active account cannot see it: `gh auth status` lists all, and "
+            "`gh auth switch` changes it."
+        )
+        hint = account if "HTTP 404" in str(exc) else ""
         notes.append(
-            f"Could not ask GitHub: {str(exc).rstrip('.')}. So this plan does not know {missing}"
+            f"Could not ask GitHub: {str(exc).rstrip('.')}.{hint} So this plan does not know {missing}"
             "whether a workflow is disabled, and which variables, secrets and labels there are. "
             "Without this, init only writes files."
         )
@@ -340,6 +356,8 @@ def inspect_repo(options: Options, cwd: Path) -> Repo:
                 f"repos/{full_name}/labels?per_page=100", "--paginate", "--jq", ".[].name"
             )
             facts |= {"existing": existing, "labels": frozenset(names.lower().splitlines())}
+            known = [name for name in variable_values(options) if name in existing]
+            facts["values"] = {name: _variable_on_github(full_name, name) for name in known}
         except AppManifestError as exc:
             notes.append(
                 "This plan does not know which variables, secrets and labels there are, and init "
@@ -355,6 +373,13 @@ def inspect_repo(options: Options, cwd: Path) -> Repo:
         remote_head = _git(root, "rev-parse", "--abbrev-ref", "origin/HEAD", problem=hint)
         default_branch = remote_head.removeprefix("origin/")
     return Repo(root, full_name, default_branch, notes=tuple(notes), **facts)
+
+
+def _variable_on_github(full_name: str, name: str) -> str | None:
+    # It fails for a variable that the organization shares.
+    with contextlib.suppress(AppManifestError):
+        return _gh_api(f"repos/{full_name}/actions/variables/{name}", "--jq", ".value").strip()
+    return None
 
 
 def _set_up_elsewhere(root: Path) -> str:
@@ -541,7 +566,7 @@ def make_plan(options: Options, repo: Repo, release: Release) -> Plan:
             "init would write, init stops."
         )
 
-    _add_notes(options, repo, release, ci, notes)
+    _add_notes(options, repo, release, ci, files, notes)
     variables, secrets = _plan_settings(options, repo, apps)
     return Plan(
         options=options,
@@ -772,6 +797,7 @@ def _plan_app(
         and repo.existing is not None
         and not names & (repo.existing | variable_values(options).keys())
     )
+    suggested_name = "" if login else default_app_name(repo.full_name, role)
     if login is None:
         place = repo.apps_url or "https://github.com/settings/apps"
         text = f"What is the login of the {role.title()} App? "
@@ -779,18 +805,18 @@ def _plan_app(
             text += f"Its variable and secret are set already, so it should be at {place}."
         elif can_create:
             text += (
-                "If it does not exist, leave this out and add --apply. Then init creates it, and "
-                "a person confirms that in the browser."
+                "If it does not exist, leave this out and add --apply. Then init creates it as "
+                f"{suggested_name}, and a person confirms that in the browser."
             )
         else:
             listed = ", ".join(f"{name}: {level}" for name, level in permissions.items())
             text += (
                 f"If it does not exist, create it at {place} with the permissions {listed} "
-                f"(how to: {UPSTREAM_URL}#quickstart)."
+                f"(how to: {UPSTREAM_URL}#1-create-the-github-apps)."
             )
         text += " The login is the App's name in its URL plus [bot]."
         questions.append(Question(f"{role}_login", text))
-    return App(role, login, permissions, has_settings, can_create)
+    return App(role, login, permissions, has_settings, can_create, suggested_name)
 
 
 def _look_up_tracker(
@@ -944,6 +970,9 @@ def _after_merge(options: Options) -> str:
         " The review starts when CI has run again, also after a draft is marked ready. To start "
         f"it at once, also add `{labels.review_requested}`."
     )
+    text += (
+        " But if its checks have failed, run CI again instead: then the worker fixes them first."
+    )
     if options.mode == "full":
         place = (
             ""
@@ -966,13 +995,16 @@ def _plan_settings(
     variables, secrets = {}, {}
     for app in apps:
         client_id, key = setting_names(app.role)
-        variables[client_id] = f"Client ID of the {app.role.title()} App"
-        secrets[key] = f"Private key of the {app.role.title()} App, the whole .pem file"
+        title = f"{app.role.title()} App"
+        by_init = ". init stores it when it creates the App"
+        variables[client_id] = f"Client ID of the {title}{by_init if app.can_create else ''}"
+        what = by_init if app.can_create else ", the whole .pem file"
+        secrets[key] = f"Private key of the {title}{what}"
     variables["LLM_BASE_URL"] = "Address of your OpenAI-compatible LLM endpoint"
     names = [f"{name}/<its name at your endpoint>" for name in model_providers(repo.root)]
     model = (
         f"as {' or '.join(names)}. If it takes less than 200,000 tokens of context or 32,000 of "
-        'output, see "Choose the model" in the README'
+        f"output, declare its limits, or the agent fails: {UPSTREAM_URL}#4-choose-the-model"
     )
     variables["REVIEWER_MODEL"] = f"Model for reviews, {model}"
     if options.mode != "review-only":
@@ -1033,7 +1065,12 @@ def _plan_repo_settings(repo: Repo) -> tuple[RepoSetting, ...]:
 
 
 def _add_notes(
-    options: Options, repo: Repo, release: Release, ci: CiDiscovery, notes: list[str]
+    options: Options,
+    repo: Repo,
+    release: Release,
+    ci: CiDiscovery,
+    files: tuple[PlannedFile, ...],
+    notes: list[str],
 ) -> None:
     root = repo.root
     if f"@{release.commit} # v{release.version}" in _templates("full")[CI_GATE]:
@@ -1053,19 +1090,39 @@ def _add_notes(
             f"Not the same as on origin/{repo.default_branch}: {', '.join(differs)}. The checks "
             "above come from your working tree."
         )
-    if kept := sorted(variable_values(options).keys() & (repo.existing or frozenset())):
-        notes.append(f"Set already, so init does not change it: {', '.join(kept)}")
+    given = variable_values(options)
+    for name, value in repo.values.items():
+        if value is None:
+            notes.append(
+                f"{name} is set already, so init does not change it. Its value could not be "
+                "compared with the given one."
+            )
+        elif value != given.get(name, value):
+            # The old value is not shown: an address may contain a key.
+            notes.append(
+                f"{name} is set already, to another value than the given one, and init does not "
+                f"change it. If the given one is right, run: {_set_variable(repo, name, given[name])}"
+            )
     if repo.private:
-        poller = "" if options.tracker == "github" else f" and {POLLER} every 15"
+        schedules = [
+            f"{Path(file.path).name} runs {_INTERVALS.get(cron, f'on the schedule `{cron}`')}"
+            for file in files
+            for cron in _CRON_RE.findall(file.content or "")
+        ]
         notes.append(
-            f"ai-review-watchdog.yml runs every 30 minutes{poller}. In a private repository, "
-            "GitHub bills each run as at least one minute. You can change the `cron`."
+            f"{', and '.join(schedules)}. In a private repository, GitHub bills each run as at "
+            "least one minute. To run less often, change the `cron` in the file: init keeps yours."
         )
     if options.mode == "full" and options.hitl in ("slack", "telegram"):
         notes.append(
             f"Everyone in the chat can answer the worker's questions. To limit that, set "
             f"`{options.hitl}_allowed_user_ids` under [hitl]."
         )
+
+
+def _set_variable(repo: Repo, name: str, value: str = "") -> str:
+    body = f" --body {shlex.quote(value)}" if value else ""
+    return f"gh variable set {name} --repo {shlex.quote(repo.full_name)}{body}"
 
 
 def _changed_workflows(repo: Repo) -> set[str]:
@@ -1343,6 +1400,12 @@ def _option(field: str) -> str:
     return "--" + field.replace("_", "-")
 
 
+def _to_answer(plan: Plan) -> tuple[Question, ...]:
+    """The open questions, without those that `--apply` answers by creating an App."""
+    new = {f"{app.role}_login" for app in plan.apps if app.can_create}
+    return tuple(question for question in plan.questions if question.field not in new)
+
+
 def next_command(plan: Plan) -> str:
     """The command that has all answers, with `<...>` where a value is missing."""
     words = ["rf-ci", "init"]
@@ -1354,7 +1417,7 @@ def next_command(plan: Plan) -> str:
             )
             if item and (item != field.default or is_basic):
                 words += [_option(field.name), item]
-    for question in plan.questions:
+    for question in _to_answer(plan):
         values: tuple[str, ...] = (f"<{question.field.replace('_', ' ')}>",)
         if question.field == "check":
             # The missing ones may matter most, such as tests in a matrix. So this command
@@ -1469,7 +1532,11 @@ def to_text(
             if question.candidates and question.field != "check":
                 lines.append(f"     Possible: {', '.join(question.candidates)}")
             lines.append(f"     Answer with {question.option}")
-        lines += ["", f"Nothing was written. Answer the questions, for example with{UVX_HINT}:"]
+        hint = "Answer the questions, for example with"
+        if not _to_answer(plan):
+            hint = "To create the Apps and change GitHub, without another question, run"
+            suffix = " --apply"
+        lines += ["", f"Nothing was written. {hint}{UVX_HINT}:"]
         lines.append(f"  {next_command(plan)}{suffix}")
     elif written:
         lines += ["", "The files are written. Now do the steps above."]
@@ -1500,8 +1567,14 @@ def steps_left(plan: Plan, installed: frozenset[str] = frozenset()) -> tuple[Ste
         permissions = ", ".join(f"{name}: {level}" for name, level in app.permissions.items())
         title = f"{app.role.title()} App"
         if app.login is None:
-            text = f"Create the {title} and install it on {repo.full_name}. Its permissions: "
-            steps.append(Step("app", app.role, text + permissions, url=apps_url))
+            text = f"Create the {title} and install it on {repo.full_name}. "
+            if app.can_create:
+                text += (
+                    f"init can create it with you, as {app.suggested_name}, and then stores its "
+                    "client ID and key. "
+                )
+            text += f"Its permissions: {permissions}"
+            steps.append(Step("app", app.role, text, url=apps_url))
             continue
         slug = app.login.removesuffix("[bot]")
         app_pages[app.role] = f"{apps_url}/{slug}"
@@ -1527,14 +1600,14 @@ def steps_left(plan: Plan, installed: frozenset[str] = frozenset()) -> tuple[Ste
         steps.append(Step("label", "", text))
 
     values = variable_values(plan.options)
+    # init stores these itself when it creates the App.
+    by_init = {name for app in plan.apps if app.can_create for name in setting_names(app.role)}
     for setting in plan.variables:
-        if not setting.is_set:
-            value = values.get(setting.name)
-            body = f" --body {shlex.quote(value)}" if value else ""
-            command = f"gh variable set {setting.name} {target}{body}"
+        if not setting.is_set and setting.name not in by_init:
+            command = _set_variable(repo, setting.name, values.get(setting.name, ""))
             steps.append(Step("variable", setting.name, setting.purpose, command))
     for setting in plan.secrets:
-        if setting.is_set:
+        if setting.is_set or setting.name in by_init:
             continue
         # The prompt of `gh` takes only one line.
         role, is_key, _ = setting.name.partition("_APP_PRIVATE_KEY")

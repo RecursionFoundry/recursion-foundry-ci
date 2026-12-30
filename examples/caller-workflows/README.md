@@ -13,7 +13,7 @@ for the full adoption and upgrade story.
 
 | Directory | Workflows | GitHub Apps | For |
 | --- | --- | --- | --- |
-| [`review-only/`](review-only/) | W2, W4, W6 | Reviewer | Reviews of PRs from any agent or person. The author makes the fixes. Start here; the main README has [step-by-step instructions](../../README.md#quickstart). |
+| [`review-only/`](review-only/) | W2, W4, W6 | Reviewer | Reviews of PRs from any agent or person. The author makes the fixes. Start here. |
 | [`standalone-review/`](standalone-review/) | W2, W3, W4, W5, W6 | Reviewer, Worker | The same, plus automatic fixes for failing CI and review comments. No W1, no tracker intake. |
 | [`full/`](full/) | W1, poller, W2, W3, W4, W5, W6 | Reviewer, Worker | The complete issue → reviewed-PR loop with Linear, Jira or GitHub Issues intake. |
 
@@ -23,8 +23,9 @@ Next to W5, the `review-only/` file would review PRs twice.
 
 ## Adoption checklist
 
-`rf-ci init` does steps 1, 2 and 4 for you and lists what is left (see the
-[main README](../../README.md#2-wire-into-your-repository)). By hand:
+`rf-ci init` does steps 1 to 4 with you and lists what is left (see the
+[Quickstart](../../README.md#quickstart)). By hand, in short
+([all steps](../../README.md#set-up-by-hand)):
 
 1. Copy the chosen set into your repository's `.github/workflows/`
    **keeping the public filenames** (`tracker-intake-poll.yml` dispatches

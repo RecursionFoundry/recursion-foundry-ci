@@ -373,6 +373,8 @@ def test_the_last_step_starts_the_loop(name: str, repo: Path) -> None:
         expected.add("ai-review-requested")
     assert set(re.findall("`(.+?)`", plan["after_merge"])) == expected
     assert expected <= {label["name"] for label in plan["labels"]}
+    # With a worker, a review of a PR with failed checks would only be put off.
+    assert ("checks have failed" in plan["after_merge"]) == (name != "review-only")
     # The poller skips an issue that is in progress.
     has_poller = name in ("full-linear", "full-jira")
     assert ("that is not started" in plan["after_merge"]) == has_poller
@@ -434,7 +436,7 @@ def test_json_format(repo: Path) -> None:
         ],
         "unresolved": [],
     }
-    app = {"role", "login", "permissions", "has_settings", "can_create"}
+    app = {"role", "login", "permissions", "has_settings", "can_create", "suggested_name"}
     assert set(plan["apps"][0]) == app
     assert set(plan["labels"][0]) == {"name", "where", "color", "description", "exists"}
     assert set(plan["left"][0]) == {"kind", "name", "text", "command", "url"}
@@ -482,12 +484,38 @@ def test_open_questions(repo: Path, args: list[str], expected: list[str]) -> Non
     assert "uvx --from" in out.splitlines()[-2]
     assert _tree(repo) == before
 
-    # The command names every option, and its placeholders are no answers.
+    # The command names every option, and its placeholders are no answers. The Apps do not
+    # exist, so there is no login to fill in: init creates them.
+    logins = {"--reviewer-login", "--worker-login"}
     command = shlex.split(plan["next_command"])
     assert command[:2] == ["rf-ci", "init"]
-    assert set(expected) <= set(command)
-    if "--hitl" not in expected:
+    assert set(expected) - logins <= set(command) and not logins & set(command)
+    assert "--apply" not in command and "--pin" not in command
+    assert out.endswith(" --dry-run\n" if set(expected) - logins else " --apply\n")
+    if set(expected) - logins and "--hitl" not in expected:
         assert "Replace '<" in _error(*command[2:])
+
+
+def test_what_init_does_is_no_step_for_the_person(repo: Path, github: FakeGitHub) -> None:
+    """An agent once told the person to store the keys of Apps that init was about to create."""
+    plan = _plan("--mode", "standalone-review", code=3)
+    names = [app["suggested_name"] for app in plan["apps"]]
+    assert names == ["acme-widgets-reviewer", "acme-widgets-worker"]
+    steps = {(step["kind"], step["name"]): step["text"] for step in plan["left"]}
+    assert [name for kind, name in steps if kind == "secret"] == ["LLM_API_KEY"]
+    assert not any("CLIENT_ID" in name for _, name in steps)
+    assert names[0] in steps["app", "reviewer"] and names[1] in steps["app", "worker"]
+    assert all("init stores it" in secret["purpose"] for secret in plan["secrets"][:2])
+
+    # The key of an App from before is for the person, and so is all if init may not do it.
+    plan = _plan(*REVIEWER)
+    assert plan["apps"][0]["suggested_name"] == ""
+    assert "REVIEWER_APP_PRIVATE_KEY" in {step["name"] for step in plan["left"]}
+    github.repo["permissions"] = {"admin": False}
+    plan = _plan(code=3)
+    assert "REVIEWER_APP_PRIVATE_KEY" in {step["name"] for step in plan["left"]}
+    assert "--reviewer-login" in plan["next_command"]
+    assert any("gh auth switch" in note for note in plan["notes"])
 
 
 def test_every_option_is_a_field_and_every_question_an_option(repo: Path) -> None:
@@ -888,12 +916,33 @@ def test_what_github_knows(repo: Path, github: FakeGitHub) -> None:
     assert "paid plan" in _plan(*REVIEWER)["repository_settings"][-1]["text"]
     for name, has_poller in (("full-github", False), ("full-jira", True)):
         (note,) = (n for n in _plan(*SET_UPS[name])["notes"] if "bills" in n)
-        assert ("tracker-intake-poll.yml every 15" in note) == has_poller
+        assert "ai-review-watchdog.yml runs every 30 minutes" in note
+        assert ("tracker-intake-poll.yml runs every 15 minutes" in note) == has_poller
 
     github.repo["permissions"] = {"admin": False}
     plan = _plan(*REVIEWER)
     assert plan["secrets"][0]["is_set"] is None
     assert any("not an admin" in note for note in plan["notes"])
+
+
+@pytest.mark.parametrize("line", ["'0 */6 * * *'", '"0 */6 * * *"  # less', "0 */6 * * *"])
+def test_note_has_the_schedule_of_the_file(repo: Path, github: FakeGitHub, line: str) -> None:
+    github.repo["private"] = True
+    assert _run(*REVIEWER)[0] == 0
+    file = repo / WORKFLOWS / "ai-review-watchdog.yml"
+    file.write_text(re.sub("- cron: .*", lambda _: f"- cron: {line}", file.read_text()))
+    plan = _plan(*REVIEWER)
+    # Users may change it, and init keeps that.
+    assert {f["action"] for f in plan["files"]} == {"unchanged"}
+    (note,) = (note for note in plan["notes"] if "bills" in note)
+    assert "runs on the schedule `0 */6 * * *`." in note and "30 minutes" not in note
+
+
+def test_private_repository_of_another_account(repo: Path, github: FakeGitHub) -> None:
+    github.error = "gh: Not Found (HTTP 404)"
+    assert "gh auth switch" in _error(*REVIEWER)
+    github.error = "gh: Server Error (HTTP 502)"
+    assert "gh auth switch" not in _error(*REVIEWER)
 
 
 def test_fork(repo: Path, github: FakeGitHub) -> None:
