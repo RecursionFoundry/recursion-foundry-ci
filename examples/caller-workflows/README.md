@@ -35,7 +35,7 @@ Next to W5, the `review-only/` file would review PRs twice.
 2. Check the pin. Every file names one upstream commit twice: the
    `uses: …reusable-*.yml@<SHA>` ref and the matching `control-plane-ref: <SHA>`
    input. Keep both equal, and the same in all files. The templates need
-   **v0.3.0 or newer** and pin a
+   **v0.4.1 or newer** and pin a
    [release](https://github.com/RecursionFoundry/recursion-foundry-ci/releases)
    already. With v0.2.1, `review-only/` does not start, because that release lacks
    `auto-start` and requires the Worker App key in W4.
@@ -71,7 +71,11 @@ Bump the SHA in both places of every caller to upgrade the whole harness:
   engine and the agent step stay at the old release, often without an error.
 - **Renovate** can manage both with a `customManagers` regex matching the
   `reusable-*.yml@<SHA>` / `control-plane-ref: <SHA>` pair.
-- **Upgrading from v0.3.0:** set both pins in every file. The callers need no other
+- **Upgrading from v0.4.0 or older: do it now.** v0.4.1 closes a
+  [security hole](https://github.com/RecursionFoundry/recursion-foundry-ci/security/advisories/GHSA-rp94-63v8-7fhj).
+  Its [notes](https://github.com/RecursionFoundry/recursion-foundry-ci/releases/tag/v0.4.1) have a
+  command that sets both pins, a check, and what you may notice.
+- **Upgrading from v0.4.0 or v0.3.0:** set both pins in every file. The callers need no other
   change. With the `opencode` runtime, v0.4.0 and newer need a model and its provider,
   see [OpenCode runtime notes](../../README.md#opencode-runtime-notes).
 - **Upgrading from v0.2.1 or older:** do these three steps in one pull request.

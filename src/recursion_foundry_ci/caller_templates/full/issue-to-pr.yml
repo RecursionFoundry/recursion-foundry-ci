@@ -5,7 +5,7 @@ name: Issue to PR (W1)
 # `.github/workflows/issue-to-pr.yml` (the filename matters: the scheduled
 # intake poller dispatches this workflow by name), then keep both pinned SHAs
 # below (the `uses:` ref and the `control-plane-ref` input) equal. Every file of
-# the set must pin the same release, v0.3.0 or newer.
+# the set must pin the same release, v0.4.1 or newer.
 #
 # This caller owns the public filename, the three intake triggers (`issues`,
 # `repository_dispatch`, `workflow_dispatch`), the trigger-aware job guard, and
@@ -68,10 +68,10 @@ jobs:
     concurrency:
       group: issue-to-pr-${{ github.event.issue.number || inputs.issue_id || github.event.client_payload.issue_id || github.run_id }}
       cancel-in-progress: true
-    uses: RecursionFoundry/recursion-foundry-ci/.github/workflows/reusable-issue-to-pr.yml@c40b3c50eecac4a45ae6f05a3a69e828eb3771c6 # v0.4.0
+    uses: RecursionFoundry/recursion-foundry-ci/.github/workflows/reusable-issue-to-pr.yml@cfc318d4ae8e435728dc8ba73ced72b5a91e2315 # v0.4.1
     with:
       control-plane-repository: RecursionFoundry/recursion-foundry-ci
-      control-plane-ref: c40b3c50eecac4a45ae6f05a3a69e828eb3771c6 # keep in sync with the uses: SHA above
+      control-plane-ref: cfc318d4ae8e435728dc8ba73ced72b5a91e2315 # keep in sync with the uses: SHA above
       issue_id: ${{ inputs.issue_id || '' }}
     # Explicit least-privilege secrets (never `secrets: inherit`). Only
     # `WORKER_APP_PRIVATE_KEY` is required; everything else degrades to a
