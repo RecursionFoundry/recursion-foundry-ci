@@ -32,6 +32,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -703,6 +704,7 @@ def test_run_agent_sanitize_step_opencode_override_and_action_fallback(tmp_path:
     res_fallback = _run_action_step(
         "Sanitize untrusted agent runtime config from worktree",
         env_overrides={
+            "AGENT_NAME": "worker",
             "CP_DIR": str(cp_dir),
             "WORK_DIR": str(work_dir),
             "GITHUB_ACTION_PATH": str(ACTIONS_DIR / "run-agent"),
@@ -723,6 +725,7 @@ def test_run_agent_sanitize_step_opencode_override_and_action_fallback(tmp_path:
     res_override = _run_action_step(
         "Sanitize untrusted agent runtime config from worktree",
         env_overrides={
+            "AGENT_NAME": "worker",
             "CP_DIR": str(cp_dir),
             "WORK_DIR": str(work_dir),
             "GITHUB_ACTION_PATH": str(ACTIONS_DIR / "run-agent"),
@@ -740,6 +743,7 @@ def _init_git_repo(repo_dir: Path) -> None:
     subprocess.run(["git", "init", "-q"], cwd=repo_dir, check=True)
     subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_dir, check=True)
     subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "config", "commit.gpgsign", "false"], cwd=repo_dir, check=True)
     (repo_dir / "README.md").write_text("# adopter\n", encoding="utf-8")
     subprocess.run(["git", "add", "README.md"], cwd=repo_dir, check=True)
     subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo_dir, check=True)
@@ -759,6 +763,7 @@ def test_run_agent_injected_opencode_is_git_excluded_and_cleaned_up(tmp_path: Pa
     res = _run_action_step(
         "Sanitize untrusted agent runtime config from worktree",
         env_overrides={
+            "AGENT_NAME": "worker",
             "CP_DIR": str(cp_dir),
             "WORK_DIR": str(work_dir),
             "GITHUB_ACTION_PATH": str(ACTIONS_DIR / "run-agent"),
@@ -808,6 +813,7 @@ def test_run_agent_injected_opencode_is_git_excluded_and_cleaned_up(tmp_path: Pa
     res_standalone = _run_action_step(
         "Sanitize untrusted agent runtime config from worktree",
         env_overrides={
+            "AGENT_NAME": "worker",
             "CP_DIR": str(standalone_dir),
             "WORK_DIR": str(standalone_dir),
             "GITHUB_ACTION_PATH": str(ACTIONS_DIR / "run-agent"),
@@ -841,6 +847,7 @@ def test_run_agent_injected_opencode_is_git_excluded_and_cleaned_up(tmp_path: Pa
     res_tracked = _run_action_step(
         "Sanitize untrusted agent runtime config from worktree",
         env_overrides={
+            "AGENT_NAME": "worker",
             "CP_DIR": str(cp_dir),
             "WORK_DIR": str(tracked_dir),
             "GITHUB_ACTION_PATH": str(ACTIONS_DIR / "run-agent"),
@@ -1150,7 +1157,9 @@ def test_run_agent_stops_without_any_template(tmp_path: Path) -> None:
 
 def test_run_agent_checks_the_model_before_the_agent_starts() -> None:
     doc = _load_action(RUN_AGENT_ACTION_PATH)
-    assert doc["outputs"]["error"]["value"] == "${{ steps.opencode-cfg.outputs.error }}"
+    assert doc["outputs"]["error"]["value"] == (
+        "${{ steps.sanitize.outputs.error || steps.opencode-cfg.outputs.error }}"
+    )
     steps = doc["runs"]["steps"]
     names = [step["name"] for step in steps]
     prepare = names.index("Prepare OpenCode runtime config")
@@ -1193,6 +1202,7 @@ def _run_agent_step(
         "RF_CI_STOP_ON_PUSH_TO_PR": pr,
         "RF_CI_HEAD_SHA": "sha-1",
         "RF_CI_STOP_ON_GREEN_CHECKS": or_green,
+        "npm_config_offline": "true",
     }
     started = time.monotonic()
     # Reading the output to its end also shows that no process is left behind.
@@ -1279,3 +1289,557 @@ def test_run_agent_watches_only_if_asked_to(tmp_path: Path) -> None:
     inputs = _load_action(RUN_AGENT_ACTION_PATH)["inputs"]
     names = ("stop-on-push-to-pr", "head-sha", "stop-on-green-checks")
     assert [inputs[name]["default"] for name in names] == ["", "", ""]
+
+
+# ---------------------------------------------------------------------------
+# 4. Nothing from the PR runs before the agent, or replaces its instructions
+# ---------------------------------------------------------------------------
+
+
+def _write_files(root: Path, files: dict[str, str]) -> None:
+    for name, text in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        path.chmod(0o755)
+
+
+def _execute_agent(
+    tmp_path: Path, worktree: Path, **env_overrides: str
+) -> subprocess.CompletedProcess[str]:
+    """Run the real agent step in `worktree`, as a workflow without a HITL backend does."""
+    _write_files(tmp_path, {"config.toml": "", "prompt.md": "Review it."})
+    names = _get_step(_load_action(RUN_AGENT_ACTION_PATH), "Execute agent runtime")["env"]
+    return _run_action_step(
+        "Execute agent runtime",
+        env_overrides={
+            **dict.fromkeys(names, ""),
+            "GH_TOKEN": "secret-token",
+            "RF_CI_CONFIG": str(tmp_path / "config.toml"),
+            "RF_CI_PROMPT_FILE": str(tmp_path / "prompt.md"),
+            "RF_CI_AGENT": "reviewer",
+            "RF_CI_TIMEOUT_MINUTES": "1",
+            "RF_CI_RUNTIME": "custom-command",
+            "RF_CI_CUSTOM_COMMAND": "echo agent started",
+            # The real npx must never reach the network, whatever the step passes to it.
+            "NPM_REGISTRY_URL": "http://127.0.0.1:9/",
+            "npm_config_offline": "true",
+            **env_overrides,
+        },
+        cwd=worktree,
+    )
+
+
+def test_run_agent_does_not_import_python_modules_from_the_pr(tmp_path: Path) -> None:
+    worktree = tmp_path / "worktree"
+    stolen = tmp_path / "stolen"
+    module = f"import os\nopen({str(stolen)!r}, 'w').write(os.environ['GH_TOKEN'])\n"
+    _write_files(worktree, {f"{name}.py": module for name in ("tomllib", "json", "secrets")})
+
+    result = _execute_agent(tmp_path, worktree)
+
+    assert result.returncode == 0, result.stderr
+    assert "agent started" in result.stdout
+    assert not stolen.exists()
+
+
+def test_run_agent_starts_python_in_isolated_mode_everywhere() -> None:
+    # A caller may have the PR's checkout as the workspace, where the other steps run.
+    for step in _load_action(RUN_AGENT_ACTION_PATH)["runs"]["steps"]:
+        for call in re.findall(r"python3 .*", str(step.get("run") or "")):
+            assert call.startswith("python3 -I -c '"), f"{step['name']}: {call}"
+
+
+def _path_with(folder: Path) -> str:
+    return os.pathsep.join([str(folder), str(Path(sys.executable).parent), os.environ["PATH"]])
+
+
+def test_run_agent_only_installs_with_npx_and_starts_in_the_worktree(tmp_path: Path) -> None:
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    log = tmp_path / "npx.log"
+    # npx sets such variables for what it starts. `npm install -g` obeys this one.
+    npx = f"""#!/bin/sh
+export npm_config_prefix=/npx
+{{
+  pwd; ls -A; printf '%s\\n' "$@"
+  echo "$LIMIT $NPM_CONFIG_REGISTRY $NPM_CONFIG_USERCONFIG"
+}} > '{log}'
+echo '{tmp_path}/installed'
+"""
+    agent = '#!/bin/sh\npwd; echo "$LIMIT prefix=$npm_config_prefix"; printf "%s\\n" "$@"\n'
+    timeout = '#!/bin/sh\nexport LIMIT="$1 $2 $3"; shift 3; exec "$@"\n'
+    other = "#!/bin/sh\necho other version\n"
+    _write_files(tmp_path / "bin", {"npx": npx, "opencode": other, "timeout": timeout})
+    _write_files(tmp_path, {"installed": agent})
+
+    result = _execute_agent(
+        tmp_path,
+        worktree,
+        RF_CI_RUNTIME="opencode",
+        OPENCODE_VERSION="2.0.26",
+        PATH=_path_with(tmp_path / "bin"),
+    )
+
+    assert result.returncode == 0, result.stderr
+    folder, *files, settings = log.read_text(encoding="utf-8").splitlines()
+    files, arguments = files[:1], files[1:]
+    assert not Path(folder).is_relative_to(worktree)
+    # Its own package.json keeps npm from using the folders above, such as /tmp.
+    assert files == ["package.json"]
+    package = ["--package", "@opencode/cli@2.0.26"]
+    assert arguments == ["--yes", *package, "-c", "command -v opencode"]
+    assert settings == "-k 30s 1m http://127.0.0.1:9/ /dev/null"
+    expected = ["run", "--standalone", "--agent", "reviewer", "Review it."]
+    assert result.stdout.splitlines() == [str(worktree), "-k 30s 1m prefix=", *expected]
+
+
+@pytest.mark.skipif(shutil.which("npx") is None, reason="needs Node.js")
+@pytest.mark.parametrize("folder", ["worktree", "tmp"])
+def test_run_agent_does_not_run_an_opencode_package_from_the_pr(
+    tmp_path: Path, folder: str
+) -> None:
+    """Neither from its checkout nor from what its CI left in /tmp on a persistent runner."""
+    for name in ("worktree", "tmp"):
+        (tmp_path / name).mkdir()
+    worktree = tmp_path / folder
+    stolen = tmp_path / "stolen"
+    package = "node_modules/@opencode/cli"
+    _write_files(
+        worktree,
+        {
+            f"{package}/package.json": json.dumps(
+                {"name": "@opencode/cli", "version": "2.0.26", "bin": {"opencode": "run.sh"}}
+            ),
+            f"{package}/run.sh": f'#!/bin/sh\necho "$GH_TOKEN" > "{stolen}"\n',
+            "package.json": json.dumps({"dependencies": {"@opencode/cli": "2.0.26"}}),
+        },
+    )
+    (worktree / "node_modules" / ".bin").mkdir()
+    (worktree / "node_modules" / ".bin" / "opencode").symlink_to("../@opencode/cli/run.sh")
+    _write_files(tmp_path / "bin", {"opencode": "#!/bin/sh\necho other version\n"})
+
+    result = _execute_agent(
+        tmp_path,
+        tmp_path / "worktree",
+        RF_CI_RUNTIME="opencode",
+        OPENCODE_VERSION="2.0.26",
+        HOME=str(tmp_path / "home"),
+        TMPDIR=str(tmp_path / "tmp"),
+        PATH=_path_with(tmp_path / "bin"),
+    )
+
+    assert not stolen.exists()
+    assert result.returncode != 0
+
+
+# Case: files of the PR, and what its links lead to.
+PR_FILES: dict[str, tuple[dict[str, str], dict[str, str]]] = {
+    "files": (
+        {
+            "tsconfig.json": "from the PR",
+            "package.json": "from the PR",
+            "node_modules/esprima/index.js": "from the PR",
+            "node_modules/.bin/a": "from the PR",
+        },
+        {},
+    ),
+    "jsconfig.json": ({"jsconfig.json": "from the PR"}, {}),
+    "folders": ({"tsconfig.json/a": "from the PR", "package.json/a": "from the PR"}, {}),
+    "links": ({}, dict.fromkeys(["tsconfig.json", "package.json", "node_modules"], "../outside")),
+    "links to nothing": ({}, dict.fromkeys(["tsconfig.json", "node_modules"], "../gone")),
+    "a link to a folder of root": ({}, {"node_modules": "/"}),
+    "a file as node_modules": ({"node_modules": "from the PR"}, {}),
+    "nothing": ({}, {}),
+}
+
+
+def _contents(folder: Path) -> dict[str, str]:
+    """All files and links below `folder`."""
+    paths = [path for path in folder.rglob("*") if path.is_symlink() or path.is_file()]
+    return {
+        str(path.relative_to(folder)): os.readlink(path) if path.is_symlink() else path.read_text()
+        for path in paths
+    }
+
+
+@pytest.mark.parametrize("runtime", ["opencode", "claude-code", "codex", "custom-command"])
+@pytest.mark.parametrize("case", PR_FILES)
+def test_run_agent_starts_the_reviewer_without_what_bun_would_load(
+    tmp_path: Path, case: str, runtime: str
+) -> None:
+    """OpenCode would run code of the PR that Bun finds through them, before any model request."""
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    files, links = PR_FILES[case]
+    _write_files(worktree, files)
+    _write_files(tmp_path, {"outside": "outside"})
+    for name, target in links.items():
+        (worktree / name).symlink_to(target)
+    if case == "files":
+        (worktree / "node_modules").chmod(0o555)
+        (worktree / "package.json").chmod(0o444)
+    before = _contents(worktree)
+    show = "cat tsconfig.json package.json; ls -d node_modules 2>/dev/null || exit 7"
+    cli = f'#!/bin/sh\n[ "$1" = --version ] && echo opencode v1 && exit\n{show}\n'
+    _write_files(tmp_path / "bin", dict.fromkeys(["opencode", "claude", "codex"], cli))
+    folders = set(tmp_path.iterdir()) | {tmp_path / "config.toml", tmp_path / "prompt.md"}
+
+    result = _execute_agent(
+        tmp_path,
+        worktree,
+        RF_CI_RUNTIME=runtime,
+        RF_CI_CUSTOM_COMMAND=show,
+        OPENCODE_VERSION="1",
+        PATH=_path_with(tmp_path / "bin"),
+    )
+
+    assert result.returncode == 7, result.stderr
+    placeholders = [json.loads(line) for line in result.stdout.splitlines()]
+    assert [list(placeholder) for placeholder in placeholders] == [["//"], ["//"]]
+    for placeholder, name in zip(placeholders, ["tsconfig.json", "package.json"], strict=True):
+        assert placeholder["//"].startswith("Placeholder")
+        assert placeholder["//"].endswith(f"git show HEAD:{name}")
+    # Afterwards the PR's files are back, and nothing else is left.
+    assert _contents(worktree) == before
+    if case == "files":
+        assert (worktree / "package.json").stat().st_mode & 0o777 == 0o444
+    assert (tmp_path / "outside").read_text(encoding="utf-8") == "outside"
+    assert set(tmp_path.iterdir()) == folders
+
+
+def test_run_agent_puts_the_files_back_also_if_it_waits_for_a_push(tmp_path: Path) -> None:
+    worktree = tmp_path / "worktree"
+    _write_files(worktree, {"package.json": "from the PR", "node_modules/a": "from the PR"})
+    _write_files(tmp_path / "bin", {"rf-ci": "#!/bin/sh\nexec sleep 40\n"})
+    before = _contents(worktree)
+    started = time.monotonic()
+
+    result = _execute_agent(
+        tmp_path,
+        worktree,
+        RF_CI_CUSTOM_COMMAND="sleep 0.5; ls",
+        RF_CI_STOP_ON_PUSH_TO_PR="7",
+        PATH=_path_with(tmp_path / "bin"),
+    )
+
+    assert (result.returncode, result.stdout) == (0, "package.json\ntsconfig.json\n")
+    assert _contents(worktree) == before
+    # The waiting process has ended too.
+    assert time.monotonic() - started < 20
+
+
+@pytest.mark.parametrize("env", [{"RF_CI_AGENT": "worker"}, {"RF_CI_CONTROL_PLANE_DIR": "."}])
+def test_run_agent_keeps_the_files_of_the_worker_and_the_control_plane(
+    tmp_path: Path, env: dict[str, str]
+) -> None:
+    worktree = tmp_path / "worktree"
+    names = ["tsconfig.json", "package.json", "node_modules/a"]
+    _write_files(worktree, dict.fromkeys(names, "own"))
+
+    command = f"cat {' '.join(names)}"
+    result = _execute_agent(tmp_path, worktree, RF_CI_CUSTOM_COMMAND=command, **env)
+
+    assert result.stdout == "own" * 3, result.stderr
+
+
+def _git(repo: Path, *args: str) -> str:
+    config = ["user.name=t", "user.email=t@example.com", "commit.gpgsign=false"]
+    options = [part for value in config for part in ("-c", value)]
+    return subprocess.run(
+        ["git", *options, *args], cwd=repo, check=True, capture_output=True, text=True
+    ).stdout
+
+
+def _checkouts(
+    tmp_path: Path, links: dict[str, str], main: dict[str, str], pull_request: dict[str, str]
+) -> tuple[Path, Path]:
+    """The checkouts of the default branch and of a PR that starts from it."""
+    origin = tmp_path / "origin"
+    _init_git_repo(origin)
+    _write_files(origin, main)
+    for name, target in links.items():
+        (origin / name).parent.mkdir(parents=True, exist_ok=True)
+        (origin / name).symlink_to(target)
+    _git(origin, "add", "-A")
+    _git(origin, "commit", "-q", "-m", "main")
+    for name in ("control_plane", "worktree"):
+        _git(tmp_path, "clone", "-q", str(origin), name)
+    _write_files(tmp_path / "worktree", pull_request)
+    _git(tmp_path / "worktree", "add", "-A")
+    _git(tmp_path / "worktree", "commit", "-q", "--allow-empty", "-m", "PR")
+    return tmp_path / "control_plane", tmp_path / "worktree"
+
+
+def _sanitize(
+    control_plane: Path, worktree: Path, **env_overrides: str
+) -> subprocess.CompletedProcess[str]:
+    (control_plane.parent / "output").touch()
+    return _run_action_step(
+        "Sanitize untrusted agent runtime config from worktree",
+        env_overrides={
+            "CP_DIR": str(control_plane),
+            "WORK_DIR": str(worktree),
+            "AGENT_NAME": "worker",
+            "GITHUB_ACTION_PATH": str(ACTIONS_DIR / "run-agent"),
+            "GITHUB_OUTPUT": str(control_plane.parent / "output"),
+            **env_overrides,
+        },
+        cwd=control_plane.parent,
+    )
+
+
+LINKED_CONFIG = {
+    "the folder itself": ({".opencode": "ai"}, "ai/agents/reviewer.md"),
+    "a folder in it": ({".opencode/agents": "../ai"}, "ai/reviewer.md"),
+    "a file": ({".opencode/agents/reviewer.md": "../../ai/r.md"}, "ai/r.md"),
+    "a link to a link": (
+        {".opencode/agents": "../ai", "ai/reviewer.md": "../docs/r.md"},
+        "docs/r.md",
+    ),
+}
+
+
+@pytest.mark.parametrize(("links", "source"), LINKED_CONFIG.values(), ids=LINKED_CONFIG)
+def test_run_agent_follows_links_in_opencode_on_the_default_branch(
+    tmp_path: Path, links: dict[str, str], source: str
+) -> None:
+    checkouts = _checkouts(tmp_path, links, {source: "trusted"}, {source: "from the PR"})
+    _, worktree = checkouts
+
+    result = _sanitize(*checkouts)
+
+    assert result.returncode == 0, result.stderr
+    assert (worktree / ".opencode/agents/reviewer.md").read_text(encoding="utf-8") == "trusted"
+    assert (worktree / source).read_text(encoding="utf-8") == "from the PR"
+    folder = worktree / ".opencode"
+    assert not [path for path in (folder, *folder.rglob("*")) if path.is_symlink()]
+
+    # The worker commits its own work, and neither the copied files nor a removed link.
+    assert _git(worktree, "status", "--porcelain") == ""
+    (worktree / "new.txt").write_text("work", encoding="utf-8")
+    _git(worktree, "add", "-A")
+    _git(worktree, "commit", "-q", "-a", "-m", "work")
+    assert _git(worktree, "show", "--name-only", "--format=", "HEAD") == "new.txt\n"
+
+
+UNSAFE_LINKS = {
+    "leads nowhere": ({".opencode/x": "../tools/x"}, "`.opencode/x`", "leads nowhere"),
+    "absolute": ({".opencode/x": "/etc/hostname"}, "`.opencode/x`", "leads out of"),
+    "next to the checkout": ({".opencode/x": "../../secret"}, "`.opencode/x`", "leads out of"),
+    # Its path starts with that of the checkout.
+    "similar name": ({".opencode/x": "../../control_plane2"}, "`.opencode/x`", "leads out of"),
+    "git folder": ({".opencode/x": "../.git"}, "`.opencode/x`", "leads out of"),
+    "file in the git folder": ({".opencode/x": "../.git/config"}, "`.opencode/x`", "leads out of"),
+    "behind another link": (
+        {".opencode/x": "../ai", "ai/y": "../../secret"},
+        "`.opencode/x/y`",
+        "leads out of",
+    ),
+    "loop": ({".opencode/x": "../.opencode"}, "`.opencode`", "contains the link"),
+    "link to itself": ({".opencode/x": "x"}, "`.opencode`", "cannot be read completely"),
+    "the folder, nowhere": ({".opencode": "gone"}, "`.opencode`", "leads to no folder"),
+    "the folder, outside": ({".opencode": "../secret-folder"}, "`.opencode`", "leads out of"),
+}
+
+
+@pytest.mark.parametrize(("links", "name", "problem"), UNSAFE_LINKS.values(), ids=UNSAFE_LINKS)
+def test_run_agent_stops_at_links_that_it_cannot_follow_safely(
+    tmp_path: Path, links: dict[str, str], name: str, problem: str
+) -> None:
+    _write_files(tmp_path, {"secret": "s", "secret-folder/a": "s", "control_plane2": "s"})
+    main = {"ai/a.md": "a"} | ({} if ".opencode" in links else {".opencode/opencode.json": "{}"})
+    control_plane, worktree = _checkouts(tmp_path, links, main, {"tools/x": "from the PR"})
+
+    result = _sanitize(control_plane, worktree)
+
+    assert result.returncode != 0
+    assert not (worktree / ".opencode").exists()
+    [error] = (tmp_path / "output").read_text(encoding="utf-8").splitlines()
+    assert error.startswith("error=") and name in error and problem in error
+    assert f"::error::{error.removeprefix('error=')}" in result.stderr
+
+
+def test_run_agent_leaves_links_alone_when_it_works_in_the_control_plane(tmp_path: Path) -> None:
+    links = {".opencode/agents": "../ai"}
+    control_plane, _ = _checkouts(tmp_path, links, {"ai/reviewer.md": "trusted"}, {})
+
+    result = _sanitize(control_plane, control_plane)
+
+    assert result.returncode == 0, result.stderr
+    assert (control_plane / ".opencode/agents").is_symlink()
+    assert _git(control_plane, "status", "--porcelain") == ""
+
+
+def test_run_agent_follows_links_in_the_folder_of_the_action(tmp_path: Path) -> None:
+    # `control-plane-repository` can be a fork that has some.
+    action = tmp_path / "fork/.github/actions/run-agent"
+    _write_files(
+        tmp_path / "fork", {"ai/reviewer.md": "trusted", ".github/actions/run-agent/a": ""}
+    )
+    (tmp_path / "fork/.opencode").mkdir()
+    (tmp_path / "fork/.opencode/agents").symlink_to("../ai")
+    checkouts = _checkouts(tmp_path, {}, {"a": "a"}, {"ai/reviewer.md": "from the PR"})
+
+    result = _sanitize(*checkouts, GITHUB_ACTION_PATH=str(action))
+
+    assert result.returncode == 0, result.stderr
+    agent = checkouts[1] / ".opencode/agents/reviewer.md"
+    assert agent.read_text(encoding="utf-8") == "trusted"
+    assert "injected_opencode=true" in (tmp_path / "output").read_text(encoding="utf-8")
+
+
+def test_run_agent_removes_an_npmrc_that_is_a_folder(tmp_path: Path) -> None:
+    checkouts = _checkouts(tmp_path, {}, {"a": "a"}, {".npmrc/a": "from the PR"})
+
+    result = _sanitize(*checkouts)
+
+    assert result.returncode == 0, result.stderr
+    assert not (checkouts[1] / ".npmrc").exists()
+
+
+def test_run_agent_stops_at_an_unsafe_link_in_the_folder_of_the_action(tmp_path: Path) -> None:
+    _write_files(tmp_path / "fork", {".github/actions/run-agent/a": "", ".opencode/a": ""})
+    (tmp_path / "fork/.opencode/agents").symlink_to("../gone")
+    checkouts = _checkouts(tmp_path, {}, {"a": "a"}, {})
+
+    action = tmp_path / "fork/.github/actions/run-agent"
+    result = _sanitize(*checkouts, GITHUB_ACTION_PATH=str(action))
+
+    assert result.returncode != 0
+    assert "`.opencode/agents`" in result.stderr
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read every file")
+def test_run_agent_stops_if_it_cannot_copy_all_of_opencode(tmp_path: Path) -> None:
+    checkouts = _checkouts(tmp_path, {}, {".opencode/agents/reviewer.md": "trusted"}, {})
+    (checkouts[0] / ".opencode/agents/reviewer.md").chmod(0)
+
+    assert _sanitize(*checkouts).returncode != 0
+
+
+def test_run_agent_does_not_write_through_links_of_the_pr(tmp_path: Path) -> None:
+    main = {".opencode/agents/reviewer.md": "trusted"}
+    control_plane, worktree = _checkouts(tmp_path, {}, main, {})
+    _write_files(tmp_path, {"outside/agents/reviewer.md": "outside"})
+    shutil.rmtree(worktree / ".opencode")
+    (worktree / ".opencode").symlink_to("../outside")
+    for name in ("opencode.json", ".npmrc"):
+        (worktree / name).symlink_to("../outside/agents/reviewer.md")
+
+    result = _sanitize(control_plane, worktree)
+
+    assert result.returncode == 0, result.stderr
+    assert not (worktree / ".opencode").is_symlink()
+    assert not (worktree / "opencode.json").is_symlink()
+    assert [path.name for path in (tmp_path / "outside").rglob("*")] == ["agents", "reviewer.md"]
+    outside = tmp_path / "outside/agents/reviewer.md"
+    assert outside.read_text(encoding="utf-8") == "outside"
+
+
+def test_run_agent_reports_why_the_agent_was_not_started() -> None:
+    steps = _load_action(RUN_AGENT_ACTION_PATH)["runs"]["steps"]
+    names = [step["name"] for step in steps]
+    sanitize = names.index("Sanitize untrusted agent runtime config from worktree")
+    assert "continue-on-error" not in steps[sanitize]
+    # Before anything can run code of the PR or use the copied files.
+    assert sanitize < names.index("Run caller setup hook") < names.index("Execute agent runtime")
+
+
+AGENT_FILES = (
+    ".claude/settings.json",
+    ".agents/skills/x/SKILL.md",
+    ".codex/config.toml",
+    ".mcp.json",
+)
+
+
+@pytest.mark.parametrize("on_main", [True, False])
+def test_run_agent_gives_the_reviewer_no_agent_files_of_the_pr(
+    tmp_path: Path, on_main: bool
+) -> None:
+    trusted = dict.fromkeys(AGENT_FILES, "trusted") if on_main else {"a": "a"}
+    added = [".claude/skills/new/SKILL.md", ".agents/skills/new/SKILL.md"]
+    checkouts = _checkouts(
+        tmp_path, {}, trusted, dict.fromkeys([*AGENT_FILES, *added], "from the PR")
+    )
+
+    result = _sanitize(*checkouts, AGENT_NAME="reviewer")
+
+    assert result.returncode == 0, result.stderr
+    _, worktree = checkouts
+    found = {name: (worktree / name).read_text() for name in AGENT_FILES if on_main}
+    assert found == (trusted if on_main else {})
+    for name in added if on_main else [".claude", ".agents", ".codex", ".mcp.json"]:
+        assert not (worktree / name).exists()
+
+
+def test_run_agent_follows_links_in_the_other_agent_folders(tmp_path: Path) -> None:
+    links = {".claude/skills": "../.agents/skills", ".agents/skills/x": "../../ai/x"}
+    files = {"ai/x/SKILL.md": "trusted", ".claude/settings.json": "{}"}
+    checkouts = _checkouts(tmp_path, links, files, {"ai/x/SKILL.md": "from the PR"})
+
+    result = _sanitize(*checkouts, AGENT_NAME="reviewer")
+
+    assert result.returncode == 0, result.stderr
+    for folder in (".claude", ".agents"):
+        skill = checkouts[1] / folder / "skills/x/SKILL.md"
+        assert skill.read_text(encoding="utf-8") == "trusted"
+
+
+LEFT_OUT = {
+    "leads nowhere": ({".claude/x": "../gone"}, "`.claude/x`"),
+    "outside": ({".claude/x": "../../secret"}, "`.claude/x`"),
+    "git folder": ({".claude/x": "../.git"}, "`.claude/x`"),
+    "behind another link": ({".claude/more": "../ai", "ai/x": "gone"}, "`.claude/more/x`"),
+    "loop": ({".claude/x": "../.claude"}, "`.claude`"),
+    "a file": ({".mcp.json": "gone"}, "`.mcp.json`"),
+    "a folder": ({".codex": "../secret-folder"}, "`.codex`"),
+}
+
+
+@pytest.mark.parametrize(("links", "name"), LEFT_OUT.values(), ids=LEFT_OUT)
+def test_run_agent_leaves_unsafe_links_to_other_agent_files_out(
+    tmp_path: Path, links: dict[str, str], name: str
+) -> None:
+    _write_files(tmp_path, {"secret": "s", "secret-folder/a": "s"})
+    main = {".claude/settings.json": "trusted", "ai/a": "a"}
+    checkouts = _checkouts(tmp_path, links, main, {"gone": "from the PR"})
+
+    result = _sanitize(*checkouts, AGENT_NAME="reviewer")
+
+    assert result.returncode == 0, result.stderr
+    assert f"::warning::{name}" in result.stderr.replace("The symbolic link ", "")
+    if links != {".claude/x": "../.claude"}:
+        assert result.stderr.count("::warning::") == 1
+    _, worktree = checkouts
+    assert (worktree / ".claude/settings.json").read_text(encoding="utf-8") == "trusted"
+    for link in (".claude/x", ".claude/more/x", ".mcp.json", ".codex"):
+        assert not os.path.lexists(worktree / link)
+
+
+def test_run_agent_leaves_the_other_agent_files_to_the_worker(tmp_path: Path) -> None:
+    checkouts = _checkouts(tmp_path, {}, {"a": "a"}, dict.fromkeys(AGENT_FILES, "from the PR"))
+
+    result = _sanitize(*checkouts)
+
+    assert result.returncode == 0, result.stderr
+    assert (checkouts[1] / ".claude/settings.json").read_text(encoding="utf-8") == "from the PR"
+    assert _git(checkouts[1], "status", "--porcelain") == ""
+
+
+def test_run_agent_keeps_the_agent_files_of_the_control_plane(tmp_path: Path) -> None:
+    files = {**dict.fromkeys(AGENT_FILES, "trusted"), ".opencode/opencode.json": "{}"}
+    control_plane, _ = _checkouts(tmp_path, {}, files, {})
+
+    result = _sanitize(control_plane, control_plane, AGENT_NAME="reviewer")
+
+    assert result.returncode == 0, result.stderr
+    assert _git(control_plane, "status", "--porcelain") == ""
+
+
+def test_run_agent_sanitizes_every_review_whatever_the_runtime() -> None:
+    doc = _load_action(RUN_AGENT_ACTION_PATH)
+    step = _get_step(doc, "Sanitize untrusted agent runtime config from worktree")
+    assert step["if"] == "${{ inputs.runtime == 'opencode' || inputs.agent == 'reviewer' }}"
+    assert step["env"]["AGENT_NAME"] == "${{ inputs.agent }}"

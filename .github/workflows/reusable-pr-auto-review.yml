@@ -163,6 +163,19 @@ jobs:
       checks: read
       statuses: read
     steps:
+      # On a persistent runner, files from earlier jobs are left here, such as a PR that
+      # CI checked out. Python and the agents would load code from them.
+      - name: Start with an empty workspace
+        run: |
+          # Deleting would also delete the files behind a mount. The kernel lists real paths,
+          # with \040 for a space.
+          ws="$(realpath "${GITHUB_WORKSPACE:?}")/"
+          WS="${ws// /\\040}" awk 'index($5, ENVIRON["WS"]) == 1 { print "::error::" $5 " is a mount. Mount it outside the workspace."; found = 1 } END { exit found }' /proc/self/mountinfo
+          # Without write permission for a folder, such as one of the Go module cache, rm fails.
+          # Folders of other users cannot be changed. Whether that matters, rm decides.
+          find "${GITHUB_WORKSPACE:?}/" -mindepth 1 -type d ! -perm -700 -exec chmod u+rwx {} \; || true
+          find "${GITHUB_WORKSPACE:?}/" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+
       # Trusted control-plane checkout from default branch: never execute actions,
       # prompts, configs, or scripts from an untrusted PR head.
       - name: Checkout trusted control plane (default branch)
@@ -202,7 +215,7 @@ jobs:
           PR_FILE="$(mktemp "${RUNNER_TEMP:-/tmp}/pr-ctx-XXXXXXXX.json")"
           trap 'rm -f "$PR_FILE"' EXIT
           gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}" > "$PR_FILE"
-          python3 - "$PR_FILE" "$GH_REPO" "$PR_NUMBER" "$GITHUB_OUTPUT" <<'PY'
+          python3 -I - "$PR_FILE" "$GH_REPO" "$PR_NUMBER" "$GITHUB_OUTPUT" <<'PY'
           import json, sys
 
           with open(sys.argv[1], encoding="utf-8") as fh:
@@ -264,7 +277,7 @@ jobs:
           set -euo pipefail
           STATE="$(rf-ci --config "$RF_CI_CONFIG" --github-output "$GITHUB_OUTPUT" review-state \
             --repo "$GH_REPO" --pr "$PR_NUMBER" --check-stale-approved)"
-          STALE="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["approved_label_stale"])' <<< "$STATE")"
+          STALE="$(python3 -I -c 'import json,sys; print(json.load(sys.stdin)["approved_label_stale"])' <<< "$STATE")"
           if [ "$STALE" = "True" ]; then
             gh api "repos/${GH_REPO}/issues/${PR_NUMBER}/labels/${{ steps.cfg.outputs.label_approved }}" --method DELETE 2>/dev/null || true
           fi
@@ -310,8 +323,8 @@ jobs:
             if PR_JSON="$(gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}" 2>/dev/null)" && [ -n "$PR_JSON" ]; then
               # Shell-safe single-line parses: None/True/False plus the REST
               # mergeable_state vocabulary (lowercase).
-              MERGEABLE="$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read()).get("mergeable"))' <<<"$PR_JSON")"
-              MERGEABLE_STATE="$(python3 -c 'import json,sys; print(str(json.loads(sys.stdin.read()).get("mergeable_state") or "").lower())' <<<"$PR_JSON")"
+              MERGEABLE="$(python3 -I -c 'import json,sys; print(json.loads(sys.stdin.read()).get("mergeable"))' <<<"$PR_JSON")"
+              MERGEABLE_STATE="$(python3 -I -c 'import json,sys; print(str(json.loads(sys.stdin.read()).get("mergeable_state") or "").lower())' <<<"$PR_JSON")"
             fi
             # Resolved once GitHub reports a concrete mergeability verdict
             # (any non-null `mergeable` with a non-empty, non-unknown state).
@@ -612,8 +625,11 @@ jobs:
           # (core.hooksPath) would otherwise execute inside the re-checkout's
           # git operations, and user-site Python packages would shadow the
           # freshly reinstalled engine (PYTHONNOUSERSITE=1 is set at job level).
-          rm -rf _control_plane _rf_ci
-          rm -f "$HOME/.gitconfig"
+          # Everything goes, also the PR's checkout: a retry gets a new one, because git
+          # would run what the agent wrote to its .git/config.
+          find "${GITHUB_WORKSPACE:?}/" -mindepth 1 -type d ! -perm -700 -exec chmod u+rwx {} \; || true
+          find "${GITHUB_WORKSPACE:?}/" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+          rm -rf "$HOME/.gitconfig"
           rm -rf "$HOME/.config/git"
 
       - name: Re-checkout trusted control plane (default branch)
@@ -680,6 +696,16 @@ jobs:
           fi
           "${CMD[@]}"
 
+      - name: Checkout PR head again for the Tier-1 retry
+        if: >-
+          always() && !cancelled() &&
+          steps.tier1.outputs.action == 'in_job_retry'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.preflight.outputs.head_sha }}
+          path: _pr_worktree
+          persist-credentials: false
+
       # Tier 1 free in-job retry when primary reviewer exited 0 without posting a verdict on an unchanged head.
       - name: Run reviewer agent (Tier 1 in-job retry)
         id: reviewer-retry
@@ -738,8 +764,9 @@ jobs:
           # sweep, which re-opens the same-UID tamper channel for the final
           # decision steps. Repeat the sweep so the Tier-2 recovery decision
           # also executes against origin-verified engine + config.
-          rm -rf _control_plane _rf_ci
-          rm -f "$HOME/.gitconfig"
+          find "${GITHUB_WORKSPACE:?}/" -mindepth 1 -type d ! -perm -700 -exec chmod u+rwx {} \; || true
+          find "${GITHUB_WORKSPACE:?}/" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+          rm -rf "$HOME/.gitconfig"
           rm -rf "$HOME/.config/git"
 
       - name: Re-checkout trusted control plane after Tier-1 retry
@@ -846,11 +873,11 @@ jobs:
           fi
 
           DECISION_JSON="$("${CMD[@]}")"
-          ACTION="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["action"])' <<< "$DECISION_JSON")"
-          NEXT_ATTEMPT="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["next_attempt"])' <<< "$DECISION_JSON")"
-          MAX_RETRIES="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["max_retries"])' <<< "$DECISION_JSON")"
-          REASON="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["reason"])' <<< "$DECISION_JSON")"
-          MARKER="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["marker"])' <<< "$DECISION_JSON")"
+          ACTION="$(python3 -I -c 'import json,sys; print(json.load(sys.stdin)["action"])' <<< "$DECISION_JSON")"
+          NEXT_ATTEMPT="$(python3 -I -c 'import json,sys; print(json.load(sys.stdin)["next_attempt"])' <<< "$DECISION_JSON")"
+          MAX_RETRIES="$(python3 -I -c 'import json,sys; print(json.load(sys.stdin)["max_retries"])' <<< "$DECISION_JSON")"
+          REASON="$(python3 -I -c 'import json,sys; print(json.load(sys.stdin)["reason"])' <<< "$DECISION_JSON")"
+          MARKER="$(python3 -I -c 'import json,sys; print(json.load(sys.stdin)["marker"])' <<< "$DECISION_JSON")"
 
           if [ "$REASON" = "verdict_present" ]; then
             echo "Substantive verdict confirmed for ${HEAD_SHA}."

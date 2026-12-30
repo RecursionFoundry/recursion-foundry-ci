@@ -115,8 +115,9 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def _git(root: Path, *args: str) -> None:
-    identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"]
-    subprocess.run(["git", *identity, *args], cwd=root, check=True, capture_output=True)
+    config = ["user.name=t", "user.email=t@example.com", "commit.gpgsign=false"]
+    options = [part for value in config for part in ("-c", value)]
+    subprocess.run(["git", *options, *args], cwd=root, check=True, capture_output=True)
 
 
 def _run(*args: str) -> tuple[int, str, str]:
