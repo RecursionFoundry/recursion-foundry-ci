@@ -525,8 +525,14 @@ def make_plan(options: Options, repo: Repo, release: Release) -> Plan:
         contents[f"{WORKFLOWS_DIR}/{name}"] = None if is_open else content
     for path, text in _needed_opencode(repo.root, options.mode).items():
         file = repo.root / path
-        # `run-agent` follows a link only to files of the repository.
-        if not file.exists() or not file.resolve().is_relative_to(repo.root):
+        links = [p for p in _with_parents(repo.root, file) if p.is_symlink()]
+        # `run-agent` follows links to files of the repository. An absolute one leads to them
+        # only on this computer.
+        if (
+            not file.exists()
+            or not file.resolve().is_relative_to(repo.root)
+            or any(link.readlink().is_absolute() for link in links)
+        ):
             contents[path] = text
     files = _compare(repo.root, contents)
     if existing := [file.path for file in files if file.action == "exists"]:

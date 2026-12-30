@@ -1115,6 +1115,12 @@ def test_what_the_opencode_folder_lacks(
             ".opencode/agents",
         ),
         ("mkdir -p .opencode; ln -s ../nowhere .opencode/agents", ".opencode/agents"),
+        ('COPY; mv .opencode/agents mine; ln -s "$PWD/mine" .opencode/agents', ".opencode/agents"),
+        ('COPY; mv .opencode mine; ln -s "$PWD/mine" .opencode', ".opencode"),
+        (
+            'COPY; cd .opencode/agents; mv reviewer.md ..; ln -s "$PWD/../reviewer.md" .',
+            ".opencode/agents/reviewer.md",
+        ),
         ("mkdir -p .opencode; touch .opencode/agents", ".opencode/agents"),
     ],
 )
