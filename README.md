@@ -152,10 +152,10 @@ mode = "same_repo" # every PR from a branch of this repository, also by people
 
 Then run `gh variable set RF_CI_REVIEW_UNLABELED_PRS --body true`.
 
-- **Read [PR admission](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/docs/threat-model.md#which-prs-reach-the-agents-pr_admission) first.** The variable lets W4 run a PR's own workflow files with your secrets.
+- **Read [PR admission](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/docs/threat-model.md#which-prs-reach-the-agents-pr_admission) first.** The variable lets W4, and W3 and W5 if you use them, run a PR's own workflow files with your secrets.
 - **To find an agent's login**, use `gh api repos/{owner}/{repo}/pulls/<PR number> --jq .user.login`. Some agents open PRs under the account of the person who started them.
 - **Copilot:** by default, GitHub runs CI on its PRs only after someone clicks **Approve and run workflows**. Until then, the review waits, and gives up after 30 minutes.
-- PRs from forks, Dependabot and Renovate are not covered. Drafts are, once they are marked ready and, if you use W5, CI has run again.
+- PRs from forks, Dependabot and Renovate are not covered. Drafts are, once they are marked ready.
 
 What happens after that, and how to restart a review: [Review-only install](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/docs/architecture.md#review-only-install-w2-w4-and-w6-with-only-the-reviewer-app).
 
@@ -228,7 +228,7 @@ Each box `W1`–`W6` in the diagram is a self-contained GitHub Actions workflow:
 | Stage | Workflow File | Trigger | Identity | Responsibility |
 | --- | --- | --- | --- | --- |
 | **W1** | [`issue-to-pr.yml`](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/.github/workflows/issue-to-pr.yml) | Issue labeled `Ready for work` | Worker App | Preflight, implement issue, push `agent/issue-N`, open `ai-pr` PR |
-| **W5** | [`ci-review-gate.yml`](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/.github/workflows/ci-review-gate.yml) | `workflow_run` (CI completed) | Worker App | Auto-fix red CI within budget; clear stale `ai-approved`; request review when green |
+| **W5** | [`ci-review-gate.yml`](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/.github/workflows/ci-review-gate.yml) | `workflow_run` (CI completed), or a draft marked ready | Worker App | Auto-fix red CI within budget; clear stale `ai-approved`; request review when green |
 | **W2** | [`pr-auto-review.yml`](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/.github/workflows/pr-auto-review.yml) | PR labeled `ai-review-requested`; with `auto-start` (review-only) also a PR opened or pushed to | Reviewer App | Wait for required checks, review diff; 1 free in-job retry, then marker-budgeted re-triggers |
 | **W3** | [`address-feedback.yml`](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/.github/workflows/address-feedback.yml) | Review submitted `CHANGES_REQUESTED` | Worker App | Push fix or reclaim bookkeeping-only no-op rounds |
 | **W4** | [`pr-approved.yml`](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/.github/workflows/pr-approved.yml) | Review submitted `APPROVED` | Reviewer App + Worker App (optional) | Verify approval SHA against live head; stamp `ai-approved` or dismiss. Without a Worker App, the label starts no other workflow |
@@ -491,7 +491,7 @@ If you use another model, write `litellm/<your model>` instead, also if its name
 | `REVIEWER_MODEL` | Variable | ✅ (OpenCode, unless `AGENT_MODEL` is set) | Model for W2 |
 | `AGENT_RUNTIME` | Variable | — | `opencode` (default), `claude-code`, `codex` or `custom-command` |
 | `RF_CI_CONFIG_PATH` | Variable | — | End-to-end config file selection (agent runtime **and** every trusted `rf-ci` orchestration step): names an `.agentic-ci.toml`-schema config inside the trusted control plane — W1–W5 agent runs + orchestration, W4, W6 watchdog, and the tracker intake poller (e.g. `.agentic-ci.qa.toml` for a Jira-backend QA tracker). Unset → `.agentic-ci.toml`. The value must be a **repo-relative path with no leading `/`** (it is joined under `_control_plane/` by control-plane-rooted workflows; an absolute path fails closed at `validate-config`). The file must exist in the **default-branch** checkout (fail-closed error otherwise), so merge the config file to `main` **before** setting the variable. `ci.yml` (this repo's own CI) always validates the shipped default config and is intentionally not switchable |
-| `RF_CI_REVIEW_UNLABELED_PRS` | Variable | — | Set to `true` when `[pr_admission].mode` is `authors` or `same_repo`, so W3 and W4 also run on PRs without `ai-pr`, and `auto-start` reviews them. Read [PR admission](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/docs/architecture.md) first |
+| `RF_CI_REVIEW_UNLABELED_PRS` | Variable | — | Set to `true` when `[pr_admission].mode` is `authors` or `same_repo`, so W3 and W4 also run on PRs without `ai-pr`, `auto-start` reviews them, and W5 starts when they are marked ready. Read [PR admission](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/docs/architecture.md) first |
 | `RUNNER_LABEL`, `*_TIMEOUT_MINUTES`, `*_SETUP_COMMAND` | Variables | — | Runner and per-workflow tuning |
 | `TAILSCALE_OAUTH_CLIENT_ID`, `TAILSCALE_OAUTH_SECRET` | Secrets | — | Optional Tailscale join for GitHub-hosted runners: the agent runtime joins your tailnet via SHA-pinned [`tailscale/github-action`](https://github.com/tailscale/github-action) (pinned to commit `064b10558093f38325e838ddea35486bdc6b1d5c`, v4.4.0). When unset, all Tailscale steps are skipped entirely (join and teardown). |
 | `TAILSCALE_TAGS` | Variable | — | Comma-separated Tailscale tags for the ephemeral node (only used when both OAuth secrets above are set). |
@@ -749,21 +749,24 @@ reusable workflow** form: every workflow now also ships as a
 - **If your repository has an `.opencode/` folder,** its agents and skills stay as they are.
   Compare them with those of the new release. From v0.4.1, a plugin there must bring its
   packages along, in `.opencode/node_modules/`.
-- **Upgrading from v0.4.1, v0.4.0 or v0.3.0:** set both pins in every file. Then set
-  `cancel-in-progress: false` in your W5 caller (`ci-review-gate.yml`): with `true`, each
-  further CI event still cancels a CI fix ([why](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/docs/architecture.md#overlapping-ci-events-w5)).
-  Do not set it while your pins are at v0.4.1 or older, or W5 can lose runs. With the
-  `opencode` runtime, v0.4.0 and newer need a model and its provider, see
+- **Upgrading from v0.4.1, v0.4.0 or v0.3.0:** set both pins in every file. In the same pull
+  request, copy the W5 caller (`ci-review-gate.yml`) of your set again, and put your own
+  changes back, such as the name of your CI workflow. The new one also starts the review
+  when a draft is marked ready ([details](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/docs/architecture.md#drafts-marked-ready-w5)),
+  and further CI events no longer cancel a CI fix ([why](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/docs/architecture.md#overlapping-ci-events-w5)).
+  If your CI skips drafts, start it on `ready_for_review` too, or the bot can approve code
+  that CI never tested. Do not use the new caller while your pins are at v0.4.1 or
+  older, or W5 can lose runs. With the `opencode` runtime, v0.4.0 and newer need a model
+  and its provider, see
   [OpenCode runtime notes](#opencode-runtime-notes).
 - **Upgrading from v0.2.1 or older:** do these three steps in one pull request.
-  1. Copy the W2, W3 and W4 callers of your set again. Those from v0.2.1 and
-     earlier skip every PR without `ai-pr`, whatever `[pr_admission]` says.
-  2. Add `actions: read` to the job `permissions:` of your W5 caller
-     (`ci-review-gate.yml`), and of any W2–W4 caller you did not copy. From v0.3.0
+  1. Copy the W2–W5 callers of your set again, and put your own changes back, such as
+     the name of your CI workflow in W5 (`ci-review-gate.yml`). The W2–W4 callers from
+     v0.2.1 and earlier skip every PR without `ai-pr`, whatever `[pr_admission]` says.
+  2. Add `actions: read` to the job `permissions:` of any W2–W5 caller you did not copy. From v0.3.0
      the reusable workflows request it ([what it exposes](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/docs/threat-model.md#what-actions-read-exposes)).
      GitHub does not start a run whose caller grants less: it ends as
-     `startup_failure`, without any job. Dependabot does not add the line. In that
-     W5 caller, also set `cancel-in-progress: false`.
+     `startup_failure`, without any job. Dependabot does not add the line.
   3. Set both pins to the same release commit in every file, also in those you
      just copied.
 - Pin **release SHAs** (tagged `vX.Y.Z`), never branches — refs must be

@@ -379,8 +379,8 @@ def test_the_last_step_starts_the_loop(name: str, repo: Path) -> None:
     has_poller = name in ("full-linear", "full-jira")
     assert ("that is not started" in plan["after_merge"]) == has_poller
     assert ("run issue-to-pr.yml by hand" in plan["after_merge"]) == has_poller
-    # In review-only, W2 starts by itself when a draft is marked ready.
-    assert ("a draft" in plan["after_merge"]) == (name != "review-only")
+    # With W5, that also starts the review. In review-only, `ai-pr` alone does.
+    assert ("or when a draft is marked ready" in plan["after_merge"]) == (name != "review-only")
     code, out, _ = _run(*SET_UPS[name])
     assert code == 0
     last_step = out[out.index("After the files are merged") :].splitlines()[0]

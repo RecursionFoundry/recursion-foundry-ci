@@ -567,13 +567,12 @@ def model(caller: str, *fixes: Fix, **options: Any) -> Model:
 def test_every_caller_lets_a_running_fix_end(path: Any) -> None:
     (job,) = _load_yaml_if_available(path)["jobs"].values()
     # Not `queue: max`: actionlint and older GitHub Enterprise Servers do not know it.
-    branches = ["github.event.workflow_run.head_branch", "github.event.pull_request.head.ref"]
-    if path.parent != WORKFLOWS_DIR:
-        # The examples follow with the release that their pins can point to.
-        branches.pop()
     # A draft that is marked ready waits for the same branch as the end of CI.
-    group = f"ci-review-gate-${{{{ {' || '.join(branches)} }}}}"
-    assert job["concurrency"] == {"group": group, "cancel-in-progress": False}
+    assert job["concurrency"] == {
+        "group": "ci-review-gate-${{ github.event.workflow_run.head_branch"
+        " || github.event.pull_request.head.ref }}",
+        "cancel-in-progress": False,
+    }
 
 
 def test_the_model_knows_every_step_it_acts_on() -> None:

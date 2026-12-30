@@ -967,8 +967,8 @@ def _after_merge(options: Options) -> str:
     if options.mode == "review-only":
         return text
     text += (
-        " The review starts when CI has run again, also after a draft is marked ready. To start "
-        f"it at once, also add `{labels.review_requested}`."
+        " The review starts when CI has run again, or when a draft is marked ready. To start it "
+        f"at once, also add `{labels.review_requested}`."
     )
     text += (
         " But if its checks have failed, run CI again instead: then the worker fixes them first."

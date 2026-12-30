@@ -2580,21 +2580,6 @@ def test_consumer_caller_templates_mirror_dogfood_caller_contracts() -> None:
                     trigger = _workflow_on(dogfood)["pull_request_target"]
                     trigger["types"] = _workflow_on(doc)["pull_request_target"]["types"]
 
-            if name == "ci-review-gate.yml":
-                # REC-136 and REC-138: the reusable workflow of v0.4.1, which the examples pin,
-                # loses runs without `cancel-in-progress`, and skips `ready_for_review`. Such a
-                # run would only cancel a CI fix.
-                (e_job,) = doc["jobs"].values()
-                (d_job,) = dogfood["jobs"].values()
-                del _workflow_on(dogfood)["pull_request"]
-                d_job["if"] = (
-                    "github.event.workflow_run.event == 'pull_request' && "
-                    "github.event.workflow_run.head_repository.full_name == github.repository"
-                )
-                cancel = e_job["concurrency"]["cancel-in-progress"]
-                group = "ci-review-gate-${{ github.event.workflow_run.head_branch }}"
-                d_job["concurrency"] = {"group": group, "cancel-in-progress": cancel}
-
             assert doc.get("name") == dogfood.get("name")
             assert _workflow_on(doc) == _workflow_on(dogfood)
             assert doc.get("permissions") == dogfood.get("permissions")
