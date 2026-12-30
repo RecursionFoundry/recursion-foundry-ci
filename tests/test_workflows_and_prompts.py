@@ -2581,7 +2581,7 @@ def test_consumer_caller_templates_mirror_dogfood_caller_contracts() -> None:
                     trigger["types"] = _workflow_on(doc)["pull_request_target"]["types"]
 
             if name == "ci-review-gate.yml":
-                # REC-136 and REC-138: the reusable workflow of v0.4.0, which the examples pin,
+                # REC-136 and REC-138: the reusable workflow of v0.4.1, which the examples pin,
                 # loses runs without `cancel-in-progress`, and skips `ready_for_review`. Such a
                 # run would only cancel a CI fix.
                 (e_job,) = doc["jobs"].values()

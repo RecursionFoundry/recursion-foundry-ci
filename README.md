@@ -704,7 +704,7 @@ reusable workflow** form: every workflow now also ships as a
    public filenames (`tracker-intake-poll.yml` dispatches `issue-to-pr.yml` by
    name; W5's `workflow_run` filter must match your CI workflow's `name:`).
 2. Pin **both** the `uses: …reusable-*.yml@<SHA>` ref and the
-   `with: control-plane-ref: <SHA>` input to the same release SHA, v0.3.0 or
+   `with: control-plane-ref: <SHA>` input to the same release SHA, v0.4.1 or
    newer. The templates already pin a release. Do **not** copy `github.sha` or `github.event.repository.default_branch` from this
    repository's own dogfood callers — cross-repo those contexts resolve against
    *your* repository, not the upstream foundry.
@@ -723,7 +723,11 @@ reusable workflow** form: every workflow now also ships as a
   two in the Dependabot PR (one line per workflow), or use a Renovate
   `customManagers` regex that manages the pair together. Until both are equal, the
   engine and the agent step stay at the old release, often without an error.
-- **Upgrading from v0.3.0:** set both pins in every file. The callers need no other
+- **Upgrading from v0.4.0 or older: do it now.** v0.4.1 closes a
+  [security hole](https://github.com/RecursionFoundry/recursion-foundry-ci/security/advisories/GHSA-rp94-63v8-7fhj).
+  Its [notes](https://github.com/RecursionFoundry/recursion-foundry-ci/releases/tag/v0.4.1) have a
+  command that sets both pins, a check, and what you may notice.
+- **Upgrading from v0.4.0 or v0.3.0:** set both pins in every file. The callers need no other
   change. With the `opencode` runtime, v0.4.0 and newer need a model and its provider,
   see [OpenCode runtime notes](#opencode-runtime-notes).
 - **Upgrading from v0.2.1 or older:** do these three steps in one pull request.
