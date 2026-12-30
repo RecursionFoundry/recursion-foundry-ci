@@ -18,14 +18,10 @@
 #   path = ".gitleaks.toml"
 
 title = "recursion-foundry-ci gitleaks config"
-description = "All default rules, with exemptions for the example file and three invented test values."
+description = "All default rules, with exemptions for three invented test values."
 
 [extend]
 useDefault = true
-
-[[allowlists]]
-description = "Ignore example configuration templates containing placeholder values."
-paths = ['''^\.agentic-ci\.example\.toml$''']
 
 # Three invented values in tests look like secrets. Each one is exempt only from
 # the rule that reports it, only in its file and only with its pattern. Any other
