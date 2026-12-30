@@ -787,7 +787,7 @@ def test_reviewer_security_rules_cover_description_as_requirements(read_text: An
 def test_reviewer_knows_which_files_are_not_from_the_pr(folder: Path) -> None:
     """run-agent replaces or removes them: they are no changes of the PR."""
     names = [".opencode/", ".claude/", ".agents/", ".codex/", ".mcp.json", ".npmrc"]
-    names += ["opencode.json", "tsconfig.json"]
+    names += ["opencode.json", "tsconfig.json", "package.json", "node_modules/"]
     text = (folder / "w2-review.md").read_text(encoding="utf-8")
     rule = ["are not the PR's", "`git show HEAD:<path>`", "do not report the difference"]
     assert _lines_with(text, *(f"`{name}`" for name in names), *rule)

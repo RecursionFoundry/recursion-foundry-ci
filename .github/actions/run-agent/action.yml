@@ -39,7 +39,8 @@ inputs:
   working-directory:
     description: >-
       Directory where the agent executes (e.g., repository root or isolated PR
-      worktree path).
+      worktree path). For a review, it must be the root of the PR's checkout, and
+      nothing in the folders above it may come from a PR.
     default: '.'
   config-path:
     description: >-
@@ -321,7 +322,7 @@ runs:
           # registry=/script-shell= is a pre-agent code-execution channel for the
           # npx fallback. Remove it; npm config env-var VALUES (set at invocation)
           # outrank any project config as a second layer.
-          rm -f "$WORK_DIR/.npmrc"
+          rm -rf "$WORK_DIR/.npmrc"
         else
           echo "Working directory is the control plane; skipping untrusted config deletion."
         fi
@@ -646,18 +647,24 @@ runs:
 
         PROMPT_CONTENT="$(cat "$RF_CI_PROMPT_FILE")"
 
-        # OpenCode is a Bun program, and Bun applies the tsconfig.json of the current
-        # folder to OpenCode's own imports: `paths` in it can make OpenCode run a file
-        # from the PR. So a reviewer starts with an empty one. Deleting it is not enough,
-        # because Bun then takes jsconfig.json, or a tsconfig.json from a parent folder.
+        # OpenCode is a Bun program. When it imports something, Bun also looks in the
+        # tsconfig.json, package.json and node_modules of the current folder, and OpenCode
+        # runs what Bun finds there. So a reviewer starts without those of the PR. The two
+        # files need a placeholder: without one, Bun takes jsconfig.json, or the file of a
+        # parent folder.
         if [ "$RF_CI_AGENT" = "reviewer" ] && ! [ . -ef "$RF_CI_CONTROL_PLANE_DIR" ]; then
-          PR_TSCONFIG="$(mktemp -d)"
-          if [ -e tsconfig.json ] || [ -L tsconfig.json ]; then
-            mv tsconfig.json "$PR_TSCONFIG/"
-          fi
-          # Another attempt in this job may need it for the setup command.
-          trap 'rm -rf tsconfig.json; mv "$PR_TSCONFIG"/* . 2>/dev/null || true' EXIT
-          printf '%s\n' '// Placeholder for this review, not from the PR. If the PR has this file: git show HEAD:tsconfig.json' '{}' > tsconfig.json
+          # Next to the checkout, so that moving a large node_modules takes no time.
+          PR_FILES="$(mktemp -d -p .. 2>/dev/null || mktemp -d)"
+          for name in tsconfig.json package.json node_modules; do
+            if [ -e "$name" ] || [ -L "$name" ]; then
+              mv "$name" "$PR_FILES/"
+            fi
+          done
+          # A later step of the job may need them.
+          trap 'rm -rf tsconfig.json package.json node_modules; { mv "$PR_FILES"/* .; rmdir "$PR_FILES"; } 2>/dev/null || true' EXIT
+          for name in tsconfig.json package.json; do
+            echo "{\"//\": \"Placeholder for this review, not from the PR. If the PR has this file: git show HEAD:$name\"}" > "$name"
+          done
         fi
 
         case "$RF_CI_RUNTIME" in
@@ -669,12 +676,13 @@ runs:
             ARGS+=("$PROMPT_CONTENT")
             OPENCODE=opencode
             if [ "$(opencode --version 2>/dev/null || true)" != "opencode v${OPENCODE_VERSION}" ]; then
-              # npx only installs it and prints its path, in an empty folder: in the
+              # npx only installs it and prints its path, in a new folder: in the
               # worktree, npx prefers a package in the PR's node_modules to the registry.
+              # Without the package.json, npm also uses the folders above, such as /tmp.
               # Started by npx, OpenCode would also pass npx's settings on to the agent.
               # Only USERCONFIG is redirected (setting GLOBALCONFIG to the same file
               # makes npm abort with "double-loading config").
-              OPENCODE="$(cd "$(mktemp -d)" && timeout -k 30s "${RF_CI_TIMEOUT_MINUTES}m" env \
+              OPENCODE="$(cd "$(mktemp -d)" && echo '{}' > package.json && timeout -k 30s "${RF_CI_TIMEOUT_MINUTES}m" env \
                 NPM_CONFIG_USERCONFIG=/dev/null \
                 NPM_CONFIG_REGISTRY="${NPM_REGISTRY_URL}" \
                 npx --yes --package "@opencode/cli@${OPENCODE_VERSION}" -c 'command -v opencode')"

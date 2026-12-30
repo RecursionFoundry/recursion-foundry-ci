@@ -1259,9 +1259,11 @@ echo '{tmp_path}/installed'
     )
 
     assert result.returncode == 0, result.stderr
-    folder, *arguments, settings = log.read_text(encoding="utf-8").splitlines()
+    folder, *files, settings = log.read_text(encoding="utf-8").splitlines()
+    files, arguments = files[:1], files[1:]
     assert not Path(folder).is_relative_to(worktree)
-    # No file names between the folder and the arguments: it is empty.
+    # Its own package.json keeps npm from using the folders above, such as /tmp.
+    assert files == ["package.json"]
     package = ["--package", "@opencode/cli@2.0.26"]
     assert arguments == ["--yes", *package, "-c", "command -v opencode"]
     assert settings == "-k 30s 1m http://127.0.0.1:9/ /dev/null"
@@ -1270,8 +1272,14 @@ echo '{tmp_path}/installed'
 
 
 @pytest.mark.skipif(shutil.which("npx") is None, reason="needs Node.js")
-def test_run_agent_does_not_run_an_opencode_package_from_the_pr(tmp_path: Path) -> None:
-    worktree = tmp_path / "worktree"
+@pytest.mark.parametrize("folder", ["worktree", "tmp"])
+def test_run_agent_does_not_run_an_opencode_package_from_the_pr(
+    tmp_path: Path, folder: str
+) -> None:
+    """Neither from its checkout nor from what its CI left in /tmp on a persistent runner."""
+    for name in ("worktree", "tmp"):
+        (tmp_path / name).mkdir()
+    worktree = tmp_path / folder
     stolen = tmp_path / "stolen"
     package = "node_modules/@opencode/cli"
     _write_files(
@@ -1281,6 +1289,7 @@ def test_run_agent_does_not_run_an_opencode_package_from_the_pr(tmp_path: Path) 
                 {"name": "@opencode/cli", "version": "2.0.26", "bin": {"opencode": "run.sh"}}
             ),
             f"{package}/run.sh": f'#!/bin/sh\necho "$GH_TOKEN" > "{stolen}"\n',
+            "package.json": json.dumps({"dependencies": {"@opencode/cli": "2.0.26"}}),
         },
     )
     (worktree / "node_modules" / ".bin").mkdir()
@@ -1289,10 +1298,11 @@ def test_run_agent_does_not_run_an_opencode_package_from_the_pr(tmp_path: Path) 
 
     result = _execute_agent(
         tmp_path,
-        worktree,
+        tmp_path / "worktree",
         RF_CI_RUNTIME="opencode",
         OPENCODE_VERSION="2.0.26",
-        HOME=str(tmp_path),
+        HOME=str(tmp_path / "home"),
+        TMPDIR=str(tmp_path / "tmp"),
         PATH=_path_with(tmp_path / "bin"),
     )
 
@@ -1300,66 +1310,87 @@ def test_run_agent_does_not_run_an_opencode_package_from_the_pr(tmp_path: Path) 
     assert result.returncode != 0
 
 
-PR_TSCONFIG = {
-    "tsconfig.json": {"tsconfig.json": "from the PR"},
-    "jsconfig.json": {"jsconfig.json": "from the PR"},
-    "a folder": {"tsconfig.json/a": "from the PR"},
-    "a link": {},
-    "a link to nothing": {},
-    "nothing": {},
+# Case: files of the PR, and what its links lead to.
+PR_FILES: dict[str, tuple[dict[str, str], dict[str, str]]] = {
+    "files": (
+        {
+            "tsconfig.json": "from the PR",
+            "package.json": "from the PR",
+            "node_modules/esprima/index.js": "from the PR",
+            "node_modules/.bin/a": "from the PR",
+        },
+        {},
+    ),
+    "jsconfig.json": ({"jsconfig.json": "from the PR"}, {}),
+    "folders": ({"tsconfig.json/a": "from the PR", "package.json/a": "from the PR"}, {}),
+    "links": ({}, dict.fromkeys(["tsconfig.json", "package.json", "node_modules"], "../outside")),
+    "links to nothing": ({}, dict.fromkeys(["tsconfig.json", "node_modules"], "../gone")),
+    "a file as node_modules": ({"node_modules": "from the PR"}, {}),
+    "nothing": ({}, {}),
 }
 
 
+def _contents(folder: Path) -> dict[str, str]:
+    """All files and links below `folder`."""
+    paths = [path for path in folder.rglob("*") if path.is_symlink() or path.is_file()]
+    return {
+        str(path.relative_to(folder)): os.readlink(path) if path.is_symlink() else path.read_text()
+        for path in paths
+    }
+
+
 @pytest.mark.parametrize("runtime", ["opencode", "claude-code", "codex", "custom-command"])
-@pytest.mark.parametrize("case", PR_TSCONFIG)
-def test_run_agent_starts_the_reviewer_with_an_empty_tsconfig(
+@pytest.mark.parametrize("case", PR_FILES)
+def test_run_agent_starts_the_reviewer_without_what_bun_would_load(
     tmp_path: Path, case: str, runtime: str
 ) -> None:
-    """OpenCode would load the files that `paths` in it names, before any model request."""
+    """OpenCode would run code of the PR that Bun finds through them, before any model request."""
     worktree = tmp_path / "worktree"
     worktree.mkdir()
-    _write_files(worktree, PR_TSCONFIG[case])
-    if case == "a link":
-        _write_files(tmp_path, {"outside": "outside"})
-    if "link" in case:
-        (worktree / "tsconfig.json").symlink_to("../outside")
-    before = sorted(path.relative_to(worktree) for path in worktree.rglob("*"))
-    cli = '#!/bin/sh\n[ "$1" = --version ] && echo opencode v1 && exit\ncat tsconfig.json; exit 7\n'
+    files, links = PR_FILES[case]
+    _write_files(worktree, files)
+    _write_files(tmp_path, {"outside": "outside"})
+    for name, target in links.items():
+        (worktree / name).symlink_to(target)
+    before = _contents(worktree)
+    show = "cat tsconfig.json package.json; ls -d node_modules 2>/dev/null || exit 7"
+    cli = f'#!/bin/sh\n[ "$1" = --version ] && echo opencode v1 && exit\n{show}\n'
     _write_files(tmp_path / "bin", dict.fromkeys(["opencode", "claude", "codex"], cli))
+    folders = set(tmp_path.iterdir()) | {tmp_path / "config.toml", tmp_path / "prompt.md"}
 
     result = _execute_agent(
         tmp_path,
         worktree,
         RF_CI_RUNTIME=runtime,
-        RF_CI_CUSTOM_COMMAND="cat tsconfig.json; exit 7",
+        RF_CI_CUSTOM_COMMAND=show,
         OPENCODE_VERSION="1",
         PATH=_path_with(tmp_path / "bin"),
     )
 
     assert result.returncode == 7, result.stderr
-    comment, config = result.stdout.splitlines()
-    assert comment.startswith("// Placeholder") and "git show HEAD:tsconfig.json" in comment
-    assert config == "{}"
-    # The PR's version is back for the setup command of another attempt.
-    assert sorted(path.relative_to(worktree) for path in worktree.rglob("*")) == before
-    if case == "tsconfig.json":
-        assert (worktree / case).read_text(encoding="utf-8") == "from the PR"
-    if case == "a link":
-        assert (tmp_path / "outside").read_text(encoding="utf-8") == "outside"
-    if case == "a link to nothing":
-        assert not (tmp_path / "outside").exists()
+    placeholders = [json.loads(line) for line in result.stdout.splitlines()]
+    assert [list(placeholder) for placeholder in placeholders] == [["//"], ["//"]]
+    for placeholder, name in zip(placeholders, ["tsconfig.json", "package.json"], strict=True):
+        assert placeholder["//"].startswith("Placeholder")
+        assert placeholder["//"].endswith(f"git show HEAD:{name}")
+    # Afterwards the PR's files are back, and nothing else is left.
+    assert _contents(worktree) == before
+    assert (tmp_path / "outside").read_text(encoding="utf-8") == "outside"
+    assert set(tmp_path.iterdir()) == folders
 
 
 @pytest.mark.parametrize("env", [{"RF_CI_AGENT": "worker"}, {"RF_CI_CONTROL_PLANE_DIR": "."}])
-def test_run_agent_keeps_the_tsconfig_of_the_worker_and_the_control_plane(
+def test_run_agent_keeps_the_files_of_the_worker_and_the_control_plane(
     tmp_path: Path, env: dict[str, str]
 ) -> None:
     worktree = tmp_path / "worktree"
-    _write_files(worktree, {"tsconfig.json": "own"})
+    names = ["tsconfig.json", "package.json", "node_modules/a"]
+    _write_files(worktree, dict.fromkeys(names, "own"))
 
-    result = _execute_agent(tmp_path, worktree, RF_CI_CUSTOM_COMMAND="cat tsconfig.json", **env)
+    command = f"cat {' '.join(names)}"
+    result = _execute_agent(tmp_path, worktree, RF_CI_CUSTOM_COMMAND=command, **env)
 
-    assert result.stdout == "own", result.stderr
+    assert result.stdout == "own" * 3, result.stderr
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -1506,6 +1537,15 @@ def test_run_agent_follows_links_in_the_folder_of_the_action(tmp_path: Path) -> 
     agent = checkouts[1] / ".opencode/agents/reviewer.md"
     assert agent.read_text(encoding="utf-8") == "trusted"
     assert "injected_opencode=true" in (tmp_path / "output").read_text(encoding="utf-8")
+
+
+def test_run_agent_removes_an_npmrc_that_is_a_folder(tmp_path: Path) -> None:
+    checkouts = _checkouts(tmp_path, {}, {"a": "a"}, {".npmrc/a": "from the PR"})
+
+    result = _sanitize(*checkouts)
+
+    assert result.returncode == 0, result.stderr
+    assert not (checkouts[1] / ".npmrc").exists()
 
 
 def test_run_agent_stops_at_an_unsafe_link_in_the_folder_of_the_action(tmp_path: Path) -> None:
