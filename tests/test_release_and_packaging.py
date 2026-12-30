@@ -28,6 +28,7 @@ from pathlib import Path
 
 import pytest
 
+from recursion_foundry_ci.init import OPENCODE_FILES
 from recursion_foundry_ci.prompts import (
     PromptResolutionError,
     bundled_prompt_names,
@@ -601,9 +602,15 @@ def test_release_smoke_test_runs_for_real_when_uv_is_available() -> None:
             f"recursion_foundry_ci/caller_templates/{path.relative_to(examples).as_posix()}"
             for path in examples.glob("*/*")
         }
+        expected |= {
+            f"recursion_foundry_ci/{name.removeprefix('.')}"
+            for name in OPENCODE_FILES
+            if name.endswith(".md")
+        }
         (sdist,) = (tmp / "dist").glob("*.tar.gz")
         with zipfile.ZipFile(wheels[0]) as wheel, tarfile.open(sdist) as source:
-            assert {n for n in wheel.namelist() if "/caller_templates/" in n} == expected
+            folders = ("/caller_templates/", "/opencode/")
+            assert {n for n in wheel.namelist() if any(f in n for f in folders)} == expected
             in_sdist = {m.name.split("/src/", 1)[-1] for m in source if m.isfile()}
         assert expected <= in_sdist
         target = tmp / "target"

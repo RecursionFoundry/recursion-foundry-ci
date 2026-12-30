@@ -25,7 +25,8 @@ from recursion_foundry_ci.config import (
 )
 from recursion_foundry_ci.github import GitHubAPIError, GitHubClient, UrllibGitHubClient
 from recursion_foundry_ci.hitl import HitlContext, HitlError, create_hitl_backend
-from recursion_foundry_ci.init import MODES, TRACKERS, InitError, run_init
+from recursion_foundry_ci.init import MODES, TRACKERS, InitError
+from recursion_foundry_ci.init_apply import run_init
 from recursion_foundry_ci.jira import JiraAPIError
 from recursion_foundry_ci.linear import LinearAPIError
 from recursion_foundry_ci.markers import MARKER_PROTECTED_PATHS_FLAGGED
@@ -356,31 +357,42 @@ def _build_parser() -> argparse.ArgumentParser:
     # init
     p_init = sub.add_parser(
         "init",
-        help="Plan a set-up in this repository, and write its config and workflow files.",
+        help="Set up the loop in this repository.",
         description=(
-            "Writes .agentic-ci.toml and the workflow files, and lists what to set up on GitHub. "
-            "It changes nothing on GitHub and never replaces a file. While a question is open, it "
-            "writes nothing."
+            "In a terminal, asks what it needs to know, shows what it will do, and does it if you "
+            "agree: creates the GitHub Apps, labels, variables and secrets, and writes "
+            ".agentic-ci.toml, the workflow files, and agents that an .opencode folder lacks. "
+            "Without a terminal, or with --json or --dry-run, it asks nothing and changes nothing "
+            "on GitHub: it writes the files once every question is answered with an option. It "
+            "never replaces anything, and never commits."
         ),
         epilog=(
-            "Exit codes: 0 the plan is complete, 1 error, 2 wrong usage, 3 there are open "
-            "questions. Set LINEAR_API_KEY, or JIRA_EMAIL and JIRA_API_TOKEN, to look up the "
-            "worker account and the states."
+            "Exit codes: 0 done, or the plan is complete, 1 error, or you did not agree, 2 wrong "
+            "usage, 3 there are open questions and nothing was changed, 130 interrupted. After an "
+            "error, run it again: it goes on where it stopped. Set LINEAR_API_KEY, or JIRA_EMAIL "
+            "and JIRA_API_TOKEN, to look up the worker account and the states."
         ),
     )
-    p_init.add_argument("--dry-run", action="store_true", help="Show the plan. Write nothing.")
-    p_init.add_argument("--json", action="store_true", help="Print the plan as JSON.")
+    change = p_init.add_mutually_exclusive_group()
+    change.add_argument("--dry-run", action="store_true", help="Show the plan. Write nothing.")
+    change.add_argument(
+        "--apply",
+        action="store_true",
+        help="Change GitHub without asking. Waits up to 30 minutes while a person creates each App "
+        "in the browser. Secrets are left as commands for a person.",
+    )
+    p_init.add_argument("--json", action="store_true", help="Print JSON. Progress goes to stderr.")
     p_init.add_argument(
         "--mode",
         choices=list(MODES),
-        default="review-only",
-        help="What the loop does (default: review-only).",
+        default="",
+        help="What the loop does (default: as the files that are there, or else review-only).",
     )
     p_init.add_argument(
         "--tracker",
         choices=list(TRACKERS),
-        default="github",
-        help="Where the issues are, for --mode full (default: github).",
+        default="",
+        help="Where the issues are, for --mode full (default: as the config, or else github).",
     )
     p_init.add_argument(
         "--check",
@@ -419,6 +431,14 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=sorted(VALID_HITL_BACKENDS),
         default="",
         help="Where the loop asks questions and sends notices.",
+    )
+    p_init.add_argument(
+        "--variable",
+        action="append",
+        default=[],
+        metavar="NAME=VALUE",
+        help="Value of an Actions variable, such as LLM_BASE_URL or REVIEWER_MODEL. Never a "
+        "secret. Repeat it for more.",
     )
 
     # 2. preflight-issue
@@ -1065,7 +1085,7 @@ def run_cli(
             if isinstance(out, io.TextIOWrapper):
                 # On Windows, a pipe or file may not take every character of a check's name.
                 out.reconfigure(errors="backslashreplace")
-            return run_init(args, out)
+            return run_init(args, inp, out, err)
 
         config = _load_or_default_config(args.config)
 

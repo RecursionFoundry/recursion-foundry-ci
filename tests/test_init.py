@@ -64,6 +64,7 @@ class FakeGitHub:
         self.disabled: list[str] = []
         self.variables: list[str] = []
         self.secrets: list[str] = []
+        self.labels: list[str] = []
         self.error = ""
 
     def __call__(self, args: list[str], stdin: str) -> subprocess.CompletedProcess[str]:
@@ -75,6 +76,13 @@ class FakeGitHub:
         elif args[:2] == ["api", "repos/acme/widgets/actions/workflows"]:
             assert "--paginate" in args
             out = "".join(f"{WORKFLOWS}/{name}\n" for name in self.disabled)
+        elif args[:2] == ["api", "repos/acme/widgets/labels?per_page=100"]:
+            assert "--paginate" in args
+            out = "".join(f"{name}\n" for name in self.labels)
+        elif args[1].startswith("repos/acme/widgets/actions/organization-"):
+            out = ""
+        elif args[0] == "api" and args[1].startswith(("apps/", "repos/acme/widgets/actions/var")):
+            return subprocess.CompletedProcess(args, 1, "", "gh: Not Found (HTTP 404)")
         elif args[:2] in (["variable", "list"], ["secret", "list"]):
             names = self.variables if args[0] == "variable" else self.secrets
             out = json.dumps([{"name": name} for name in names])
@@ -396,6 +404,7 @@ def test_json_format(repo: Path) -> None:
         "status",
         "questions",
         "next_command",
+        "applied",
         "written",
         "repository",
         "directory",
@@ -413,6 +422,7 @@ def test_json_format(repo: Path) -> None:
         "secrets",
         "repository_settings",
         "after_merge",
+        "left",
         "notes",
     ]
     assert plan["directory"] == str(repo.resolve())
@@ -424,8 +434,10 @@ def test_json_format(repo: Path) -> None:
         ],
         "unresolved": [],
     }
-    assert set(plan["apps"][0]) == {"role", "login", "permissions", "has_settings"}
-    assert set(plan["labels"][0]) == {"name", "where", "color", "description"}
+    app = {"role", "login", "permissions", "has_settings", "can_create"}
+    assert set(plan["apps"][0]) == app
+    assert set(plan["labels"][0]) == {"name", "where", "color", "description", "exists"}
+    assert set(plan["left"][0]) == {"kind", "name", "text", "command", "url"}
     assert set(plan["variables"][0]) == {"name", "purpose", "is_set"}
     assert set(plan["secrets"][0]) == {"name", "purpose", "is_set"}
     assert set(plan["repository_settings"][0]) == {"id", "text", "url"}
@@ -484,7 +496,11 @@ def test_every_option_is_a_field_and_every_question_an_option(repo: Path) -> Non
         patch.setattr("sys.stdout", out)
         assert run_cli(["init", "--help"]) == 0
     options = set(re.findall(r"^  (--[a-z-]+)", out.getvalue(), re.M))
-    assert options == {init._option(f.name) for f in fields(Options)} | {"--json", "--dry-run"}
+    assert options == {init._option(f.name) for f in fields(Options)} | {
+        "--json",
+        "--dry-run",
+        "--apply",
+    }
 
 
 def _with_jobs(*jobs: str) -> str:
@@ -859,7 +875,7 @@ def test_what_github_knows(repo: Path, github: FakeGitHub) -> None:
     assert "organizations/acme/settings/apps" in plan["questions"][0]["text"]
     # A command for them would replace a value that works.
     out = _run("--dry-run")[1]
-    assert "REVIEWER_APP_PRIVATE_KEY is set already" in out
+    assert "There already: REVIEWER_APP_CLIENT_ID, REVIEWER_APP_PRIVATE_KEY\n" in out
     assert "gh secret set LLM_API_KEY" in out and "set REVIEWER_APP" not in out
 
     assert plan["notes"][0].startswith("PRs from forks are never reviewed")
@@ -892,7 +908,7 @@ def test_fork(repo: Path, github: FakeGitHub) -> None:
 
 def test_each_app_has_its_own_key_file(repo: Path) -> None:
     out = _run("--dry-run", *SET_UPS["standalone-review"])[1]
-    assert "Variables. The commands ask for the value\n" in out
+    assert "Variables. A command without a value asks for it\n" in out
     assert "Secrets. The commands ask for the value, unless they read a file\n" in out
     files = dict(re.findall(r"gh secret set (\w+)_APP_PRIVATE_KEY .* < (\S+)", out))
     assert files == {
@@ -906,7 +922,7 @@ def test_without_github(
     repo: Path, github: FakeGitHub, monkeypatch: pytest.MonkeyPatch, installed: bool
 ) -> None:
     if installed:
-        github.error = "not logged in\nTry: gh auth login"
+        github.error = "not logged in\nTry: gh auth login."
     else:
 
         def missing(args: list[str], stdin: str) -> None:
@@ -918,6 +934,7 @@ def test_without_github(
     plan = _plan(*REVIEWER, "--default-branch", "main")
     assert (plan["default_branch"], plan["secrets"][0]["is_set"]) == ("main", None)
     (note,) = (note for note in plan["notes"] if "Could not ask GitHub" in note)
+    assert ".. " not in note
     assert "disabled" in note and "public" in note
     # It may also be private.
     assert "paid plan" in plan["repository_settings"][-1]["text"]
@@ -1035,26 +1052,130 @@ def test_sparse_checkout(repo: Path) -> None:
     assert _run(*REVIEWER)[0] == 0
 
 
-def test_own_opencode_folder(repo: Path) -> None:
-    """It replaces the built-in one, except for the template, which `run-agent` falls back to."""
-    reviewer, skill, worker = "agents/reviewer.md", "skills/pr-review/SKILL.md", "agents/worker.md"
+REVIEWER_FILES = {".opencode/agents/reviewer.md", ".opencode/skills/pr-review/SKILL.md"}
+WORKER_FILES = {".opencode/agents/worker.md", ".opencode/skills/batch-fix/SKILL.md"}
 
-    def lacking(name: str) -> set[str]:
-        text = "".join(note for note in _plan(*SET_UPS[name])["notes"] if ".opencode" in note)
-        return {file for file in (reviewer, skill, worker, "template") if file in text}
 
-    assert lacking("full-github") == set()
+@pytest.mark.parametrize(
+    ("commands", "review_only", "with_fixes"),
+    [
+        (":", set(), set()),
+        # It is only for the user's own OpenCode, so the loop never sees it.
+        ("mkdir .opencode", set(), set()),
+        ("mkdir .opencode; touch .opencode/x; git add .", REVIEWER_FILES, WORKER_FILES),
+        (
+            'mkdir .opencode; echo \'{"provider": {"litellm": 0}}\' > $0',
+            REVIEWER_FILES,
+            WORKER_FILES,
+        ),
+        ("COPY; git add .", set(), set()),
+        # On the way back to the built-in folder.
+        ("COPY; git add .; rm -r .opencode", set(), set()),
+        # Whatever the user has, it is not in the way.
+        ("COPY; for f in .opencode/*/*.md .opencode/*/*/*.md; do echo > $f; done", set(), set()),
+        ("COPY; rm -r .opencode/skills", {".opencode/skills/pr-review/SKILL.md"}, set()),
+        (
+            "COPY; echo > .opencode/skills/batch-fix/SKILL.md; rm .opencode/agents/worker.md",
+            set(),
+            {".opencode/agents/worker.md"},
+        ),
+        ("touch .opencode; git add .", set(), set()),
+        # `run-agent` follows links to files of the repository.
+        ("COPY; mv .opencode/skills mine; ln -s ../mine .opencode/skills", set(), set()),
+        ("COPY; mv .opencode mine; ln -s mine .opencode", set(), set()),
+        ("COPY; cd .opencode/agents; mv reviewer.md ..; ln -s ../reviewer.md .", set(), set()),
+    ],
+)
+def test_what_the_opencode_folder_lacks(
+    repo: Path, commands: str, review_only: set[str], with_fixes: set[str]
+) -> None:
+    """It replaces the built-in one as a whole, except for the template."""
+    commands = commands.replace("COPY", f"cp -r {shlex.quote(str(ROOT / '.opencode'))} .")
+    subprocess.run(["bash", "-ec", commands, init.OPENCODE_TEMPLATE], check=True)
+    before = _tree(repo)
+    for name, expected in (
+        ("review-only", review_only),
+        ("standalone-review", review_only | with_fixes),
+    ):
+        files = {file["path"]: file for file in _plan(*SET_UPS[name])["files"]}
+        new = {path for path in files if path != CONFIG and WORKFLOWS not in path}
+        assert new == expected
+        for path in new:
+            content = (ROOT / path).read_text(encoding="utf-8")
+            assert files[path] == {"path": path, "action": "create", "content": content}
+    assert _tree(repo) == before
+
+
+@pytest.mark.parametrize(
+    ("commands", "blocks"),
+    [
+        ("mkdir -p .opencode mine; ln -s ../mine .opencode/agents", ".opencode/agents"),
+        (
+            "COPY; mv .opencode/agents ../mine; ln -s ../../mine .opencode/agents",
+            ".opencode/agents",
+        ),
+        ("mkdir -p .opencode; ln -s ../nowhere .opencode/agents", ".opencode/agents"),
+        ('COPY; mv .opencode/agents mine; ln -s "$PWD/mine" .opencode/agents', ".opencode/agents"),
+        ('COPY; mv .opencode mine; ln -s "$PWD/mine" .opencode', ".opencode"),
+        (
+            'COPY; cd .opencode/agents; mv reviewer.md ..; ln -s "$PWD/../reviewer.md" .',
+            ".opencode/agents/reviewer.md",
+        ),
+        ("mkdir -p .opencode; touch .opencode/agents", ".opencode/agents"),
+    ],
+)
+def test_opencode_folder_with_a_link(repo: Path, commands: str, blocks: str) -> None:
+    """Init writes nothing behind a link, and `run-agent` stops at one to elsewhere."""
+    commands = commands.replace("COPY", f"cp -r {shlex.quote(str(ROOT / '.opencode'))} .")
+    subprocess.run(["bash", "-ec", commands], check=True)
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "one")
+    before = _tree(repo.parent)
+    error = _error(*REVIEWER)
+    reason = "a file, not a folder" if "touch" in commands else "a symbolic link, and init writes"
+    assert f"\n  {blocks}: is {reason}" in error and _tree(repo.parent) == before
+    (command,) = (line for line in error.splitlines() if "git rm" in line)
+    assert command.endswith(f"git rm {blocks}")
+    subprocess.run(command, shell=True, check=True, capture_output=True)
+    assert _run(*REVIEWER)[0] == 0
+
+
+@pytest.mark.parametrize(
+    ("template", "expected"),
+    [
+        ('{"provider": {"a": {}}, "providers": {"b": {}}}', ("a", "b")),
+        ('{"providers": {"a": {}, "b": {}}, "disabled_providers": ["a"]}', ("b",)),
+        ('{"providers": {"a": {}}, "enabled_providers": ["c"]}', ("c",)),
+        ('{"providers": {}}', "has no provider"),
+        ("", "is broken"),
+        ("[]", "is broken"),
+        ('{"providers": 1}', "is broken"),
+    ],
+)
+def test_providers_of_the_users_own_template(
+    repo: Path, template: str, expected: str | tuple[str, ...]
+) -> None:
     (repo / ".opencode").mkdir()
-    (repo / ".opencode" / "opencode.ci.template.json").touch()
-    assert lacking("review-only") == {reviewer, skill}
-    assert lacking("standalone-review") == {reviewer, skill, worker}
-    (repo / ".opencode" / "opencode.ci.template.json").unlink()
-    for file in (reviewer, skill):
-        assert (ROOT / ".opencode" / file).is_file()
-        (repo / ".opencode" / file).parent.mkdir(parents=True)
-        (repo / ".opencode" / file).touch()
-    assert lacking("review-only") == set()
-    assert lacking("full-github") == {worker}
+    (repo / init.OPENCODE_TEMPLATE).write_text(template)
+    if isinstance(expected, tuple):
+        assert init.model_providers(repo) == expected
+    else:
+        assert f"{init.OPENCODE_TEMPLATE} {expected}" in _error(*REVIEWER)
+
+
+def test_the_built_in_opencode_folder() -> None:
+    assert init.model_providers(ROOT) == (init.PROVIDER,)
+    files = {path.relative_to(ROOT) for path in (ROOT / ".opencode").rglob("*") if path.is_file()}
+    own = {path.as_posix() for path in files if "node_modules" not in path.parts}
+    assert own == set(init.OPENCODE_FILES)
+    bundled = ROOT / "src" / "recursion_foundry_ci" / "opencode"
+    copies = {path.relative_to(bundled).as_posix(): path for path in bundled.rglob("*.md")}
+    # Without the template, for which `run-agent` falls back to the built-in one.
+    assert {f".opencode/{name}" for name in copies} == own - {init.OPENCODE_TEMPLATE}
+    for name, path in copies.items():
+        assert path.read_bytes() == (ROOT / ".opencode" / name).read_bytes(), (
+            "Edit .opencode/, then copy its agents and skills to src/recursion_foundry_ci/opencode/"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1069,10 +1190,8 @@ def test_other_content_is_never_replaced(repo: Path, path: str) -> None:
     assert f"{path}: exists, with other content" in _error(*REVIEWER)
     assert _tree(repo) == before
     if path == CONFIG:
-        # With open questions there is nothing to compare it with yet.
-        plan = _plan(code=3)
-        assert plan["files"][0]["action"] == "exists"
-        assert any(CONFIG in note and "init stops" in note for note in plan["notes"])
+        # Also before there is an answer to every question.
+        assert f"{path}: exists, with other content" in _error()
 
 
 def test_missing_files_are_added(repo: Path) -> None:
@@ -1084,6 +1203,18 @@ def test_missing_files_are_added(repo: Path) -> None:
     caller.write_bytes(caller.read_bytes().replace(b"\n", b"\r\n"))
     assert json.loads(_run("--json", *REVIEWER)[1])["written"] == [CONFIG]
     assert _tree(repo)[CONFIG] == complete[CONFIG]
+
+
+@pytest.mark.parametrize("before", ["@", "control-plane-ref: "])
+def test_callers_of_an_older_release_are_not_up_to_date(repo: Path, before: str) -> None:
+    assert _run(*REVIEWER)[0] == 0
+    callers = sorted((repo / WORKFLOWS).glob("*pr-*.yml"))
+    for caller in callers:
+        text, count = re.subn(f"{before}[0-9a-f]{{40}}", before + "0" * 40, caller.read_text())
+        assert count == 1
+        caller.write_text(text)
+    error = _error(*REVIEWER)
+    assert callers and all(f"{path.name}: exists, with other content" in error for path in callers)
 
 
 @pytest.mark.parametrize(
@@ -1116,7 +1247,7 @@ def test_symbolic_links_are_not_followed(repo: Path, link: str, dangling: bool) 
         outside.touch()
     (repo / link).symlink_to(outside)
     before = _tree(repo.parent)
-    assert f"{link} is a symbolic link" in _error(*REVIEWER, "--check", "Tests")
+    assert f"{link}: is a symbolic link" in _error(*REVIEWER, "--check", "Tests")
     assert _tree(repo.parent) == before
 
 
@@ -1124,7 +1255,7 @@ def test_folder_that_is_a_file(repo: Path) -> None:
     (repo / WORKFLOWS / "ci.yml").unlink()
     (repo / WORKFLOWS).rmdir()
     (repo / WORKFLOWS).touch()
-    assert "its folder is a file" in _error(*REVIEWER, "--check", "Tests")
+    assert f"{WORKFLOWS}: is a file, not a folder" in _error(*REVIEWER, "--check", "Tests")
 
 
 @pytest.fixture
