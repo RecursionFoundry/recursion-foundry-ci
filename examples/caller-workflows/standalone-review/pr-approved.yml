@@ -4,7 +4,7 @@ name: PR Approved (W4)
 # upstream reusable workflow. Copy this file into your repository as
 # `.github/workflows/pr-approved.yml`, then keep both pinned SHAs below (the `uses:` ref
 # and the `control-plane-ref` input) equal. Every file of the set must pin the same
-# release, v0.4.1 or newer.
+# release, v0.5.0 or newer.
 #
 # This caller owns the public filename, the `pull_request_review: [submitted]`
 # trigger, the same-repo fork gate, and the job

@@ -4,7 +4,7 @@ name: AI Review Watchdog (W6)
 # SHA-pinned upstream reusable workflow. Copy this file into your repository as
 # `.github/workflows/ai-review-watchdog.yml`, then keep both pinned SHAs below (the `uses:` ref
 # and the `control-plane-ref` input) equal. Every file of the set must pin the same
-# release, v0.4.1 or newer.
+# release, v0.5.0 or newer.
 #
 # This caller owns the public filename, the event triggers, and the job
 # `permissions:`/`concurrency:`. The upstream reusable workflow owns the scan

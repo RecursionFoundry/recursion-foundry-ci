@@ -646,7 +646,7 @@ jobs:
 
       # Runs after a fix, and again when the checks are green: a fix run that was cancelled
       # after its worker had pushed never got here. That happens whenever CI is fast if the
-      # caller still has `cancel-in-progress: true`, as those before REC-136 do.
+      # caller still has `cancel-in-progress: true`, as the examples up to v0.4.1 do.
       - name: Safety net — scan live PR files for protected-path violations
         id: safety-net
         if: >-

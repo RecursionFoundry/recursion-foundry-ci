@@ -771,8 +771,8 @@ def _choose_checks(
 def _find_ci_workflows(ci: CiDiscovery, required: tuple[str, ...]) -> tuple[str, ...]:
     """Return the workflows that can report the required checks.
 
-    Each run of a listed workflow that ends makes W5 start again, which cancels a CI fix that is
-    still running. So those that only do other things, such as a preview build, are left out.
+    W5 starts each time a listed workflow ends. So those that only do other things, such as a
+    preview build, are left out: they would only cost runs.
     """
     found = {check.name: check.workflow_file for check in ci.checks}
     files = {found[name] for name in required if name in found}
@@ -967,8 +967,8 @@ def _after_merge(options: Options) -> str:
     if options.mode == "review-only":
         return text
     text += (
-        " The review starts when CI has run again, also after a draft is marked ready. To start "
-        f"it at once, also add `{labels.review_requested}`."
+        " The review starts when CI has run again, or when a draft is marked ready. To start it "
+        f"at once, also add `{labels.review_requested}`."
     )
     text += (
         " But if its checks have failed, run CI again instead: then the worker fixes them first."
