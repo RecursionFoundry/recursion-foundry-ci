@@ -11,7 +11,7 @@ compatibility: Needs git, gh (signed in), uv, internet access, and a person with
 
 ## Rules
 
-- **Secrets never pass through you.** Do not ask for a key, token or `.pem` file, read one from a file or the environment, or put one in a command. If the person pastes one into the chat, do not use it. Ask them to revoke it and make a new one.
+- **Secrets never pass through you.** Do not ask for a key, token or `.pem` file, read one from a file or the environment, or put one in a command. If the person pastes one into the chat, do not use it. Ask them to revoke it and store a new one, even if the old one is stored already.
 - **The person decides** the mode, the model and its endpoint (they cost money), whether agents get write access, and when to merge. Do not pick for them.
 - **`--apply` does not ask before it changes GitHub.** Use it only after the person has agreed to the plan.
 - **Remove or change existing files only if the person says so.**
@@ -39,8 +39,8 @@ Ask all of this at once:
    - `review-only`: an agent reviews pull requests. It cannot push. Good to start with.
    - `standalone-review`: a second agent also fixes failing CI and review comments. It gets write access to the code.
    - `full`: that agent also turns issues into pull requests. Are the issues in GitHub, Linear or Jira?
-2. **Which model, at which OpenAI-compatible endpoint?** You need the URL, the model's name there, and how many tokens of context and of output it allows. You do not need the key, but it should have a spending limit: [what a set-up costs](https://github.com/RecursionFoundry/recursion-foundry-ci#choose-a-set-up).
-3. **Are there GitHub Apps for this already?** Usually not. Then `init` creates them.
+2. **Which model, at which OpenAI-compatible endpoint?** You need the URL, the model's name there, and how many tokens of context and of output it allows. A second agent needs one too, which can be the same. You do not need the key, but it should have a spending limit: [what a set-up costs](https://github.com/RecursionFoundry/recursion-foundry-ci#choose-a-set-up).
+3. **Are there GitHub Apps for this already?** Usually not. Then `init` creates them. If there are, ask for the login and client ID of each. The person stores its private key in step 5.
 
 ## 3. Plan
 
@@ -56,10 +56,10 @@ Except for `review-only`, add `--variable AGENT_MODEL=litellm/<model>`. For `ful
 - **A question mentions `LINEAR_API_KEY` or `JIRA_API_TOKEN`:** do not ask for them. Ask the person for the account ID and the state.
 - **`notes`:** read all. If one of them, or `error`, says that GitHub could not be asked, or that the account is not an admin, stop until the person has solved it. Do not work around it with other options.
 - **`error` says that files are in the way:** show the person which, and what they do. They decide.
-- **`purpose`** of each entry in `variables` and `secrets`: read it now, and tell the person what concerns them, because `--apply` does not repeat it. If the model's limits are too low, declare them in `.opencode/opencode.ci.template.json`, as the linked section shows. Then run this again: `init` adds the agents that the folder needs.
+- **`purpose`** in `variables` and `secrets`: tell the person now what concerns them. If the model's limits are too low, declare them in `.opencode/opencode.ci.template.json`, as the linked section shows, and run this again: `init` adds the agents that the folder needs.
 - **`left`:** ignore it for now. It also lists what `--apply` will do.
 
-Then show the person the plan in short: mode, required checks, variables, labels, Apps with their permissions, files, and the notes. Ask whether you may change GitHub now.
+Then show the person the plan in short: mode, required checks, variables, labels, Apps with their `suggested_name` and permissions, files, and the notes. Ask whether you may change GitHub now.
 
 ## 4. Apply
 
@@ -71,13 +71,13 @@ nohup uvx --from recursion-foundry-ci@latest rf-ci init --apply --json <options>
   > "$log/result.json" 2> "$log/progress.txt" < /dev/null &
 ```
 
-Read `progress.txt` every few seconds. As soon as it shows an address on `http://127.0.0.1`, send it to the person, and say:
+Remember the printed path. Within seconds, `progress.txt` there shows an address on `http://127.0.0.1`. Send it to the person, and say:
 
 - Open it in a browser on this computer. It may have opened by itself.
 - Sign in to GitHub as the owner of the repository, or as an owner of its organization.
-- Create the App there. Change nothing but the name, and that only if it is taken.
+- Create the App there. Change nothing but the name, and that only if it is taken. Then tell you.
 
-Do not open the page yourself. **Every mode but `review-only` has two Apps:** the second address appears after the first App is created, so keep reading.
+Do not open the page yourself. Read on every few seconds or, if you must end your turn to talk, when the person answers. **Every mode but `review-only` has two Apps:** the second address appears after the first App is created.
 
 It has ended when `result.json` has content, or the process is gone. Do not stop it before: the key of a new App would be lost.
 
@@ -91,23 +91,23 @@ It has ended when `result.json` has content, or the process is gone. Do not stop
 `left` in `result.json` has the open steps, with commands and links. Give the person theirs in one list, with the text of each step:
 
 - **`app`:** install the App, on this repository only.
-- **`secret`:** they run the command in their own terminal, not through you. For the key of an App, it reads the `.pem` file from GitHub, which they delete afterwards. For all others, `gh` asks for the value. Pressing only Enter there can store an empty value, and step 6 would not notice.
+- **`secret`:** they run the command in their own terminal, not through you. `gh` asks for the value there. Pressing only Enter can store an empty one, and step 6 would not notice. The keys of Apps that `init` created are stored already. For other Apps, the command reads a `.pem` file, which they delete afterwards.
 - **`repository-setting`:** they check it on GitHub. Without `allow-pull-request-target`, no review starts in a public repository.
 
-You can do `variable`, `files`, and `label` if it has a command. Labels in Linear or Jira are for the person. For `files`, commit on a new branch and open a pull request if the person agrees. **They merge it.** If `.opencode/` has plugins, their packages must be in `.opencode/node_modules/`.
+You can do `variable`, `files`, and `label` if it has a command. `init` never changes a variable that is set: to change one later, use `gh variable set`. For `files`, pass on what the text says about the person's own agents, commit on a new branch, and open a pull request if they agree. **They merge it, after the check in step 6.** If `.opencode/` has plugins, their packages must be in `.opencode/node_modules/`.
 
 ## 6. Check
 
-When the person is done, run the command of step 3 again. In `left`, no `secret`, `variable` or `label` may remain. Steps for `app` and for labels in Linear or Jira can remain, because `init` cannot see whether they are done: ask the person. The step for the App names the page that must list it.
+When the person has done the rest, run the command of step 3 again. In `left`, no `secret` or `variable` may remain, and no `label` with a command. The others can stay, because `init` cannot see whether they are done: ask the person.
 
-Once the files are merged, do what `after_merge` says with one pull request, if the person agrees. Then look at it:
+Once the files are merged, do what `after_merge` says with one pull request, if the person agrees. If none is open, offer to make a small one. With a second agent, give it a failing test and only the label `ai-pr`, to see both at work. Then look at it:
 
 ```bash
-gh run list --workflow pr-auto-review.yml --limit 5
+gh run list
 gh pr view <number> --json labels,reviews,comments
 ```
 
-- **The run waits:** it waits for the required checks. In a private repository, GitHub's runners can also be slow to start, or need Actions minutes.
-- **No run, `needs-human`, or a comment about checks:** see [If Something Goes Wrong](https://github.com/RecursionFoundry/recursion-foundry-ci#if-something-goes-wrong).
+- **Which run?** PR Auto Review (W2) is the review. With a second agent, CI Review Gate (W5) comes first, when CI has ended. A `skipped` W2 is normal, because every label starts it.
+- **No run, one that waits for long, `needs-human`, or a comment about checks:** see [If Something Goes Wrong](https://github.com/RecursionFoundry/recursion-foundry-ci#if-something-goes-wrong).
 
-You are done when the App has reviewed the pull request. Until then, tell the person what is still open.
+You are done when the App has reviewed the pull request. Until then, tell the person what is still open. At the end, tell them that `ai-pr` starts a review, `ai-approved` means ready to merge, `needs-human` means that it is their turn, and only they merge.

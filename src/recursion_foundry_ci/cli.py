@@ -379,7 +379,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--apply",
         action="store_true",
         help="Change GitHub without asking. Waits up to 30 minutes while a person creates each App "
-        "in the browser. Secrets are left as commands for a person.",
+        "in the browser, and stores its key. All other secrets are left as commands for a person.",
     )
     p_init.add_argument("--json", action="store_true", help="Print JSON. Progress goes to stderr.")
     p_init.add_argument(

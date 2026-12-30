@@ -170,7 +170,8 @@ def check_repo(full_name: str, *, run_gh: RunGh = run_gh) -> TargetRepo:
     full_name = data["full_name"]  # The current name, if the repository was renamed.
     if not data.get("permissions", {}).get("admin"):
         raise AppManifestError(
-            f"The account that `gh` uses is not an admin of {full_name}. See `gh auth status`."
+            f"The account that `gh` uses is not an admin of {full_name}. `gh auth "
+            "status` lists all accounts, and `gh auth switch` changes the active one."
         )
     if data.get("archived"):
         raise AppManifestError(f"{full_name} is archived, so it cannot get secrets.")

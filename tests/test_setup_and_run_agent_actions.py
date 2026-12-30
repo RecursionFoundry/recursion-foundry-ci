@@ -1024,6 +1024,7 @@ def _provider_policies(*allowed: str) -> list[dict[str, str]]:
         # OpenCode splits at the first slash, and takes what follows `#` as the variant.
         ("litellm/openai/gpt-5:free", "openai/gpt-5:free"),
         ("litellm/openai/gpt-5#high", "openai/gpt-5"),
+        ("litellm/zai-org/GLM-5.3-Flash", "zai-org/GLM-5.3-Flash"),
         (
             "litellm/a\"b'c\\d $(touch pwned) `touch pwned`\nX=1",
             "a\"b'c\\d $(touch pwned) `touch pwned`\nX=1",

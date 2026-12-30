@@ -524,12 +524,17 @@ def test_apply(world: World, repo: Path, extra: list[str]) -> None:
     assert not {("variable", "LLM_BASE_URL"), ("label", "ai-pr")} & left.keys()
     assert (("variable", "AGENT_MODEL") in left) == bool(extra)
     assert [step["kind"] for step in data["left"]][-2:] == ["files", "start"]
-    assert data["next_command"].endswith(" --apply")
+    # There is nothing more to apply. The command shows what is left for the person.
+    assert data["next_command"].endswith(" --dry-run")
 
     count = len(world.writes)
-    again, _ = _agent(world, *shlex.split(data["next_command"])[2:])
-    assert (again["applied"], again["written"], len(world.writes)) == ([], [], count)
-    assert again["left"] == data["left"]
+    command = shlex.split(data["next_command"])[2:]
+    for args in (command, [*command[:-1], "--apply"]):
+        again, _ = _agent(world, *args)
+        assert (again["applied"], again["written"], len(world.writes)) == ([], [], count)
+        assert again["left"] == data["left"]
+        # The values are those that were given.
+        assert not any("set already" in note for note in again["notes"])
 
 
 def test_apply_with_open_questions(world: World, repo: Path) -> None:
@@ -601,7 +606,18 @@ def test_existing_things_are_untouched(world: World, repo: Path) -> None:
     assert world.secrets["LLM_API_KEY"] == "old"
     touched = {args[2] for args in world.writes}
     assert not touched & {"ai-pr", "needs-human", "LLM_BASE_URL", "LLM_API_KEY"}
-    assert any("does not change it: LLM_BASE_URL" in note for note in data["notes"])
+    # REVIEWER_MODEL was set by this run.
+    (note,) = (note for note in data["notes"] if "set already" in note)
+    assert note.startswith("LLM_BASE_URL is set already, to another value than the given one")
+    assert note.endswith(f"gh variable set LLM_BASE_URL --repo acme/widgets --body {URL}")
+    assert "old.example" not in note
+
+
+def test_shared_value_cannot_be_compared(world: World, repo: Path) -> None:
+    world.shared = ["LLM_BASE_URL"]
+    data, _ = _agent(world, "--apply", *VARIABLES)
+    (note,) = (note for note in data["notes"] if "set already" in note)
+    assert note.startswith("LLM_BASE_URL is set") and "could not be compared" in note
 
 
 def test_set_after_the_plan_was_made(world: World, repo: Path, monkeypatch: Any) -> None:

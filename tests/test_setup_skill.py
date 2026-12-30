@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from recursion_foundry_ci.cli import _build_parser
-from recursion_foundry_ci.init import MODES, OPENCODE_TEMPLATE, TRACKERS, Setting
+from recursion_foundry_ci.init import MODES, OPENCODE_TEMPLATE, TRACKERS, App, Setting
 from recursion_foundry_ci.init_apply import QUESTIONS_OPEN
 
 yaml = pytest.importorskip("yaml")
@@ -79,12 +79,22 @@ def test_skill_reads_fields_that_the_json_has() -> None:
         assert f'"{status}"' in source
     for kind in ("app", "label", "variable", "secret", "repository-setting", "files"):
         assert f"`{kind}`" in text and f'Step("{kind}"' in source
+    assert "`suggested_name`" in text and "suggested_name" in {f.name for f in fields(App)}
     # Advice that is nowhere else in the JSON after `--apply`.
     assert "`purpose`" in text and "purpose" in {field.name for field in fields(Setting)}
     assert f"`{OPENCODE_TEMPLATE}`" in text
     (code,) = re.findall(r"`questions`.*?exit code (\d+)", text)
     assert int(code) == QUESTIONS_OPEN
     assert "`allow-pull-request-target`" in text and '"allow-pull-request-target"' in source
+
+
+def test_skill_names_the_runs_as_the_actions_tab_does() -> None:
+    text = SKILL.read_text(encoding="utf-8")
+    for file in ("pr-auto-review.yml", "ci-review-gate.yml"):
+        caller = ROOT / "examples/caller-workflows/standalone-review" / file
+        assert yaml.safe_load(caller.read_text(encoding="utf-8"))["name"] in text
+    # One workflow alone would hide W5, which comes first.
+    assert "gh run list --workflow" not in text
 
 
 def test_secrets_stay_with_the_person() -> None:

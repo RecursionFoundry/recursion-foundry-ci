@@ -103,9 +103,11 @@ If you stop, run it again later: it goes on where it stopped. It never replaces 
 
 **4. Add the label `ai-pr` to an open PR.** With fixes or the full loop, the review starts when CI has run again. To start it at once, also add `ai-review-requested`. In the full loop, you can also give an issue the label `Ready for work` (with Jira, `ready-for-work`).
 
-The run **PR Auto Review (W2)** appears in the Actions tab. When your checks are green, your App reviews the PR. If it approves, the PR gets `ai-approved`. If it requests changes, push a fix, or let the worker do it if your set-up has one. Then the next review starts by itself.
+If the PR's checks have failed and your set-up has a worker, add only `ai-pr` and run CI again: then the worker fixes them first.
 
-To see the plan first, add `--dry-run`. To change the set-up later, run `init` again: it first gives you the command that removes the old files. You can also do everything [by hand](#set-up-by-hand).
+The run **PR Auto Review (W2)** appears in the Actions tab. With a worker, **CI Review Gate (W5)** comes first, when CI has ended. When your checks are green, your App reviews the PR. If it approves, the PR gets `ai-approved`. If it requests changes, push a fix, or let the worker do it if your set-up has one. Then the next review starts by itself.
+
+To see the plan first, add `--dry-run`. To change the set-up later, run `init` again: it first gives you the command that removes the old files. It never changes a variable that is set, such as the model: use `gh variable set` for that. You can also do everything [by hand](#set-up-by-hand).
 
 ### With a Coding Agent
 
@@ -120,12 +122,12 @@ For OpenCode, write `--agent opencode`, for Copilot `--agent github-copilot`. `g
 Then start the agent in your repository, on your own computer, and say: **"Set up recursion-foundry-ci here."**
 
 - **You decide** the set-up and the model, agree to the plan, create and install the Apps in your browser, and merge.
-- **Never give the agent a key.** You enter the secrets in your own terminal, where `gh` asks for them.
+- **Never give the agent a key.** You enter the secrets in your own terminal, where `gh` asks for them. `init` stores the keys of the Apps it creates.
 
 For your own scripts:
 
 - `--json` prints the plan, what was done and what is left. The plan has the options that answer its questions. Without a terminal, or with `--json`, `init` asks nothing. It writes only the files, and nothing on GitHub changes.
-- `--apply` also changes GitHub, without asking. For each App, it prints an address on this computer and waits up to 30 minutes until a person has created the App there. It leaves the installation of the Apps and the secrets as steps for a person.
+- `--apply` also changes GitHub, without asking. For each App, it prints an address on this computer and waits up to 30 minutes until a person has created the App there. It stores the App's key itself. Installing the Apps and storing the other secrets are left as steps for a person.
 - `rf-ci init --help` lists all options and exit codes.
 
 ### If Something Goes Wrong
@@ -467,7 +469,7 @@ gh variable set REVIEWER_MODEL --body "litellm/glm-5.3-flash"
 gh secret set LLM_API_KEY
 ```
 
-If you use another model, write `litellm/<your model>` instead. The last command asks for the key. Afterwards, delete the `.pem` file. The other set-ups also need `WORKER_APP_PRIVATE_KEY`, `WORKER_APP_CLIENT_ID` and `AGENT_MODEL`, and Linear or Jira need their keys. All names:
+If you use another model, write `litellm/<your model>` instead, also if its name has a slash, as in `litellm/zai-org/GLM-5.3-Flash`. The last command asks for the key. Afterwards, delete the `.pem` file. The other set-ups also need `WORKER_APP_PRIVATE_KEY`, `WORKER_APP_CLIENT_ID` and `AGENT_MODEL`, and Linear or Jira need their keys. All names:
 
 | Name | Type | Required | Purpose |
 | --- | --- | :---: | --- |

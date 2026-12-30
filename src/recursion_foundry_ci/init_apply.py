@@ -89,7 +89,8 @@ def run_init(args: argparse.Namespace, inp: TextIO, out: TextIO, err: TextIO) ->
         assert run.plan
         details = init.to_json(run.plan, run.written, installed=_installed(run.plan))
         if args.apply:
-            details["next_command"] += " --apply"
+            # Once all is done, the next step is to see what a person has left open.
+            details["next_command"] += " --dry-run" if status == "applied" else " --apply"
         _write_json(out, {**details, "status": status, "applied": run.applied})
     return code
 
@@ -136,8 +137,7 @@ def _run_init(run: _Run, args: argparse.Namespace) -> tuple[str, int]:
         if not can_apply:
             raise InitError(" ".join(["Cannot create anything on GitHub.", *repo.notes]))
         # Those about the Apps to create are answered by creating them.
-        new = {f"{app.role}_login" for app in _new_apps(plan)}
-        if questions := tuple(q for q in plan.questions if q.field not in new):
+        if questions := init._to_answer(plan):
             run.plan = replace(plan, questions=questions)
             if not args.json:
                 run.say(init.to_text(run.plan, suffix=" --apply"))
@@ -460,8 +460,8 @@ def _summary(run: _Run, plan: Plan) -> str:
     for app in _new_apps(plan):
         permissions = ", ".join(f"{name}: {level}" for name, level in app.permissions.items())
         lines += [
-            f"  - create the {app.role.title()} App with you in the browser, and store its client "
-            "ID and key",
+            f"  - create the {app.role.title()} App {app.suggested_name} with you in the browser, "
+            "and store its client ID and key",
             f"    ({permissions})",
         ]
     if roles := names.get("permissions"):
@@ -566,7 +566,7 @@ def _create_app(run: _Run, target: TargetRepo, app: App) -> None:
     known_app |= {"permissions": app.permissions, "installed": False}
     _remember(repo, app.role, known_app)
     options = _with_app(run.plan.options, app.role, created.bot_login, created.client_id)
-    known = replace(app, login=created.bot_login, can_create=False)
+    known = replace(app, login=created.bot_login, can_create=False, suggested_name="")
     run.plan = replace(
         run.plan,
         options=options,
