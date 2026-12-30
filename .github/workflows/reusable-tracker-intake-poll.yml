@@ -89,6 +89,8 @@ jobs:
     runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
     env:
       GH_REPO: ${{ github.repository }}
+      # Ignore user-site Python packages, which an earlier job can leave on the runner.
+      PYTHONNOUSERSITE: "1"
       # REC-73: switchable config file for every trusted rf-ci step in this
       # job (repo variable RF_CI_CONFIG_PATH, admin-set only); unset -> the
       # shipped default. Resolved inside the trusted _control_plane checkout.
@@ -104,7 +106,12 @@ jobs:
       # On a persistent runner, files from earlier jobs are left here, such as a PR that
       # CI checked out. Python and the agents would load code from them.
       - name: Start with an empty workspace
-        run: find "${GITHUB_WORKSPACE:?}/" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+        run: |
+          # Deleting would also delete the files behind a mount.
+          awk -v ws="${GITHUB_WORKSPACE:?}/" 'index($5, ws) == 1 { print "::error::" $5 " is a mount. Mount it outside the workspace."; found = 1 } END { exit found }' /proc/self/mountinfo
+          # Without write permission for a folder, such as one of the Go module cache, rm fails.
+          find "${GITHUB_WORKSPACE:?}/" -mindepth 1 -type d ! -perm -700 -exec chmod u+rwx {} \;
+          find "${GITHUB_WORKSPACE:?}/" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
 
       - name: Checkout trusted control plane (default branch)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -227,7 +234,7 @@ jobs:
           # wider than a backend's own grammar (e.g. `AB-CD-123`), the
           # backend's identifier validation rejects it fail-closed, so no
           # Jira-legal key is ever rejected here.
-          CANDIDATES=$(python3 - <<'PY'
+          CANDIDATES=$(python3 -I - <<'PY'
           import json, os, re, sys
 
           # Numeric form aligned with W1's identifier grammar (no leading
@@ -285,7 +292,7 @@ jobs:
             SELECTED=$((SELECTED + 1))
           done < <(printf '%s\n' "$CANDIDATES")
 
-          IDS_JSON=$(python3 - "$IDS_FILE" <<'PY'
+          IDS_JSON=$(python3 -I - "$IDS_FILE" <<'PY'
           import json, sys
 
           with open(sys.argv[1], encoding="utf-8") as fh:
@@ -338,7 +345,7 @@ jobs:
           SKIP_COUNT: ${{ steps.select.outputs.skipped }}
         run: |
           set -euo pipefail
-          DISPATCHED=$(python3 - "$ISSUE_IDS" "$WORKFLOW_FILE" "$DEFAULT_BRANCH" <<'PY'
+          DISPATCHED=$(python3 -I - "$ISSUE_IDS" "$WORKFLOW_FILE" "$DEFAULT_BRANCH" <<'PY'
           import json, subprocess, sys
 
           issue_ids, workflow_file, default_branch = sys.argv[1], sys.argv[2], sys.argv[3]

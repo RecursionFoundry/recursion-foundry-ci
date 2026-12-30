@@ -128,7 +128,12 @@ jobs:
       # On a persistent runner, files from earlier jobs are left here, such as a PR that
       # CI checked out. Python and the agents would load code from them.
       - name: Start with an empty workspace
-        run: find "${GITHUB_WORKSPACE:?}/" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+        run: |
+          # Deleting would also delete the files behind a mount.
+          awk -v ws="${GITHUB_WORKSPACE:?}/" 'index($5, ws) == 1 { print "::error::" $5 " is a mount. Mount it outside the workspace."; found = 1 } END { exit found }' /proc/self/mountinfo
+          # Without write permission for a folder, such as one of the Go module cache, rm fails.
+          find "${GITHUB_WORKSPACE:?}/" -mindepth 1 -type d ! -perm -700 -exec chmod u+rwx {} \;
+          find "${GITHUB_WORKSPACE:?}/" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
 
       # Trusted control-plane checkout (config, optional prompt overrides).
       - name: Checkout trusted control plane (default branch)
@@ -206,7 +211,7 @@ jobs:
           rf-ci --config "$RF_CI_CONFIG" \
             tracker-get-issue --repo "$GH_REPO" --issue "$EVENT_ISSUE_ID" > "$ISSUE_FILE"
           {
-            python3 - "$ISSUE_FILE" "$CONTENT_CAP" <<'PY'
+            python3 -I - "$ISSUE_FILE" "$CONTENT_CAP" <<'PY'
           import json
           import secrets
           import sys
@@ -431,8 +436,9 @@ jobs:
           # git operations, and user-site Python packages would shadow the
           # freshly reinstalled engine (PYTHONNOUSERSITE=1 is set at job level).
           # Whatever else it left next to the worktree goes too: Python would import it.
+          find "${GITHUB_WORKSPACE:?}/" -mindepth 1 -type d ! -perm -700 -exec chmod u+rwx {} \;
           find "${GITHUB_WORKSPACE:?}/" -mindepth 1 -maxdepth 1 ! -name _worktree -exec rm -rf {} +
-          rm -f "$HOME/.gitconfig"
+          rm -rf "$HOME/.gitconfig"
           rm -rf "$HOME/.config/git"
 
       - name: Re-checkout trusted control plane (default branch)
@@ -569,7 +575,7 @@ jobs:
           set -e
 
           if [ "$SCAN_EXIT" -eq 2 ]; then
-            VIOLATIONS="$(python3 -c 'import json,sys; print("\n".join(json.load(sys.stdin)["violations"]))' <<< "$SCAN_OUT")"
+            VIOLATIONS="$(python3 -I -c 'import json,sys; print("\n".join(json.load(sys.stdin)["violations"]))' <<< "$SCAN_OUT")"
             escalate_tracker() {
               # Backend-agnostic escalation (REC-58): the configured tracker
               # client owns the escalation comment + label + state on every
@@ -671,7 +677,7 @@ jobs:
 
             BODY_JSON="$(rf-ci --config "$RF_CI_CONFIG" decide-pr-body \
               --repo "$GH_REPO" --issue "$ISSUE_ID" --worker-outcome "$WORKER_OUTCOME")"
-            PR_BODY="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["body"])' <<< "$BODY_JSON")"
+            PR_BODY="$(python3 -I -c 'import json,sys; print(json.load(sys.stdin)["body"])' <<< "$BODY_JSON")"
 
             gh pr create --head "$TARGET_BRANCH" --base "$DEFAULT_BRANCH" --title "$TITLE" --body "$PR_BODY" || true
 

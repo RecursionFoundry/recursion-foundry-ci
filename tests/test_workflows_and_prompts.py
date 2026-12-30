@@ -1741,12 +1741,18 @@ def test_w2_pr_auto_review_conversion_invariants() -> None:
         assert with_cfg.get("permission-pull-requests") == "write"
 
     # Tamper-sweep structure: W2 x2 (primary + Tier-1 retry).
-    sweep_resets = [s for s in steps if "-maxdepth 1 ! -name _" in str(s.get("run") or "")]
+    sweep_resets = [s for s in steps if "tamper sweep" in str(s.get("name"))]
     assert len(sweep_resets) == 2, "W2 must run 2 tamper sweeps scrubbing _control_plane and _rf_ci"
     for reset in sweep_resets:
         run_cmd = str(reset["run"])
-        assert 'rm -f "$HOME/.gitconfig"' in run_cmd
+        assert 'rm -rf "$HOME/.gitconfig"' in run_cmd
         assert 'rm -rf "$HOME/.config/git"' in run_cmd
+
+    # The retry gets a new checkout: git would run what the first agent wrote to .git/config.
+    first, again = (s for s in steps if (s.get("with") or {}).get("path") == "_pr_worktree")
+    assert (first["uses"], first["with"]) == (again["uses"], again["with"])
+    assert steps.index(again) == steps.index(run_agent_steps[1]) - 1
+    assert again["if"] == run_agent_steps[1]["if"]
 
     cp_checkouts = [
         s
@@ -1840,10 +1846,10 @@ def test_w5_ci_review_gate_conversion_invariants() -> None:
     assert worker_with.get("permission-actions") == "read"
 
     # Tamper-sweep structure: W5 x1 (after worker, before safety-net).
-    sweep_resets = [s for s in steps if "-maxdepth 1 ! -name _" in str(s.get("run") or "")]
+    sweep_resets = [s for s in steps if "tamper sweep" in str(s.get("name"))]
     assert len(sweep_resets) == 1, "W5 must run 1 tamper sweep scrubbing _control_plane and _rf_ci"
     reset_run = str(sweep_resets[0]["run"])
-    assert 'rm -f "$HOME/.gitconfig"' in reset_run
+    assert 'rm -rf "$HOME/.gitconfig"' in reset_run
     assert 'rm -rf "$HOME/.config/git"' in reset_run
 
     cp_checkouts = [
@@ -1958,10 +1964,10 @@ def test_w3_address_feedback_conversion_invariants() -> None:
     assert worker_with.get("hitl-webhook-url") == "${{ secrets.HITL_WEBHOOK_URL }}"
 
     # Tamper-sweep structure: W3 x1 (after worker, before safety-net).
-    sweep_resets = [s for s in steps if "-maxdepth 1 ! -name _" in str(s.get("run") or "")]
+    sweep_resets = [s for s in steps if "tamper sweep" in str(s.get("name"))]
     assert len(sweep_resets) == 1, "W3 must run 1 tamper sweep scrubbing _control_plane and _rf_ci"
     reset_run = str(sweep_resets[0]["run"])
-    assert 'rm -f "$HOME/.gitconfig"' in reset_run
+    assert 'rm -rf "$HOME/.gitconfig"' in reset_run
     assert 'rm -rf "$HOME/.config/git"' in reset_run
 
     cp_checkouts = [
@@ -2185,10 +2191,10 @@ def test_w1_issue_to_pr_conversion_invariants() -> None:
     assert worker_with.get("working-directory") == "_worktree"
 
     # Tamper-sweep structure: 1 post-agent sweep scrubbing _control_plane + _rf_ci.
-    sweep_resets = [s for s in steps if "-maxdepth 1 ! -name _" in str(s.get("run") or "")]
+    sweep_resets = [s for s in steps if "tamper sweep" in str(s.get("name"))]
     assert len(sweep_resets) == 1, "W1 must run 1 tamper sweep scrubbing _control_plane and _rf_ci"
     reset_cmd = str(sweep_resets[0]["run"])
-    assert 'rm -f "$HOME/.gitconfig"' in reset_cmd
+    assert 'rm -rf "$HOME/.gitconfig"' in reset_cmd
     assert 'rm -rf "$HOME/.config/git"' in reset_cmd
 
     cp_checkouts = [
@@ -2307,13 +2313,22 @@ def _steps_by_reusable_workflow() -> dict[str, list[dict[str, Any]]]:
     return {path.name: _reusable_steps(path.name) for path in paths}
 
 
-def _run_in_workspace(run: str, workspace: Path, link: Path) -> list[str]:
-    for name in ("json.py", ".opencode/plugins/x.ts", "_pr_worktree/a", "_worktree/a", "_rf_ci/a"):
+def _run_in_workspace(run: str, tmp_path: Path) -> list[str]:
+    workspace, link, outside = (tmp_path / name for name in ("ws", "link", "outside"))
+    names = ["json.py", ".opencode/plugins/x.ts", "_pr_worktree/a", "_worktree/a", "_rf_ci/a"]
+    for name in [*names, "go/mod/x/a", ".cache/x/a", "../outside/a", "../.gitconfig/a"]:
         (workspace / name).parent.mkdir(parents=True, exist_ok=True)
         (workspace / name).write_text("", encoding="utf-8")
+    (workspace / "link").symlink_to(outside)
+    # As in the Go module cache, and folders that not even their owner may open.
+    closed = {"go/mod/x": 0o555, "go/mod": 0o555, ".cache/x": 0, ".cache": 0, "../outside": 0o555}
+    for name, mode in closed.items():
+        (workspace / name).chmod(mode)
     link.symlink_to(workspace)
-    env = {**os.environ, "GITHUB_WORKSPACE": str(link), "HOME": str(workspace.parent)}
+    env = {**os.environ, "GITHUB_WORKSPACE": str(link), "HOME": str(tmp_path)}
     subprocess.run(["bash", "-e", "-c", run], cwd=workspace, env=env, check=True)
+    assert (outside / "a").exists() and outside.stat().st_mode & 0o777 == 0o555
+    outside.chmod(0o755)
     link.unlink()
     return sorted(path.name for path in workspace.iterdir())
 
@@ -2322,10 +2337,46 @@ def test_reusable_workflows_start_with_an_empty_workspace(tmp_path: Path) -> Non
     """Files of earlier jobs, such as a `json.py` of a PR, would run with the job's tokens."""
     for name, steps in _steps_by_reusable_workflow().items():
         assert steps[0].keys() == {"name", "run"}, f"{name}: always, and before anything else"
-        assert _run_in_workspace(steps[0]["run"], tmp_path / "ws", tmp_path / "link") == [], name
+        assert _run_in_workspace(steps[0]["run"], tmp_path) == [], name
 
 
-def test_tamper_sweeps_leave_only_the_worktree_in_the_workspace(tmp_path: Path) -> None:
+def test_reusable_workflows_delete_nothing_if_the_workspace_has_a_mount(tmp_path: Path) -> None:
+    """`rm` would delete the files behind the mount, and then fail."""
+    workspace, mounts = tmp_path / "ws", tmp_path / "mountinfo"
+    workspace.mkdir()
+    env = {**os.environ, "GITHUB_WORKSPACE": str(workspace)}
+    line = "36 35 98:0 {} {} rw,noatime master:1 - ext3 /dev/root rw\n"
+    # The workspace itself may be a mount, and a folder in it may be mounted elsewhere.
+    pairs = [("/", workspace), (workspace / "a", "/elsewhere"), ("/", f"{workspace}-2/a")]
+    harmless = "".join(line.format(*pair) for pair in pairs)
+    for name, steps in _steps_by_reusable_workflow().items():
+        run = steps[0]["run"]
+        assert run.count("/proc/self/mountinfo") == 1, name
+        command = ["bash", "-e", "-c", run.replace("/proc/self/mountinfo", str(mounts))]
+        (workspace / "a").touch()
+
+        mounts.write_text(harmless + line.format("/", workspace / "b/cache"))
+        result = subprocess.run(command, env=env, capture_output=True, text=True)
+        assert (
+            result.returncode != 0 and f"::error::{workspace}/b/cache is a mount" in result.stdout
+        )
+        assert (workspace / "a").exists(), name
+
+        mounts.write_text(harmless)
+        subprocess.run(command, env=env, check=True)
+        assert not (workspace / "a").exists(), name
+
+
+def test_reusable_workflows_keep_python_from_loading_modules_of_the_runner() -> None:
+    for name, steps in _steps_by_reusable_workflow().items():
+        (job,) = _load_yaml_if_available(WORKFLOWS_DIR / name)["jobs"].values()
+        assert job["env"]["PYTHONNOUSERSITE"] == "1", name
+        for step in steps:
+            code = re.sub(r"^\s*#.*$", "", str(step.get("run", "")), flags=re.M)
+            assert not re.search(r"\bpython3?\b(?! -I )", code), f"{name}: {step['name']}"
+
+
+def test_tamper_sweeps_leave_at_most_the_worktree_in_the_workspace(tmp_path: Path) -> None:
     sweeps = 0
     for name, steps in _steps_by_reusable_workflow().items():
         worktrees = {
@@ -2336,8 +2387,10 @@ def test_tamper_sweeps_leave_only_the_worktree_in_the_workspace(tmp_path: Path) 
         for step in steps:
             if "tamper sweep" in str(step.get("name")):
                 sweeps += 1
-                left = _run_in_workspace(step["run"], tmp_path / "ws", tmp_path / "link")
-                assert set(left) == worktrees, f"{name}: {step['name']}"
+                left = _run_in_workspace(step["run"], tmp_path)
+                kept = set() if name == "reusable-pr-auto-review.yml" else worktrees
+                assert set(left) == kept, f"{name}: {step['name']}"
+                assert not (tmp_path / ".gitconfig").exists()
     assert sweeps == 5
 
 
