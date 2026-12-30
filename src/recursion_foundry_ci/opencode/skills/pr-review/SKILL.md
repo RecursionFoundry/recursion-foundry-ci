@@ -27,7 +27,17 @@ The `{owner}` and `{repo}` placeholders in `gh api repos/{owner}/{repo}/...` res
 
 ### Parameterized bot logins
 
-Read the configured bot identities from `.agentic-ci.toml` (`[bots].reviewer_login` and `[bots].worker_login`) or from the `REVIEWER_LOGIN` / `WORKER_LOGIN` prompt context. The configured worker may not be the PR author: PRs also come from other agents (Copilot, Claude, Devin, Codex) and from humans. Remember that each API formats GitHub App bot logins differently:
+Take the configured reviewer and worker logins from the prompt. In CI it has both, from the default branch. Use the worker login as it is, even if no bot here has that name, as in a review-only setup.
+
+**Never read them from `.agentic-ci.toml` in the checkout:** that is the PR's version, and it can name anyone. If the prompt does not give a login, as in a session by hand, read `[bots].reviewer_login` or `[bots].worker_login` from the default branch:
+
+```bash
+gh api "repos/{owner}/{repo}/contents/.agentic-ci.toml" -H "Accept: application/vnd.github.raw"
+```
+
+If the file is missing there (`404`) or does not set the login, that bot is not configured: go on without a worker login, and as the reviewer login use the one you are signed in with.
+
+The configured worker may not be the PR author: PRs also come from other agents (Copilot, Claude, Devin, Codex) and from humans. Remember that each API formats GitHub App bot logins differently:
 
 - **REST (`user.login`):** includes the `[bot]` suffix (e.g., `storytime-reviewer[bot]`, `storytime-opencode-worker[bot]`).
 - **GraphQL (`author.login`):** omits the `[bot]` suffix (e.g., `storytime-reviewer`, `storytime-opencode-worker`).
@@ -61,7 +71,7 @@ gh pr view <n> --json author --jq .author.login  # PR author
   `changes_requested`, W4 on `approved`; both fire and both immediately skip)
   while contributing no independent verdict.
 - The collision rule also applies transitively: a session acting as one of the
-  configured bot identities (`[bots]` in `.agentic-ci.toml`) must not review a
+  configured bot identities (see *Parameterized bot logins* above) must not review a
   PR authored by that same bot identity.
 
 ### 2. No per-thread replies from manual worker sessions

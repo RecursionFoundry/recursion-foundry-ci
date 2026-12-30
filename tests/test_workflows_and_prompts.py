@@ -3503,6 +3503,35 @@ def _reusable_steps(name: str) -> list[dict[str, Any]]:
     return _iter_steps_from_parsed(_load_yaml_if_available(WORKFLOWS_DIR / name))
 
 
+@pytest.mark.parametrize("worker", ["acme-worker[bot]", None])
+def test_review_prompt_names_both_bots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, worker: str | None
+) -> None:
+    """Without them, the reviewer has to look them up. A review-only setup sets no worker."""
+    config, output = tmp_path / "config.toml", tmp_path / "output"
+    text = '[checks]\nrequired = ["Tests"]\n[bots]\nreviewer_login = "acme-reviewer[bot]"\n'
+    config.write_text(text + (f'worker_login = "{worker}"\n' if worker else ""), encoding="utf-8")
+    args = ["--config", str(config), "--github-output", str(output), "validate-config"]
+    assert run_cli(args) == 0
+    logins = dict(re.findall(r"^(\w+_login)=(.+)$", output.read_text(encoding="utf-8"), re.M))
+
+    steps = _reusable_steps("reusable-pr-auto-review.yml")
+    reviews = [s for s in steps if str(s.get("uses") or "").endswith("run-agent")]
+    assert len(reviews) == 2
+    for step in reviews:
+        for name, value in step["env"].items():
+            login = re.fullmatch(r"\$\{\{ steps\.cfg\.outputs\.(\w+_login) \}\}", value)
+            monkeypatch.setenv(name, logins[login[1]] if login else "x")
+        rendered = tmp_path / "prompt.md"
+        args = ["--template", str(REPO_ROOT / step["with"]["prompt-file"])]
+        args += ["--allow", step["with"]["prompt-allow-vars"], "--output", str(rendered)]
+        args += ["--require", step["with"]["prompt-require-vars"]]
+        assert run_cli(["render-prompt", *args]) == 0
+        prompt = rendered.read_text(encoding="utf-8")
+        assert "Reviewer login: `acme-reviewer[bot]`" in prompt
+        assert f"Worker login: `{worker or 'ci-worker[bot]'}`" in prompt
+
+
 def _steps_that_run(name: str, values: dict[str, Any]) -> set[str]:
     return {
         str(s.get("name"))
