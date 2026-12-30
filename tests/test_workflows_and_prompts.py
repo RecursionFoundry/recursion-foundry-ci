@@ -5087,11 +5087,11 @@ def test_documented_actions_policy_allows_what_w2_listens_to() -> None:
         assert set(rule["parameters"]["allowed_events"]) == set(_workflow_on(doc))
 
 
-def test_readme_quickstart_config_is_valid() -> None:
-    block = _code_block("README.md", "## Quickstart", "```toml\n", "```")
+def test_readme_config_is_valid() -> None:
+    block = _code_block("README.md", "### 3. Configure and Validate", "```toml\n", "```")
     config = parse_config(tomllib.loads(block))
     assert config.checks.required
-    # The defaults the quickstart relies on: only labelled PRs, and no tracker.
+    # The defaults this section relies on: only labelled PRs, and no tracker.
     assert (config.pr_admission.mode, config.tracker.backend) == ("label", "github")
 
     heading = "### Review PRs Without a Label"

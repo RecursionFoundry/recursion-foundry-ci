@@ -786,7 +786,7 @@ def _plan_app(
             listed = ", ".join(f"{name}: {level}" for name, level in permissions.items())
             text += (
                 f"If it does not exist, create it at {place} with the permissions {listed} "
-                f"(how to: {UPSTREAM_URL}#quickstart)."
+                f"(how to: {UPSTREAM_URL}#1-create-the-github-apps)."
             )
         text += " The login is the App's name in its URL plus [bot]."
         questions.append(Question(f"{role}_login", text))
@@ -972,7 +972,7 @@ def _plan_settings(
     names = [f"{name}/<its name at your endpoint>" for name in model_providers(repo.root)]
     model = (
         f"as {' or '.join(names)}. If it takes less than 200,000 tokens of context or 32,000 of "
-        'output, see "Choose the model" in the README'
+        'output, see "Choose the Model" in the README'
     )
     variables["REVIEWER_MODEL"] = f"Model for reviews, {model}"
     if options.mode != "review-only":

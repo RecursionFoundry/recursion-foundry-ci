@@ -25,7 +25,7 @@ Every complex condition — pagination, timestamp staleness, review-round counti
 
 ### Review-only install (W2, W4 and W6 with only the Reviewer App)
 
-For teams that want automated reviews but no automated fixes. Copy [`examples/caller-workflows/review-only/`](../examples/caller-workflows/review-only/), which leaves out `WORKER_APP_PRIVATE_KEY`; the [README](../README.md#quickstart) has the steps. W1, W3 and W5 need that key.
+For teams that want automated reviews but no automated fixes. `rf-ci init` sets it up, see the [Quickstart](../README.md#quickstart). Its workflows are those of [`examples/caller-workflows/review-only/`](../examples/caller-workflows/review-only/), which leave out `WORKER_APP_PRIVATE_KEY`. W1, W3 and W5 need that key.
 
 What you give up with a single App: GitHub starts no workflow for a label added with `GITHUB_TOKEN`.
 
