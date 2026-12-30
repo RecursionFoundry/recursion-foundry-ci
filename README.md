@@ -101,7 +101,7 @@ If you stop, run it again later: it goes on where it stopped. It never replaces 
 
 **3. Do what it lists at the end.** Merge the files: reviews start only once they are on the default branch, so the set-up PR itself is not reviewed. In a public repository, also [allow the workflows to run](#7-allow-the-workflows-to-run).
 
-**4. Add the label `ai-pr` to an open PR.** With fixes or the full loop, the review starts when CI has run again. To start it at once, also add `ai-review-requested`. In the full loop, you can also give an issue the label `Ready for work` (with Jira, `ready-for-work`).
+**4. Add the label `ai-pr` to an open PR.** With fixes or the full loop, the review starts when CI has run again, or when a draft is marked ready. To start it at once, also add `ai-review-requested`. In the full loop, you can also give an issue the label `Ready for work` (with Jira, `ready-for-work`).
 
 If the PR's checks have failed and your set-up has a worker, add only `ai-pr` and run CI again: then the worker fixes them first.
 
@@ -132,7 +132,7 @@ For your own scripts:
 
 ### If Something Goes Wrong
 
-- **`init` says that files are in the way:** it does not update an existing set-up, see [Upgrade flow](#upgrade-flow-single-sha). If your workflows pin v0.4.0 or older, [update them now](https://github.com/RecursionFoundry/recursion-foundry-ci/releases/tag/v0.4.1), because these versions have a security hole.
+- **`init` says that files are in the way:** it does not update an existing set-up, see [Upgrade flow](#upgrade-flow-single-sha). If your workflows pin v0.4.0 or older, update them now, because these versions have a security hole.
 - **No run appears, or it ends without any job:** [allow the workflows to run](#7-allow-the-workflows-to-run). GitHub may call a blocked run "a workflow file issue".
 - **The run waits for a long time:** it waits for your checks. In a private repository, it may also wait for one of GitHub's runners, or your account has no Actions minutes left.
 - **The PR gets `needs-human` and a comment about "no verdict":** open the linked run and look for the first error in **Run reviewer agent**. Usual causes are the App's key, permissions or installation, the model name or its endpoint, a model with lower limits that are [not declared](#4-choose-the-model), or a `reviewer_login` that is not the App's. Fix it, remove `needs-human`, then add `ai-review-requested`.
@@ -386,7 +386,8 @@ CI workflow. GitHub reads it as a pattern: put a `\` before each of
 `\ * ? + ! [ ]` in the name, and quote it, as in `['C/C\+\+ CI']`.
 
 Every file pins one upstream commit twice, in `uses:` and in
-`control-plane-ref`. Keep both equal, and the same in all files. The reusable
+`control-plane-ref`. Keep both equal, and the same in all files. It must be v0.5.0 or
+newer. Files copied from the tag of a release still pin the one before. The reusable
 workflows install `rf-ci` themselves from the pinned upstream revision, so there
 is nothing to vendor and nothing to install in your repository; your default
 branch only supplies `.agentic-ci.toml` and any
@@ -723,8 +724,8 @@ reusable workflow** form: every workflow now also ships as a
    public filenames (`tracker-intake-poll.yml` dispatches `issue-to-pr.yml` by
    name; W5's `workflow_run` filter must match your CI workflow's `name:`).
 2. Pin **both** the `uses: …reusable-*.yml@<SHA>` ref and the
-   `with: control-plane-ref: <SHA>` input to the same release SHA, v0.4.1 or
-   newer. The templates already pin a release. Do **not** copy `github.sha` or `github.event.repository.default_branch` from this
+   `with: control-plane-ref: <SHA>` input to the same release SHA, v0.5.0 or
+   newer. Templates copied from the tag of a release still pin the one before. Do **not** copy `github.sha` or `github.event.repository.default_branch` from this
    repository's own dogfood callers — cross-repo those contexts resolve against
    *your* repository, not the upstream foundry.
 3. Delete the vendored `.github/actions/run-agent/`, `.github/prompts/*`
@@ -742,23 +743,33 @@ reusable workflow** form: every workflow now also ships as a
   two in the Dependabot PR (one line per workflow), or use a Renovate
   `customManagers` regex that manages the pair together. Until both are equal, the
   engine and the agent step stay at the old release, often without an error.
-- **Upgrading from v0.4.0 or older: do it now.** v0.4.1 closes a
+- **Upgrading from v0.4.0 or older: do it now.** These versions have a
   [security hole](https://github.com/RecursionFoundry/recursion-foundry-ci/security/advisories/GHSA-rp94-63v8-7fhj).
-  Its [notes](https://github.com/RecursionFoundry/recursion-foundry-ci/releases/tag/v0.4.1) have a
-  command that sets both pins, a check, and what you may notice.
+  The [notes of v0.5.0](https://github.com/RecursionFoundry/recursion-foundry-ci/releases/tag/v0.5.0) have commands for
+  every step, and say which older notes to follow first.
 - **If your repository has an `.opencode/` folder,** its agents and skills stay as they are.
   Compare them with those of the new release. From v0.4.1, a plugin there must bring its
   packages along, in `.opencode/node_modules/`.
-- **Upgrading from v0.4.1, v0.4.0 or v0.3.0:** set both pins in every file. In the same pull
-  request, copy the W5 caller (`ci-review-gate.yml`) of your set again, and put your own
-  changes back, such as the name of your CI workflow. The new one also starts the review
-  when a draft is marked ready ([details](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/docs/architecture.md#drafts-marked-ready-w5)),
-  and further CI events no longer cancel a CI fix ([why](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/docs/architecture.md#overlapping-ci-events-w5)).
-  If your CI skips drafts, start it on `ready_for_review` too, or the bot can approve code
-  that CI never tested. Do not use the new caller while your pins are at v0.4.1 or
-  older, or W5 can lose runs. With the `opencode` runtime, v0.4.0 and newer need a model
-  and its provider, see
-  [OpenCode runtime notes](#opencode-runtime-notes).
+- **Upgrading to v0.5.0:** set both pins in every file. For `review-only/`, that is all. In the
+  other sets, change the W5 caller (`ci-review-gate.yml`) in the same pull request. The
+  [notes of v0.5.0](https://github.com/RecursionFoundry/recursion-foundry-ci/releases/tag/v0.5.0) have a
+  patch for it. Or copy the file of your set again, and put your own changes back, such as the
+  name of your CI workflow. This is new in it:
+  - `on:` also has `pull_request` with `types: [ready_for_review]`, and the `if:` and the
+    `group:` handle that event. So a draft that is marked ready gets its review
+    ([details](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/docs/architecture.md#drafts-marked-ready-w5)). If your CI skips drafts, start it on
+    `ready_for_review` too, or the bot can approve code that CI never tested.
+  - `cancel-in-progress: false`. So further CI events no longer cancel a CI fix
+    ([why](https://github.com/RecursionFoundry/recursion-foundry-ci/blob/main/docs/architecture.md#overlapping-ci-events-w5)).
+
+  Do not change only one of the two:
+  - **New pins with the old caller** work, but each further CI event still cancels a CI fix.
+    After more than `ci_fix_retries` of those, they count as attempts, and the PR can get
+    `needs-human`. A draft that is marked ready gets no review until CI runs again.
+  - **The new caller with old pins** can lose the run for the newest commit, which then gets
+    no review. A draft that is marked ready gets none either.
+- **Upgrading from v0.3.0 or older:** with the `opencode` runtime, the agents now need a model
+  and its provider, see [OpenCode runtime notes](#opencode-runtime-notes).
 - **Upgrading from v0.2.1 or older:** do these three steps in one pull request.
   1. Copy the W2–W5 callers of your set again, and put your own changes back, such as
      the name of your CI workflow in W5 (`ci-review-gate.yml`). The W2–W4 callers from

@@ -5,7 +5,7 @@ name: Issue to PR (W1)
 # `.github/workflows/issue-to-pr.yml` (the filename matters: the scheduled
 # intake poller dispatches this workflow by name), then keep both pinned SHAs
 # below (the `uses:` ref and the `control-plane-ref` input) equal. Every file of
-# the set must pin the same release, v0.4.1 or newer.
+# the set must pin the same release, v0.5.0 or newer.
 #
 # This caller owns the public filename, the three intake triggers (`issues`,
 # `repository_dispatch`, `workflow_dispatch`), the trigger-aware job guard, and

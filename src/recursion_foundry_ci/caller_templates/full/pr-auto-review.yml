@@ -4,7 +4,7 @@ name: PR Auto Review (W2)
 # upstream reusable workflow. Copy this file into your repository as
 # `.github/workflows/pr-auto-review.yml`, then keep both pinned SHAs below (the `uses:` ref
 # and the `control-plane-ref` input) equal. Every file of the set must pin the same
-# release, v0.4.1 or newer.
+# release, v0.5.0 or newer.
 #
 # This caller owns the public filename, the event triggers (including the
 # REC-88 `pull_request_target` + `workflow_dispatch` re-trigger), the

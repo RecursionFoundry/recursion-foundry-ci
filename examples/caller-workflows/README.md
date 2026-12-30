@@ -36,10 +36,10 @@ Next to W5, the `review-only/` file would review PRs twice.
 2. Check the pin. Every file names one upstream commit twice: the
    `uses: …reusable-*.yml@<SHA>` ref and the matching `control-plane-ref: <SHA>`
    input. Keep both equal, and the same in all files. The templates need
-   **v0.4.1 or newer** and pin a
-   [release](https://github.com/RecursionFoundry/recursion-foundry-ci/releases)
-   already. With v0.2.1, `review-only/` does not start, because that release lacks
-   `auto-start` and requires the Worker App key in W4.
+   **v0.5.0 or newer**. If you copy them from the tag of a
+   [release](https://github.com/RecursionFoundry/recursion-foundry-ci/releases), they
+   still pin the one before, because a commit cannot contain its own hash. Then set both
+   to the commit of that tag.
 3. Create the GitHub Apps of your set and store their keys as
    `REVIEWER_APP_PRIVATE_KEY` and, except for `review-only/`,
    `WORKER_APP_PRIVATE_KEY`. The Worker App needs `actions: read`, or
@@ -72,20 +72,30 @@ Bump the SHA in both places of every caller to upgrade the whole harness:
   engine and the agent step stay at the old release, often without an error.
 - **Renovate** can manage both with a `customManagers` regex matching the
   `reusable-*.yml@<SHA>` / `control-plane-ref: <SHA>` pair.
-- **Upgrading from v0.4.0 or older: do it now.** v0.4.1 closes a
+- **Upgrading from v0.4.0 or older: do it now.** These versions have a
   [security hole](https://github.com/RecursionFoundry/recursion-foundry-ci/security/advisories/GHSA-rp94-63v8-7fhj).
-  Its [notes](https://github.com/RecursionFoundry/recursion-foundry-ci/releases/tag/v0.4.1) have a
-  command that sets both pins, a check, and what you may notice.
-- **Upgrading from v0.4.1, v0.4.0 or v0.3.0:** set both pins in every file. In the same pull
-  request, copy the W5 caller (`ci-review-gate.yml`) of your set again, and put your own
-  changes back, such as the name of your CI workflow. The new one also starts the review
-  when a draft is marked ready ([details](../../docs/architecture.md#drafts-marked-ready-w5)),
-  and further CI events no longer cancel a CI fix ([why](../../docs/architecture.md#overlapping-ci-events-w5)).
-  If your CI skips drafts, start it on `ready_for_review` too, or the bot can approve code
-  that CI never tested. Do not use the new caller while your pins are at v0.4.1 or
-  older, or W5 can lose runs. With the `opencode` runtime, v0.4.0 and newer need a model
-  and its provider, see
-  [OpenCode runtime notes](../../README.md#opencode-runtime-notes).
+  The [notes of v0.5.0](https://github.com/RecursionFoundry/recursion-foundry-ci/releases/tag/v0.5.0) have commands for
+  every step, and say which older notes to follow first.
+- **Upgrading to v0.5.0:** set both pins in every file. For `review-only/`, that is all. In the
+  other sets, change the W5 caller (`ci-review-gate.yml`) in the same pull request. The
+  [notes of v0.5.0](https://github.com/RecursionFoundry/recursion-foundry-ci/releases/tag/v0.5.0) have a
+  patch for it. Or copy the file of your set again, and put your own changes back, such as the
+  name of your CI workflow. This is new in it:
+  - `on:` also has `pull_request` with `types: [ready_for_review]`, and the `if:` and the
+    `group:` handle that event. So a draft that is marked ready gets its review
+    ([details](../../docs/architecture.md#drafts-marked-ready-w5)). If your CI skips drafts, start it on
+    `ready_for_review` too, or the bot can approve code that CI never tested.
+  - `cancel-in-progress: false`. So further CI events no longer cancel a CI fix
+    ([why](../../docs/architecture.md#overlapping-ci-events-w5)).
+
+  Do not change only one of the two:
+  - **New pins with the old caller** work, but each further CI event still cancels a CI fix.
+    After more than `ci_fix_retries` of those, they count as attempts, and the PR can get
+    `needs-human`. A draft that is marked ready gets no review until CI runs again.
+  - **The new caller with old pins** can lose the run for the newest commit, which then gets
+    no review. A draft that is marked ready gets none either.
+- **Upgrading from v0.3.0 or older:** with the `opencode` runtime, the agents now need a model
+  and its provider, see [OpenCode runtime notes](../../README.md#opencode-runtime-notes).
 - **Upgrading from v0.2.1 or older:** do these three steps in one pull request.
   1. Copy the W2–W5 callers of your set again, and put your own changes back, such as
      the name of your CI workflow in W5 (`ci-review-gate.yml`). The W2–W4 callers from

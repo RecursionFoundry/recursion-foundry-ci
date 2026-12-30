@@ -28,7 +28,7 @@ grep -rn 'recursion-foundry-ci/.github/workflows/reusable-' .github/workflows
 
 - `gh` is not signed in: the person runs `gh auth login` in their own terminal.
 - The help does not list `--apply`: this version is too old for this skill. Stop.
-- `grep` finds something: there is a set-up already. `init` can finish one, but not update it. If it pins a version older than v0.4.1, stop: it has a security hole. Update it first with the [v0.4.1 notes](https://github.com/RecursionFoundry/recursion-foundry-ci/releases/tag/v0.4.1).
+- `grep` finds something: there is a set-up already. `init` can finish one, but not update it. If it pins a version older than v0.4.1, stop: it has a security hole. Update it first with the [notes of v0.5.0](https://github.com/RecursionFoundry/recursion-foundry-ci/releases/tag/v0.5.0).
 - You run in the cloud or in a container, so the person's browser cannot open `127.0.0.1` here: ask them to run `uvx --from recursion-foundry-ci@latest rf-ci init` in a terminal on their computer instead. It asks them everything. Go on with step 6.
 
 ## 2. Ask

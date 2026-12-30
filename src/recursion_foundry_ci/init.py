@@ -771,8 +771,8 @@ def _choose_checks(
 def _find_ci_workflows(ci: CiDiscovery, required: tuple[str, ...]) -> tuple[str, ...]:
     """Return the workflows that can report the required checks.
 
-    Each run of a listed workflow that ends makes W5 start again, which cancels a CI fix that is
-    still running. So those that only do other things, such as a preview build, are left out.
+    W5 starts each time a listed workflow ends. So those that only do other things, such as a
+    preview build, are left out: they would only cost runs.
     """
     found = {check.name: check.workflow_file for check in ci.checks}
     files = {found[name] for name in required if name in found}
