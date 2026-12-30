@@ -58,10 +58,10 @@ jobs:
     concurrency:
       group: address-feedback-${{ github.event.pull_request.number }}
       cancel-in-progress: false
-    uses: RecursionFoundry/recursion-foundry-ci/.github/workflows/reusable-address-feedback.yml@cfc318d4ae8e435728dc8ba73ced72b5a91e2315 # v0.4.1
+    uses: RecursionFoundry/recursion-foundry-ci/.github/workflows/reusable-address-feedback.yml@06c5c76407324e740cb73491b648439f59a1fe64 # v0.5.0
     with:
       control-plane-repository: RecursionFoundry/recursion-foundry-ci
-      control-plane-ref: cfc318d4ae8e435728dc8ba73ced72b5a91e2315 # keep in sync with the uses: SHA above
+      control-plane-ref: 06c5c76407324e740cb73491b648439f59a1fe64 # keep in sync with the uses: SHA above
     # Explicit least-privilege secrets (never `secrets: inherit`). Only
     # `WORKER_APP_PRIVATE_KEY` is required; everything else degrades to a
     # documented no-op when unset. Tracker credentials are wired only to
